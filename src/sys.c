@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stdatomic.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -109,20 +110,36 @@ int qw4_file_read_at(int fd, uint64_t off, void *dst, size_t n)
 #endif
 
 /* ---------------- thread pool ---------------- */
+/* How long a worker waits for the next generation before it parks. Barriers
+ * arrive roughly every 200 us during a token, so a worker that parks after each
+ * one pays a kernel wake-up per matvec; a token has about 1500 of them. */
+#define POOL_SPIN 8000
+
+static void cpu_relax(void)
+{
+#ifdef __GNUC__
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("pause");
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#endif
+#endif
+}
+
 typedef struct {
     qw4_task_fn fn;
     void *ctx;
     int ntasks;
-    int next;
-    int gen;
-    int done;
+    atomic_int gen;
+    atomic_int done;
 } qw4_job;
 
 static struct {
     int nthreads;
     int started;
     qw4_job job;
-    int shutdown;
+    atomic_int stop;
+    atomic_int sleepers;
 #ifdef _WIN32
     CRITICAL_SECTION mu;
     CONDITION_VARIABLE cv;
@@ -141,35 +158,39 @@ static void pool_run(void *arg)
     for (;;) {
         qw4_task_fn fn;
         void *ctx;
-        int ntasks, t, g;
+        int ntasks, t, spins = 0;
+        /* Spin before parking: the next matvec is usually microseconds away. */
+        while (atomic_load_explicit(&P.job.gen, memory_order_acquire) == seen) {
+            if (atomic_load_explicit(&P.stop, memory_order_relaxed)) return;
+            if (++spins < POOL_SPIN) { cpu_relax(); continue; }
 #ifdef _WIN32
-        EnterCriticalSection(&P.mu);
-        while (!P.shutdown && P.job.gen == seen)
-            SleepConditionVariableCS(&P.cv, &P.mu, INFINITE);
-        if (P.shutdown) { LeaveCriticalSection(&P.mu); return; }
-        g = P.job.gen; fn = P.job.fn; ctx = P.job.ctx; ntasks = P.job.ntasks;
-        LeaveCriticalSection(&P.mu);
+            EnterCriticalSection(&P.mu);
+            atomic_fetch_add_explicit(&P.sleepers, 1, memory_order_relaxed);
+            while (atomic_load_explicit(&P.job.gen, memory_order_acquire) == seen &&
+                   !atomic_load_explicit(&P.stop, memory_order_relaxed))
+                SleepConditionVariableCS(&P.cv, &P.mu, INFINITE);
+            atomic_fetch_sub_explicit(&P.sleepers, 1, memory_order_relaxed);
+            LeaveCriticalSection(&P.mu);
 #else
-        pthread_mutex_lock(&P.mu);
-        while (!P.shutdown && P.job.gen == seen)
-            pthread_cond_wait(&P.cv, &P.mu);
-        if (P.shutdown) { pthread_mutex_unlock(&P.mu); return; }
-        g = P.job.gen; fn = P.job.fn; ctx = P.job.ctx; ntasks = P.job.ntasks;
-        pthread_mutex_unlock(&P.mu);
+            pthread_mutex_lock(&P.mu);
+            atomic_fetch_add_explicit(&P.sleepers, 1, memory_order_relaxed);
+            while (atomic_load_explicit(&P.job.gen, memory_order_acquire) == seen &&
+                   !atomic_load_explicit(&P.stop, memory_order_relaxed))
+                pthread_cond_wait(&P.cv, &P.mu);
+            atomic_fetch_sub_explicit(&P.sleepers, 1, memory_order_relaxed);
+            pthread_mutex_unlock(&P.mu);
 #endif
-        seen = g;
+            break;
+        }
+        if (atomic_load_explicit(&P.stop, memory_order_relaxed)) return;
+        seen = atomic_load_explicit(&P.job.gen, memory_order_acquire);
+        fn = P.job.fn;
+        ctx = P.job.ctx;
+        ntasks = P.job.ntasks;
         if (fn) {
             for (t = slot; t < ntasks; t += P.nthreads) fn(ctx, t);
         }
-#ifdef _WIN32
-        EnterCriticalSection(&P.mu);
-        P.job.done++;
-        LeaveCriticalSection(&P.mu);
-#else
-        pthread_mutex_lock(&P.mu);
-        P.job.done++;
-        pthread_mutex_unlock(&P.mu);
-#endif
+        atomic_fetch_add_explicit(&P.job.done, 1, memory_order_acq_rel);
     }
 }
 
@@ -212,8 +233,8 @@ void qw4_pool_shutdown(void)
     int i;
     if (!P.started) return;
 #ifdef _WIN32
+    atomic_store_explicit(&P.stop, 1, memory_order_release);
     EnterCriticalSection(&P.mu);
-    P.shutdown = 1;
     WakeAllConditionVariable(&P.cv);
     LeaveCriticalSection(&P.mu);
     for (i = 1; i < P.nthreads; i++) {
@@ -222,8 +243,8 @@ void qw4_pool_shutdown(void)
     }
     DeleteCriticalSection(&P.mu);
 #else
+    atomic_store_explicit(&P.stop, 1, memory_order_release);
     pthread_mutex_lock(&P.mu);
-    P.shutdown = 1;
     pthread_cond_broadcast(&P.cv);
     pthread_mutex_unlock(&P.mu);
     for (i = 1; i < P.nthreads; i++) pthread_join(P.th[i], NULL);
@@ -248,39 +269,27 @@ void qw4_parallel_for(int ntasks, qw4_task_fn fn, void *ctx)
      * A generation only ends once every worker has counted in, and a worker
      * only moves to the next generation after counting, so no wake-up can be
      * lost and the completion wait always terminates. */
+    P.job.fn = fn; P.job.ctx = ctx; P.job.ntasks = ntasks;
+    atomic_store_explicit(&P.job.done, 0, memory_order_relaxed);
+    atomic_fetch_add_explicit(&P.job.gen, 1, memory_order_release);
+
+    /* Only a parked worker needs waking; in steady state none are. */
+    if (atomic_load_explicit(&P.sleepers, memory_order_relaxed) > 0) {
 #ifdef _WIN32
-    EnterCriticalSection(&P.mu);
-    P.job.fn = fn; P.job.ctx = ctx; P.job.ntasks = ntasks;
-    P.job.done = 0; P.job.gen++;
-    WakeAllConditionVariable(&P.cv);
-    LeaveCriticalSection(&P.mu);
+        EnterCriticalSection(&P.mu);
+        WakeAllConditionVariable(&P.cv);
+        LeaveCriticalSection(&P.mu);
 #else
-    pthread_mutex_lock(&P.mu);
-    P.job.fn = fn; P.job.ctx = ctx; P.job.ntasks = ntasks;
-    P.job.done = 0; P.job.gen++;
-    pthread_cond_broadcast(&P.cv);
-    pthread_mutex_unlock(&P.mu);
+        pthread_mutex_lock(&P.mu);
+        pthread_cond_broadcast(&P.cv);
+        pthread_mutex_unlock(&P.mu);
 #endif
+    }
 
     for (t = 0; t < ntasks; t += P.nthreads) fn(ctx, t);
 
-#ifdef _WIN32
-    EnterCriticalSection(&P.mu);
-    while (P.job.done < P.nthreads - 1) {
-        LeaveCriticalSection(&P.mu);
-        Sleep(0);
-        EnterCriticalSection(&P.mu);
-    }
-    LeaveCriticalSection(&P.mu);
-#else
-    pthread_mutex_lock(&P.mu);
-    while (P.job.done < P.nthreads - 1) {
-        pthread_mutex_unlock(&P.mu);
-        sched_yield();
-        pthread_mutex_lock(&P.mu);
-    }
-    pthread_mutex_unlock(&P.mu);
-#endif
+    while (atomic_load_explicit(&P.job.done, memory_order_acquire) < P.nthreads - 1)
+        cpu_relax();
 }
 
 /* ---------------- positioned reads + page prefetch ---------------- */
@@ -301,6 +310,14 @@ int qw4_pread_at(intptr_t fd, uint64_t off, void *dst, size_t n)
 {
     HANDLE h = (HANDLE)fd;
     uint8_t *p = (uint8_t *)dst;
+    /* One event per thread, reused. An OVERLAPPED with hEvent == NULL makes the
+     * kernel signal the handle's own event, which several threads reading the
+     * same handle cannot tell apart: GetOverlappedResult() then returns for the
+     * wrong operation, the read is abandoned while still in flight and the
+     * caller proceeds on a half-filled buffer. That is undefined behaviour and
+     * it segfaulted as soon as expert slabs were read in parallel. */
+    static __thread HANDLE ev;
+    if (!ev) ev = CreateEventA(NULL, TRUE, FALSE, NULL);
     while (n) {
         DWORD len = (DWORD)(n > 0x100000u ? 0x100000u : n);
         OVERLAPPED ov;
@@ -308,6 +325,8 @@ int qw4_pread_at(intptr_t fd, uint64_t off, void *dst, size_t n)
         memset(&ov, 0, sizeof(ov));
         ov.Offset = (DWORD)(off & 0xFFFFFFFFu);
         ov.OffsetHigh = (DWORD)(off >> 32);
+        ov.hEvent = ev;
+        if (ev) ResetEvent(ev);
         if (!ReadFile(h, p, len, NULL, &ov)) {
             if (GetLastError() != ERROR_IO_PENDING) return 0;
         }
