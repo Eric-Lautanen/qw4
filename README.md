@@ -109,6 +109,14 @@ state where the model does not fit:
 | 38 tokens | 38.6 s | **20.1 s** | **1.9×** |
 | 102 tokens | 90.1 s | **70.3 s** | **1.3×** |
 
+Prefill also starts the reads for the next two expert groups while the current
+group is being computed (`madvise`/`VirtualPrefetch`, `QW4_PREFETCH=0` disables).
+In interleaved rounds the 38-token prompt went 28.5 s → 21.6 s with it, and in a
+later pair 46.3 s → 7.5 s; the sign never flipped, the size moved with how much
+of the expert set the page cache still held. The same call in the **token** path
+measured *slower* (5.27 → 4.22 tok/s over three rounds) because a single token has
+no compute to overlap the read with, so it is applied only to chunks.
+
 The gain tracks the expert union, not the chunk size: 38 tokens draw 304 expert
 slots from 256, so ~178 distinct experts are read instead of 304 (1.7× less
 slab traffic, plus the shared expert and router amortised); 5 tokens draw 40

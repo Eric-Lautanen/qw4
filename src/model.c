@@ -838,6 +838,33 @@ static void moe_expert(qw4_state *s, int l, const float *xn, int e, float w, flo
     for (j = 0; j < c->n_embd; j++) out[j] += w * s->proj[j];
 }
 
+/* One switch for the slab prefetch, so it can be A/B'd without a rebuild. */
+static int g_prefetch = -1;
+static int prefetch_on(void)
+{
+    if (g_prefetch < 0) {
+        const char *e = getenv("QW4_PREFETCH");
+        g_prefetch = !(e && e[0] == '0');
+    }
+    return g_prefetch;
+}
+
+static void prefetch_experts(qw4_state *s, int l, const int *ids, int n)
+{
+    if (!prefetch_on() || (s->ec && s->ec[l])) return;
+    {
+        const qw4_layer *L = &s->m->layers[l];
+        int ff = s->m->cfg.moe_ff, ne = s->m->cfg.n_embd, nex = s->m->cfg.n_expert, i;
+        for (i = 0; i < n; i++) {
+            int e = ids[i];
+            if (e < 0 || e >= nex) e = 0;
+            qw4_prefetch_rows(&L->e_gate, e * ff, (e + 1) * ff);
+            qw4_prefetch_rows(&L->e_up, e * ff, (e + 1) * ff);
+            qw4_prefetch_rows(&L->e_down, e * ne, (e + 1) * ne);
+        }
+    }
+}
+
 static void moe_forward(qw4_state *s, int l)
 {
     const qw4_config *c = &s->m->cfg;
@@ -846,6 +873,12 @@ static void moe_forward(qw4_state *s, int l)
 
     memset(s->moe_out, 0, (size_t)c->n_embd * 4);
     moe_shared(s, l, s->xn, s->moe_out);
+
+    /* No slab prefetch here, on purpose: with one token there is no compute to
+     * overlap it with, and starting 24 read ranges at once measured *slower*
+     * than faulting them in turn (5.27 -> 4.22 tok/s, three interleaved rounds).
+     * The chunk path, where a group's compute hides the next group's reads, is
+     * where the same call measured 32% faster. */
 
     /* Routed experts. Start every slab the token needs at once: on a model that
      * does not fit in RAM these reads are most of the wall time, and issuing
@@ -1277,6 +1310,19 @@ static void prefill_moe_chunk(qw4_state *s, int l, pref_sc *q)
         qw4_mat cg, cu, cd;
         int s0 = q->start[e], s1 = q->start[e + 1], col = 0, dcol = 0, nt = s1 - s0;
         if (nt <= 0) continue;
+        /* Keep the drive busy: the next two non-empty groups start their reads
+         * while this one is computed. */
+        if (prefetch_on() && !(s->ec && s->ec[l])) {
+            int look, seen = 0;
+            for (look = e + 1; look < nex && seen < 2; look++) {
+                if (q->start[look] < q->start[look + 1]) {
+                    int ids[1];
+                    ids[0] = look;
+                    prefetch_experts(s, l, ids, 1);
+                    seen++;
+                }
+            }
+        }
         if (s->ec && s->ec[l] && qw4_ecache_get(s->ec[l], e, &cg, &cu, &cd)) {
             mg = &cg; mu = &cu; md = &cd;
         } else {

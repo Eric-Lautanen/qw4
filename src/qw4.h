@@ -386,6 +386,9 @@ double qw4_time_ms(void);
 void *qw4_map_file(const char *path, size_t *size_out, int *owns);
 /* ask the OS to start reading these pages now (non blocking) */
 void  qw4_prefetch_mem(const void *p, size_t n);
+/* Start the read for rows [row0,row1) of a mat ahead of the matvec that needs
+ * them (best effort; no-op when the range is already resident). */
+void  qw4_prefetch_rows(const qw4_mat *m, int row0, int row1);
 /* positioned reads; parallel splits the range across the thread pool */
 intptr_t qw4_fd_open(const char *path);
 void  qw4_fd_close(intptr_t fd);

@@ -336,6 +336,28 @@ void qw4_matvec_multi(float *out, size_t out_stride, const qw4_mat *mat,
     }
 }
 
+/* Start the read for rows [row0,row1) before the matvec needs them.
+ *
+ * On a model that does not fit in RAM each expert slab is 640 KB that would
+ * otherwise be faulted in inside the dot product, one page at a time, with the
+ * drive idle whenever the page in flight has not landed yet. Handing the range
+ * to the OS ahead of the dot turns those serial faults into reads already in
+ * progress; the bytes read are identical, only the overlap is new. Best effort:
+ * a refused madvise changes nothing. */
+void qw4_prefetch_rows(const qw4_mat *m, int row0, int row1)
+{
+    size_t rb;
+    if (!m || !m->p || row0 < 0 || row1 <= row0 || row1 > m->rows) return;
+    switch (m->dtype) {
+    case QT_Q8:  rb = (size_t)(m->cols / QT_Q8_BLOCK) * QT_Q8_BYTES; break;
+    case QT_Q4:  rb = (size_t)(m->cols / QT_Q4_BLOCK) * QT_Q4_BYTES; break;
+    case QT_F32: rb = (size_t)m->cols * 4; break;
+    case QT_F16: rb = (size_t)m->cols * 2; break;
+    default: return;
+    }
+    qw4_prefetch_mem(m->p + (size_t)row0 * rb, (size_t)(row1 - row0) * rb);
+}
+
 /* ------------------------------------------------------------------ */
 /* model load                                                          */
 /* ------------------------------------------------------------------ */
