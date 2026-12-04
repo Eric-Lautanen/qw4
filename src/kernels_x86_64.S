@@ -94,6 +94,9 @@ FUNC(qw4_dot_f32_avx2, .-qw4_dot_f32_avx2)
 
 /* ------------------------------------------------------------------ */
 /* float qw4_dot_q8_avx2(const float *x, const void *blk, int n)       */
+/* PRECONDITION: n % 32 == 0. The block count is `shr edx, 5`, so a     */
+/* remainder would be dropped and the dot would be silently short - a   */
+/* contract with container.c, which refuses a ragged q4/q8 tensor.      */
 /* block = { f32 d; int8 qs[32]; }  (36 bytes)                         */
 /* ------------------------------------------------------------------ */
 FUNC(qw4_dot_q8_avx2, .-qw4_dot_q8_avx2)
@@ -111,6 +114,7 @@ FUNC(qw4_dot_q8_avx2, .-qw4_dot_q8_avx2)
     mov     r11d, edx
 .Ldq8_loop:
     imul    r10, rax, 36
+    prefetcht0 [rsi + r10 + 512]
     mov     r9, rax
     shl     r9, 7                   /* x byte offset = block * 128 */
     vbroadcastss ymm1, [rsi + r10]
@@ -149,6 +153,7 @@ FUNC(qw4_dot_q8_avx2, .-qw4_dot_q8_avx2)
 
 /* ------------------------------------------------------------------ */
 /* float qw4_dot_q4_avx2(const float *x, const void *blk, int n)       */
+/* PRECONDITION: n % 32 == 0 (see q8 above).                            */
 /* block = { f32 d; uint8 qs[16]; } (20 bytes)                         */
 /* elem j    = (qs[j] & 0xF) - 8      elements 0..15                   */
 /* elem j+16 = (qs[j] >> 4)  - 8      elements 16..31                  */
@@ -173,6 +178,7 @@ FUNC(qw4_dot_q4_avx2, .-qw4_dot_q4_avx2)
     mov     r11d, edx
 .Ldq4_loop:
     imul    r10, rax, 20
+    prefetcht0 [rsi + r10 + 384]
     mov     r9, rax
     shl     r9, 7
     vbroadcastss ymm1, [rsi + r10]
@@ -483,6 +489,7 @@ FUNC(qw4_dot_f32_avx512, .-qw4_dot_f32_avx512)
     EXIT_CALLEE
 
 /* float qw4_dot_q8_avx512(const float *x, const void *blk, int n) */
+/* PRECONDITION: n % 32 == 0 - `shr edx, 5` drops a remainder. */
 FUNC(qw4_dot_q8_avx512, .-qw4_dot_q8_avx512)
     ENTER_CALLEE
 #ifdef _WIN32
@@ -499,6 +506,7 @@ FUNC(qw4_dot_q8_avx512, .-qw4_dot_q8_avx512)
 
 .Ldq85_loop:
     imul    r10, rax, 36
+    prefetcht0 [rsi + r10 + 512]
     mov     r9, rax
     shl     r9, 7
     vbroadcastss zmm1, dword ptr [rsi + r10]
@@ -532,6 +540,7 @@ FUNC(qw4_dot_q8_avx512, .-qw4_dot_q8_avx512)
     EXIT_CALLEE
 
 /* float qw4_dot_q4_avx512(const float *x, const void *blk, int n) */
+/* PRECONDITION: n % 32 == 0 (see q8_avx512 above). 384 B prefetch. */
 FUNC(qw4_dot_q4_avx512, .-qw4_dot_q4_avx512)
     ENTER_CALLEE
     SAVE_XMM6_15
@@ -554,6 +563,7 @@ FUNC(qw4_dot_q4_avx512, .-qw4_dot_q4_avx512)
 
 .Ldq45_loop:
     imul    r10, rax, 20
+    prefetcht0 [rsi + r10 + 384]
     mov     r9, rax
     shl     r9, 7
     vbroadcastss zmm1, dword ptr [rsi + r10]
