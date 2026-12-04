@@ -75,11 +75,41 @@ typedef struct {
     int   gr_branches, gr_rank;
     float rms_eps;
     int   ctx_max;
+
+    /* qwen4exp: the residual is hc parallel streams of n_embd, mixed by a
+     * low-rank gated projection instead of layer norms. hc == 0 means the
+     * older single-stream layout (the toy fixture and every model built
+     * before the released checkpoint). */
+    int   hc, hc_rank;
+    /* per-layer n-gram embedding branch, on one layer only */
+    int   ple_layer, ple_ngram, ple_heads, ple_head_dim;
+    /* wq holds [q | gate] interleaved per head (2 x head_dim rows per head) */
+    int   qq_gate;
+    /* indexer keys are pooled over blocks of this many cells (0 = no pooling) */
+    int   idx_kpool;
 } qw4_config;
 
+/* One hyper-connection module: grouped norm, low-rank down/up gate, and the
+ * per-stream scatter weights. The down and inject rows live in one matrix
+ * (rows 0..rank-1 then rows rank..rank+hc-1), exactly as the released file
+ * stores them, so nothing needs to be re-cut at load. */
 typedef struct {
-    const float *attn_norm, *ffn_norm;
+    const float *norm;   /* [hc * n_embd], gamma per stream */
+    qw4_mat up;          /* [hc*n_embd] rows x rank cols */
+    qw4_mat down_inject; /* rank+hc rows x [hc*n_embd] cols */
+} qw4_hc;
+
+typedef struct {
+    const float *attn_norm, *ffn_norm;   /* NULL when the model uses hc_* instead */
     int is_linear;                       /* 1 = Gated DeltaNet, 0 = sparse attention */
+
+    /* qwen4exp residual plumbing: two mixers per block, no layer norms */
+    qw4_hc hc_attn, hc_ffn;
+    const float *sh_gate_inp;            /* shared expert scalar gate, [n_embd] */
+
+    /* PLE branch, present on cfg.ple_layer only */
+    qw4_mat  ple_key, ple_value;
+    const float *ple_norm_key, *ple_norm_query, *ple_norm_conv, *ple_conv1d;
 
     /* GDN */
     qw4_mat qk;                          /* [(qk_heads+v_heads? no) qk_heads*d] x n_embd */
@@ -87,10 +117,12 @@ typedef struct {
     qw4_mat a, b, z, out;
     const float *conv_w; int conv_len, conv_ch;
     const float *dt_bias, *alog;
+    const float *gdn_norm;               /* per v-head rms norm, gdn_head_dim wide */
 
     /* QSA */
     qw4_mat wq, wkv, wo;
     qw4_mat wq_idx, wk_idx;
+    const float *sa_qnorm, *sa_knorm;    /* per-head rms norms, head_dim wide */
 
     /* MoE */
     qw4_mat router, sh_gate, sh_up, sh_down;
@@ -111,6 +143,16 @@ typedef struct qw4_model {
     qw4_mat  tok_embd, lm_head, out_norm;
     qw4_mat  ngram;
     uint64_t ngram_vocab;
+
+    /* final hyper-connection mixer; it replaces the output norm */
+    qw4_hc   hc_head;
+
+    /* PLE table: [ple_heads * ple_head_dim] rows of ple_head_dim, gathered by
+     * n-gram hash. Kept out of the arena: a token reads a few rows. */
+    qw4_mat  ple_table;
+    int      ple_n_heads;
+    uint64_t ple_mult[8];                /* per n-gram position */
+    uint64_t *ple_off, *ple_size;         /* per head row range */
 
     qw4_layer *layers;
 
@@ -185,6 +227,9 @@ void qw4_kernels_init(void);
 /* force one rung of the ladder ("scalar", "sse2", "avx2", "avx2+fma",
  * "avx512"); -1 when that rung is not available on this machine */
 int  qw4_kernels_select(const char *isa);
+/* compare every available tier against the scalar reference; returns the
+ * number of failures */
+int  qw4_selftest_tiers(void);
 
 float qw4_dot_f32_scalar(const float *a, const float *b, int n);
 float qw4_dot_q8_scalar(const float *a, const void *blk, int n);
@@ -226,6 +271,25 @@ float qw4_dot_q8_neon(const float *a, const void *blk, int n);
 float qw4_dot_q4_neon(const float *a, const void *blk, int n);
 void  qw4_vec_add_neon(float *dst, const float *src, int n);
 void  qw4_vec_scale_neon(float *x, float s, int n);
+
+/* ---- hyper-connections (src/hyper.c) ------------------------------------
+ * Mixed in at the top of every block: the wide residual is normed per stream,
+ * gated by a low-rank sigmoid projection, and collapsed by a plain mean. The
+ * block output then goes back into every stream scaled by its own inject
+ * weight, so `res` stays hc streams wide for the whole model. */
+/* floats a caller must give qw4_hc_mix as scratch */
+size_t qw4_hc_scratch_floats(int n_embd, int n_stream, int rank);
+void qw4_hc_mix(float *mixed, float *inject, const float *res, const qw4_hc *hc,
+                int n_embd, int n_stream, float eps, float *scratch);
+void qw4_hc_combine(float *res, const float *delta, const float *inject,
+                    int n_embd, int n_stream);
+/* Reference implementation of the same two functions, plain loops and no
+ * kernels, plus a selftest that compares the two. */
+void qw4_hc_mix_ref(float *mixed, float *inject, const float *res, const qw4_hc *hc,
+                    int n_embd, int n_stream, float eps, float *scratch);
+void qw4_hc_combine_ref(float *res, const float *delta, const float *inject,
+                        int n_embd, int n_stream);
+int  qw4_hc_selftest(void);
 
 /* ---- expert cache -------------------------------------------------------
  * When the model is larger than RAM, mapping it and letting the OS page in

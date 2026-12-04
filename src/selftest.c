@@ -1,0 +1,199 @@
+/* Tier selftest: every rung of the ISA ladder against the scalar reference.
+ *
+ * The scalar C kernels in kernels_scalar.c are the oracle. Each assembly
+ * tier has to reproduce them, not just the one the dispatcher happened to
+ * pick on this machine: a tier that is wrong on some other CPU is worse than
+ * a tier that does not exist, because the dispatcher will choose it there.
+ *
+ * The contract every dot kernel has to honour is in the header comment of
+ * the assembly: the quantised dots assume n is a multiple of 32, because the
+ * container guarantees it. The lengths below respect that; the f32 and
+ * elementwise paths are tested on odd lengths too, because those kernels
+ * handle a tail.
+ */
+#define QW4_MATH_IMPL 1
+#include "qw4.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+
+static uint64_t rs = 0x243F6A8885A308D3ULL;
+
+static float rnd(void)
+{
+    rs = rs * 6364136223846793005ULL + 1442695040888963407ULL;
+    return (float)((rs >> 33) & 0xFFFFFF) / 8388608.0f - 1.0f;
+}
+
+static int cmp_rel(const char *isa, const char *op, float got, float want)
+{
+    float d = got - want;
+    float a = d < 0.0f ? -d : d;
+    float m = want < 0.0f ? -want : want;
+    float tol = 1e-4f * (m > 1.0f ? m : 1.0f);
+    if (a <= tol) return 0;
+    printf("  FAIL %-9s %-9s diff %.3e > %.3e (got %.7g want %.7g)\n",
+           isa, op, a, tol, (double)got, (double)want);
+    return 1;
+}
+
+static int cmp_arr(const char *isa, const char *op, const float *got,
+                   const float *want, int n)
+{
+    int i, bad = 0;
+    for (i = 0; i < n; i++) {
+        float d = got[i] - want[i];
+        float a = d < 0.0f ? -d : d;
+        float m = want[i] < 0.0f ? -want[i] : want[i];
+        float tol = 1e-4f * (m > 1.0f ? m : 1.0f);
+        if (a > tol) {
+            printf("  FAIL %-9s %-9s at %d diff %.3e > %.3e (got %.7g want %.7g)\n",
+                   isa, op, i, a, tol, (double)got[i], (double)want[i]);
+            bad = 1;
+            break;
+        }
+    }
+    return bad;
+}
+
+/* Build a Q8 block: {f32 d; int8 q[32]} with d = amax/127. */
+static void make_q8(uint8_t *blk, const float *src)
+{
+    float amax = 0.0f, d;
+    int j;
+    for (j = 0; j < 32; j++) {
+        float v = src[j];
+        if (v < 0) v = -v;
+        if (v > amax) amax = v;
+    }
+    d = amax / 127.0f;
+    if (d == 0.0f) d = 1e-8f;
+    memcpy(blk, &d, 4);
+    for (j = 0; j < 32; j++) {
+        int q = (int)(src[j] / d + (src[j] >= 0 ? 0.5f : -0.5f));
+        if (q > 127) q = 127;
+        if (q < -127) q = -127;
+        ((int8_t *)(blk + 4))[j] = (int8_t)q;
+    }
+}
+
+/* Build a Q4 block: {f32 d; u8 q[16]}, element j in the low nibble of byte j
+ * and element j+16 in the high nibble. */
+static void make_q4(uint8_t *blk, const float *src)
+{
+    float amax = 0.0f, d;
+    int j;
+    for (j = 0; j < 32; j++) {
+        float v = src[j];
+        if (v < 0) v = -v;
+        if (v > amax) amax = v;
+    }
+    d = amax / 7.0f;
+    if (d == 0.0f) d = 1e-8f;
+    memcpy(blk, &d, 4);
+    for (j = 0; j < 16; j++) {
+        int lo = (int)(src[j] / d + 0.5f);
+        int hi = (int)(src[j + 16] / d + 0.5f);
+        if (lo > 7) lo = 7;
+        if (lo < -8) lo = -8;
+        if (hi > 7) hi = 7;
+        if (hi < -8) hi = -8;
+        blk[4 + j] = (uint8_t)((lo + 8) | ((hi + 8) << 4));
+    }
+}
+
+/* Compare one tier against the scalar oracle. Returns the failure count. */
+static int check_tier(const char *isa)
+{
+    static const int lens[] = { 32, 64, 256, 1024 };
+    static const int lens_odd[] = { 1, 3, 7, 17, 33, 100, 1024 };
+    const int nmax = 1024;
+    float *a, *b, *w, *ref, *out;
+    uint8_t *q8, *q4;
+    int li, fails = 0, i;
+
+    a   = (float *)malloc((size_t)nmax * sizeof(float));
+    b   = (float *)malloc((size_t)nmax * sizeof(float));
+    w   = (float *)malloc((size_t)nmax * sizeof(float));
+    ref = (float *)malloc((size_t)nmax * sizeof(float));
+    out = (float *)malloc((size_t)nmax * sizeof(float));
+    q8  = (uint8_t *)malloc((size_t)(nmax / 32) * QT_Q8_BYTES);
+    q4  = (uint8_t *)malloc((size_t)(nmax / 32) * QT_Q4_BYTES);
+    if (!a || !b || !w || !ref || !out || !q8 || !q4) {
+        printf("  FAIL %-9s out of memory\n", isa);
+        free(a); free(b); free(w); free(ref); free(out); free(q8); free(q4);
+        return 1;
+    }
+    for (i = 0; i < nmax; i++) {
+        a[i] = rnd();
+        b[i] = rnd();
+        w[i] = 0.5f + 0.5f * rnd();
+    }
+    for (i = 0; i < nmax / 32; i++) {
+        make_q8(q8 + (size_t)i * QT_Q8_BYTES, b + (size_t)i * 32);
+        make_q4(q4 + (size_t)i * QT_Q4_BYTES, b + (size_t)i * 32);
+    }
+
+    for (li = 0; li < (int)(sizeof(lens) / sizeof(lens[0])); li++) {
+        int n = lens[li];
+        fails += cmp_rel(isa, "dot_f32", g_kern.dot_f32(a, b, n),
+                         qw4_dot_f32_scalar(a, b, n));
+        fails += cmp_rel(isa, "dot_q8", g_kern.dot_q8(a, q8, n),
+                         qw4_dot_q8_scalar(a, q8, n));
+        fails += cmp_rel(isa, "dot_q4", g_kern.dot_q4(a, q4, n),
+                         qw4_dot_q4_scalar(a, q4, n));
+    }
+    for (li = 0; li < (int)(sizeof(lens_odd) / sizeof(lens_odd[0])); li++) {
+        int n = lens_odd[li];
+        float eps = 1e-6f;
+
+        qw4_rmsnorm_scalar(ref, a, w, n, eps);
+        g_kern.rmsnorm(out, a, w, n, eps);
+        fails += cmp_arr(isa, "rmsnorm", out, ref, n);
+
+        /* vec_add and vec_scale accumulate into dst, so dst starts as a. */
+        memcpy(out, a, (size_t)n * sizeof(float));
+        g_kern.vec_add(out, b, n);
+        for (i = 0; i < n; i++) ref[i] = a[i] + b[i];
+        fails += cmp_arr(isa, "vec_add", out, ref, n);
+
+        memcpy(out, a, (size_t)n * sizeof(float));
+        g_kern.vec_scale(out, 1.5f, n);
+        for (i = 0; i < n; i++) ref[i] = a[i] * 1.5f;
+        fails += cmp_arr(isa, "vec_scale", out, ref, n);
+    }
+
+    free(a); free(b); free(w); free(ref); free(out); free(q8); free(q4);
+    return fails;
+}
+
+/* Run every tier this machine can run and compare it against the scalar
+ * reference. Returns the number of failures, 0 when everything matches.
+ * The tier the dispatcher picked is restored when it is done. */
+int qw4_selftest_tiers(void)
+{
+    static const char *tiers[] = { "avx512", "avx2+fma", "avx2", "sse2", "scalar" };
+    const char *before = g_kern.isa;
+    int i, fails = 0, ran = 0;
+
+    printf("tier selftest (each tier vs scalar reference)\n");
+    for (i = 0; i < (int)(sizeof(tiers) / sizeof(tiers[0])); i++) {
+        int f;
+        if (qw4_kernels_select(tiers[i]) != 0) {
+            printf("  %-9s unavailable\n", tiers[i]);
+            continue;
+        }
+        f = check_tier(tiers[i]);
+        printf("  %-9s %s\n", tiers[i], f ? "FAILED" : "ok");
+        fails += f;
+        ran++;
+    }
+    if (ran == 0) {
+        printf("  no tier could be selected\n");
+        fails++;
+    }
+    qw4_kernels_select(before);
+    if (fails == 0) printf("all tiers match the scalar reference\n");
+    return fails;
+}

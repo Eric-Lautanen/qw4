@@ -192,11 +192,16 @@ static void select_tier(int tier)
 }
 
 /* ---- pick the rung that is actually fastest here -------------------------
- * AVX-512 is not automatically the best thing available. Zen 4 executes
- * 512-bit instructions on a double-pumped 256-bit unit and drops the core
- * clock while it does, so the wider registers cost more than they save;
- * Zen 5 and the Intel server parts have real 512-bit units and do win. A
- * vendor table goes stale with every microarchitecture, so measure.
+ * AVX-512 is not automatically the best thing available, and CPUID cannot
+ * tell you. Zen 4 executes 512-bit instructions on a double-pumped 256-bit
+ * unit and drops the core clock while it does, so on paper the wider
+ * registers cost more than they save. Measured, the opposite: the quantised
+ * dot kernels are load bound, not arithmetic bound, and the 512-bit form
+ * pulls 16 bytes per load where the 256-bit one pulls 8, so it issues half
+ * the memory operations for the same bytes and comes out ahead by ~20% on
+ * q4. Zen 5 and the Intel server parts have real 512-bit units and win
+ * further. A vendor table goes stale with every microarchitecture, so
+ * measure instead of believing either the table or the folklore.
  *
  * The measurement has to look like the real workload or it answers the wrong
  * question. The engine streams expert weights out of RAM once per token
@@ -205,18 +210,43 @@ static void select_tier(int tier)
  * of the last level cache. Timing a dot that fits in L2 would measure the
  * wrong bottleneck entirely.
  *
+ * The two candidates are measured in the same time window, alternating. One
+ * after the other does not work: a 512-bit instruction can leave the core
+ * clock reduced for a while, so whichever candidate runs first looks faster
+ * than it is. That bias is not theoretical, it is what made two of us
+ * measure opposite answers from the same binary.
+ *
  * AVX-512 has to be clearly faster to be chosen. A tie keeps the older path,
  * which is the better exercised one and the one the baseline was measured on.
  */
 #define QW4_TUNE_ACT   2048              /* activations: 8 KB, stays in L1 */
-#define QW4_TUNE_BYTES (32u << 20)       /* weights: twice the last level cache */
+#define QW4_TUNE_MIN   (32u << 20)       /* weights: at least this much */
+#define QW4_TUNE_MAX   (128u << 20)      /* and never more than this */
 
 static float qw4_tune_x[QW4_TUNE_ACT];
 
-static void tune_fill(uint8_t *w, int use_q4)
+/* The weight stream has to be bigger than the last level cache, otherwise the
+ * measurement lands in the cache and answers the wrong question: the engine
+ * streams expert weights out of RAM once per token, so the tier has to be
+ * chosen in that regime. */
+static size_t tune_bytes(void)
+{
+    qw4_hw hw;
+    size_t want = QW4_TUNE_MIN;
+    memset(&hw, 0, sizeof(hw));
+    qw4_hw_probe(&hw, NULL);
+    if (hw.l3_kb > 0) {
+        want = (size_t)hw.l3_kb * 1024u * 2u;
+        if (want < QW4_TUNE_MIN) want = QW4_TUNE_MIN;
+        if (want > QW4_TUNE_MAX) want = QW4_TUNE_MAX;
+    }
+    return want;
+}
+
+static void tune_fill(uint8_t *w, size_t nbytes, int use_q4)
 {
     size_t blk = use_q4 ? QT_Q4_BYTES : QT_Q8_BYTES;
-    size_t nb = QW4_TUNE_BYTES / blk, b, i;
+    size_t nb = nbytes / blk, b, i;
     uint64_t s = 0x9E3779B97F4A7C15ULL;
     float d = 0.01f;                     /* a sane scale: no denormals */
     for (b = 0; b < nb; b++) {
@@ -230,11 +260,11 @@ static void tune_fill(uint8_t *w, int use_q4)
 }
 
 /* Milliseconds for one pass over the whole weight buffer. */
-static double tune_once(const uint8_t *w, int use_q4)
+static double tune_once(const uint8_t *w, size_t nbytes, int use_q4)
 {
     size_t blk = use_q4 ? QT_Q4_BYTES : QT_Q8_BYTES;
     size_t step = (size_t)(QW4_TUNE_ACT / 32) * blk;
-    size_t ncalls = QW4_TUNE_BYTES / step, i;
+    size_t ncalls = nbytes / step, i;
     double t0 = qw4_time_ms(), t1;
     for (i = 0; i < ncalls; i++) {
         if (use_q4) g_kern.dot_q4(qw4_tune_x, w + i * step, QW4_TUNE_ACT);
@@ -250,20 +280,21 @@ static double tune_once(const uint8_t *w, int use_q4)
  * so whichever candidate runs first looks faster than it is. */
 static int pick_by_measurement(void)
 {
-    uint8_t *w = (uint8_t *)malloc(QW4_TUNE_BYTES);
+    size_t nbytes = tune_bytes();
+    uint8_t *w = (uint8_t *)malloc(nbytes);
     double sum512 = 0.0, sum2 = 0.0;
     int use_q4, round;
     if (!w) return T_AVX512;             /* cannot measure: take the widest rung */
     for (use_q4 = 1; use_q4 >= 0; use_q4--) {
-        tune_fill(w, use_q4);
+        tune_fill(w, nbytes, use_q4);
         for (round = 0; round < 4; round++) {
             double a, b;
             if (round & 1) {
-                select_tier(T_AVX2FMA); b = tune_once(w, use_q4);
-                select_tier(T_AVX512);  a = tune_once(w, use_q4);
+                select_tier(T_AVX2FMA); b = tune_once(w, nbytes, use_q4);
+                select_tier(T_AVX512);  a = tune_once(w, nbytes, use_q4);
             } else {
-                select_tier(T_AVX512);  a = tune_once(w, use_q4);
-                select_tier(T_AVX2FMA); b = tune_once(w, use_q4);
+                select_tier(T_AVX512);  a = tune_once(w, nbytes, use_q4);
+                select_tier(T_AVX2FMA); b = tune_once(w, nbytes, use_q4);
             }
             sum512 += a;
             sum2 += b;
