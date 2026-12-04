@@ -10,8 +10,13 @@ mkdir -p "$BUILD"
 # host's assembly and fail. ARCH=riscv64 ./build.sh is the correct invocation.
 ARCH="${ARCH:-$(uname -m 2>/dev/null || echo unknown)}"
 ASM=""
+# The fallback rungs (SSE2, and AVX2 without FMA) are x86 instructions and live
+# in their own file, because the aarch64 build must not even try to assemble
+# them. Two files, two rungs: the main one holds AVX2+FMA and AVX-512, the
+# fallback one holds the rungs a machine without FMA or without AVX2 needs.
+ASM_FALLBACK=""
 case "$ARCH" in
-    x86_64|amd64)  ASM=src/kernels_x86_64.S ;;
+    x86_64|amd64)  ASM=src/kernels_x86_64.S; ASM_FALLBACK=src/kernels_x86_fallback.S ;;
     aarch64|arm64) ASM=src/kernels_aarch64.S ;;
     *)
         # Unknown architecture is not an error. It means scalar kernels only:
@@ -34,6 +39,11 @@ if [ -n "$ASM" ]; then
         aarch64|arm64) ASM_DEFS="-DQW4_HAVE_ASM_ARM" ;;
     esac
 fi
+# Same rule for the fallback file: the macro exists only when that file is in
+# the link, so "is this kernel available" stays a build fact.
+if [ -n "$ASM_FALLBACK" ] && [ -f "$ASM_FALLBACK" ]; then
+    ASM_DEFS="$ASM_DEFS -DQW4_HAVE_ASM_X86_FALLBACK"
+fi
 CFLAGS="$CFLAGS $ASM_DEFS"
 LIBS=""
 case "$(uname -s 2>/dev/null)" in
@@ -42,7 +52,8 @@ case "$(uname -s 2>/dev/null)" in
 esac
 
 CORE="src/sys.c src/hw.c src/plan.c src/dispatch.c src/kernels_scalar.c \
-src/container.c src/tokenizer.c src/model.c src/moe_cache.c src/sample.c"
+src/container.c src/tokenizer.c src/model.c src/moe_cache.c src/sample.c \
+src/hyper.c src/selftest.c"
 
 # The HTTP harness. Linked into the qw4 binary ONLY, never into the tools: a
 # conversion tool that drags in Winsock is a tool that fails to link on a bare
@@ -59,7 +70,7 @@ SERVE="src/serve.c src/http.c src/json.c"
 # build, because CORE is unconditional. An optional module that is absent simply
 # has no symbols, and any reference to one becomes a loud undefined-symbol error
 # at link time.
-OPT_C="src/hyper.c src/gguf_dequant.c"
+OPT_C="src/gguf_dequant.c"
 OPT_ASM="src/kernels_gguf_x86_64.S"
 
 OBJS=""
@@ -87,6 +98,11 @@ if [ -n "$ASM" ]; then
     echo "  AS  $ASM"
     $CC -Isrc -c "$ASM" -o "$BUILD/kernels.o"
     ASM_OBJ="$BUILD/kernels.o"
+fi
+if [ -n "$ASM_FALLBACK" ] && [ -f "$ASM_FALLBACK" ]; then
+    echo "  AS  $ASM_FALLBACK"
+    $CC -Isrc -c "$ASM_FALLBACK" -o "$BUILD/kernels_fallback.o"
+    ASM_OBJ="$ASM_OBJ $BUILD/kernels_fallback.o"
 fi
 for f in $OPT_ASM; do
     if [ ! -f "$f" ]; then

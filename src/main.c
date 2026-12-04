@@ -9,6 +9,8 @@
 /* Implemented in serve.c, which is linked into this binary only -- the tools
  * must not inherit a socket dependency. */
 int qw4_serve_main(int argc, char **argv);
+/* Implemented in json.c, same linkage. */
+int qw4_json_selftest(void);
 
 static void usage(void)
 {
@@ -617,6 +619,23 @@ static int cmd_selftest(void)
         else printf("  ok   %-14s max diff %.3e across 5 lengths\n", "avx512 dots", worst);
     }
 #endif
+
+    /* The JSON parser is new code with a segfault in its history, and it sits
+     * in front of every HTTP request. It gets the same treatment as a kernel:
+     * prove it, do not assume it. */
+    {
+        int jf = qw4_json_selftest();
+        if (jf) { printf("  FAIL json (%d)\n", jf); fails++; }
+        else printf("  ok   %-14s parse, escapes, rejects, depth, roundtrip\n", "json");
+    }
+
+    /* Every tier the dispatcher can select is compared against the scalar
+     * reference, so a machine that lands on the wrong rung finds out rather
+     * than producing quietly wrong numbers. */
+    fails += qw4_selftest_tiers();
+
+    /* The hyper-connection fast path against a plain-loop reference. */
+    fails += qw4_hc_selftest();
 
     return fails ? 1 : 0;
 }

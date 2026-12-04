@@ -4,9 +4,10 @@ A portable CPU inference engine for **Qwen4-35B-A3B**, written from scratch in C
 and hand-written assembly against libc only. No crates, no third-party code, no
 build system beyond `cc`.
 
-Every tensor kernel is hand-written assembly — AVX2 + FMA on x86-64, NEON on
-AArch64 — with a scalar C twin that the test suite compares against. The program
-around those kernels is C: container parsing, tokenizer, scheduler, CLI.
+Every tensor kernel is hand-written assembly — AVX2 + FMA and AVX-512 on x86-64,
+SSE2 and AVX2-without-FMA as the fallback rungs, NEON on AArch64 — with a scalar C
+twin that the test suite compares against. The program around those kernels is C:
+container parsing, tokenizer, scheduler, CLI.
 
 The design target is a machine where the model does not fit in RAM. Qwen4-35B-A3B
 at 4 bits is 18–36 GB; this engine keeps the dense set resident, streams the
@@ -261,9 +262,15 @@ worst.
 | file | contents |
 |---|---|
 | `src/kernels_x86_64.S` | `dot_f32`, `dot_q8`, `dot_q4`, `rmsnorm`, `vec_add`, `vec_scale` in AVX2 + FMA, plus AVX-512 variants |
+| `src/kernels_x86_fallback.S` | the same six in SSE2, plus `dot_f32`, `dot_q8`, `dot_q4` and `rmsnorm` in AVX2 without FMA — the rungs a pre-2013 x86-64 box or an FMA-less AVX2 CPU still needs |
 | `src/kernels_aarch64.S` | the same six in ARM64 NEON |
 | `src/kernels_scalar.c` | portable reference used by `selftest` and as the fallback |
 | `src/dispatch.c` | CPUID/XGETBV probing, picks the kernel table at runtime |
+
+The x86-64 ladder is `avx512 → avx2+fma → avx2 (no FMA) → sse2 → scalar`, and
+`qw4 selftest` runs **every** rung against the scalar reference, so a machine that
+falls to a lower tier finds out from the test suite rather than from wrong
+numbers.
 
 Every operation that multiplies weights by activations goes through those
 kernels. Of the program, **963 of ~5,000 lines are assembly (~20%)**; the rest is

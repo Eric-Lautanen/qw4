@@ -29,7 +29,7 @@ endif
 
 CORE_SRC := src/sys.c src/hw.c src/plan.c src/dispatch.c src/kernels_scalar.c \
             src/moe_cache.c src/container.c src/tokenizer.c src/model.c \
-            src/sample.c src/main.c
+            src/sample.c src/main.c src/hyper.c src/selftest.c
 
 # The HTTP harness. Linked into the qw4 binary only, never into the tools, so a
 # conversion tool does not drag in Winsock. Mirrors SERVE in build.sh.
@@ -44,8 +44,11 @@ else ifeq ($(ARCH),arm64)
   ASM_SRC := src/kernels_aarch64.S
   ASM_DEFS := -DQW4_HAVE_ASM_ARM
 else ifeq ($(filter x86_64 amd64,$(ARCH)),$(ARCH))
-  ASM_SRC := src/kernels_x86_64.S
-  ASM_DEFS := -DQW4_HAVE_ASM_X86
+  # Two assembly files: the main one holds AVX2+FMA and AVX-512, the fallback
+  # one holds the SSE2 and AVX2-without-FMA rungs. Both are x86 instructions,
+  # so neither is ever assembled on aarch64.
+  ASM_SRC := src/kernels_x86_64.S src/kernels_x86_fallback.S
+  ASM_DEFS := -DQW4_HAVE_ASM_X86 -DQW4_HAVE_ASM_X86_FALLBACK
 else
   # Unknown architecture: no assembly, scalar kernels only. The build must
   # still succeed -- a slow machine is a supported machine.
@@ -65,7 +68,7 @@ CPPFLAGS += $(ASM_DEFS)
 # Not a silent-skip trap: CORE_SRC is unconditional, so a missing required
 # source still fails; an absent optional module just has no symbols, and any
 # reference to one is a loud undefined-symbol error at link time.
-OPT_C_SRC   := $(wildcard src/hyper.c) $(wildcard src/gguf_dequant.c)
+OPT_C_SRC   := $(wildcard src/gguf_dequant.c)
 OPT_ASM_SRC := $(if $(filter x86_64 amd64,$(ARCH)),$(wildcard src/kernels_gguf_x86_64.S))
 
 CORE_OBJ := $(patsubst src/%.c,$(BUILD)/%.o,$(CORE_SRC) $(OPT_C_SRC))
