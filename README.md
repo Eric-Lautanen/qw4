@@ -58,6 +58,10 @@ The gap between 5.07 and 1.72 is not the engine changing — it is 2 GB of weigh
 per token against 15.6 GB of RAM. A machine that holds the hot set sees the
 upper row.
 
+Context size is not a throughput knob here: at ctx 28,672 the KV cache is
+1.26 GB, and warm it measured 5.16 tok/s against 5.29 at ctx 256 — the planner
+sizes context for the prompt, not for the cache it might free.
+
 ### What the container costs
 
 The reference conversion keeps the PLE table and the expert down projections at
@@ -70,8 +74,10 @@ q8. Both are read on every token and both came from a coarser source, so
 | `--ple --ple-q4 --down-q4` | **34.7 GB** | **2.70, 2.75** | `Paris.` |
 
 Each round warms its own model, then measures 16 tokens at ctx 256, `--temp 0`,
-8 threads; two rounds, `The capital of France is`. 26% fewer bytes bought 26%
-more throughput in the state where bytes are the limit. The spot check is not an
+8 threads; two rounds, `The capital of France is`. The file is 26% smaller and
+per-token expert traffic drops from 760 to 600 MiB, which bought 26% more
+throughput in the state where bytes are the limit; warm, both builds measure
+5.1–5.3 tok/s and the container stops mattering. The spot check is not an
 accuracy evaluation: q4 is lossy, and a task suite has not been run on it.
 
 ### Kernels
@@ -110,9 +116,10 @@ a double-injected PLE term, and the value/key head pairing.
 - **Map and compute.** Weights are `mmap`ed and matvecs read straight from the
   mapping. Copying them into a private arena measured *slower* here
   (2.93–3.04 tok/s against 3.81–3.98), so it is opt-in.
-- **Stream the experts.** A token routes 8 of 256 experts per layer — 583 MB per
-  token in the slim container, 777 MB in the reference one — plus 3.2 GB of dense
-  weights and a 545 MB q8 output head.
+- **Stream the experts.** A token routes 8 of 256 experts per layer — 600 MiB per
+  token in the slim container against 760 MiB in the reference one (622,592 KB of
+  expert weights per layer, a 32nd of it read) — plus 3.2 GB of dense weights and
+  a 545 MB q8 output head.
 - **Prefill never samples.** Every prompt token runs the stack, but only the last
   one needs logits, so the other `n-1` skip the output projection: 545 MB of reads
   per prompt token that nothing reads back.
@@ -182,6 +189,10 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 6. **The GPU offload is unproven on real cards.** The 8 GB rule is a device
    class, not a measurement on discrete hardware.
 7. **The server is plaintext and serial.** Put a reverse proxy in front.
+8. **Prefill is token-serial.** Each prompt token is its own matvec, so a prompt
+   costs roughly what its tokens cost to decode. One weight pass per batch of
+   prompt tokens (GEMM instead of GEMV) is the largest remaining optimisation
+   and is not implemented.
 
 ## Repository
 
