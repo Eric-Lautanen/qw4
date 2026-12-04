@@ -1068,7 +1068,7 @@ int qw4_model_pin_hot(qw4_model *m)
     return (int)(total >> 20);
 }
 
-static int forward_hc(qw4_state *s, int token, float **logits)
+static int forward_hc(qw4_state *s, int token, float **logits, int head)
 {
     const qw4_model *m = s->m;
     const qw4_config *c = &m->cfg;
@@ -1101,20 +1101,23 @@ static int forward_hc(qw4_state *s, int token, float **logits)
     }
 
     qw4_hc_mix(s->xn, NULL, s->res, &m->hc_head, n_embd, hc, c->rms_eps, s->hc_scratch);
-    qw4_matvec(s->logits, &m->lm_head, s->xn);
+    if (head) qw4_matvec(s->logits, &m->lm_head, s->xn);
     s->pos++;
-    if (logits) *logits = s->logits;
+    if (logits) *logits = head ? s->logits : NULL;
     return 0;
 }
 
 /* ---------------- full forward ---------------- */
-int qw4_forward(qw4_state *s, int token, float **logits)
+/* head = 0 runs the whole stack except the output projection. That projection
+ * is 545 MB of q8 weights -- a quarter of a token's traffic -- and only the
+ * last token of a prompt is ever sampled, so prefill skips it for the rest. */
+static int qw4_forward_opts(qw4_state *s, int token, float **logits, int head)
 {
     const qw4_model *m = s->m;
     const qw4_config *c = &m->cfg;
     int l;
 
-    if (c->hc > 0) return forward_hc(s, token, logits);
+    if (c->hc > 0) return forward_hc(s, token, logits, head);
 
     if (s->pos >= s->n_ctx) return -1;
     s->hist[s->pos] = token;
@@ -1140,8 +1143,18 @@ int qw4_forward(qw4_state *s, int token, float **logits)
     }
 
     norm_to(s->xn, s->x, (const float *)m->out_norm.p, c->n_embd, c->rms_eps);
-    qw4_matvec(s->logits, &m->lm_head, s->xn);
+    if (head) qw4_matvec(s->logits, &m->lm_head, s->xn);
     s->pos++;
-    if (logits) *logits = s->logits;
+    if (logits) *logits = head ? s->logits : NULL;
     return 0;
+}
+
+int qw4_forward(qw4_state *s, int token, float **logits)
+{
+    return qw4_forward_opts(s, token, logits, 1);
+}
+
+int qw4_forward_prefill(qw4_state *s, int token)
+{
+    return qw4_forward_opts(s, token, NULL, 0);
 }

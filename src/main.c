@@ -247,7 +247,10 @@ static int cmd_run(int argc, char **argv)
     t0 = qw4_time_ms();
     for (i = 0; i < nids; i++) {
         float *lg = NULL;
-        int rc = qw4_forward(st, ids[i] % m.cfg.vocab, &lg);
+        /* Only the final prompt token is sampled, so every earlier one runs the
+         * stack without the 545 MB output head. */
+        int rc = (i + 1 < nids) ? qw4_forward_prefill(st, ids[i] % m.cfg.vocab)
+                                : qw4_forward(st, ids[i] % m.cfg.vocab, &lg);
         if (rc != 0) { fprintf(stderr, "qw4: forward failed (%d)\n", rc); return 1; }
     }
     t1 = qw4_time_ms();

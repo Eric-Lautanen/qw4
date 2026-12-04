@@ -528,7 +528,9 @@ static int gen_run(slot *S, genjob *j, qw4_conn *c, sbuf *out_text)
         float *lg = NULL;
         int tok = j->ids[i];
         if (tok < 0 || tok >= S->model.cfg.vocab) tok = 0;
-        if (qw4_forward(S->state, tok, &lg) != 0) {
+        /* The head is only needed for the token the sampler sees. */
+        if (((i + 1 < j->n_ids) ? qw4_forward_prefill(S->state, tok)
+                                : qw4_forward(S->state, tok, &lg)) != 0) {
             free(recent);
             sb_free(&acc);
             return -1;

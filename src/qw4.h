@@ -346,6 +346,9 @@ void qw4_hw_print(const qw4_hw *hw, FILE *f);
 /* 1 when the device has enough memory of its own for the offload to be worth
  * offering. Decides what is offered; it is not a speed claim. */
 int  qw4_hw_gpu_useful(const qw4_hw *hw);
+/* Run the stack without the 545 MB output projection (prefill tokens that are
+ * never sampled). Use qw4_forward for the token whose logits you need. */
+int  qw4_forward_prefill(qw4_state *s, int token);
 /* Hand the load-time GPU decision to the offload backend (see gpu_accel.c). */
 void qw4_gpu_accel_auto(int on);
 
