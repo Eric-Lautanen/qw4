@@ -47,7 +47,7 @@ fi
 CFLAGS="$CFLAGS $ASM_DEFS"
 LIBS=""
 case "$(uname -s 2>/dev/null)" in
-    Linux|Darwin) LIBS="-lm" ;;
+    Linux|Darwin) LIBS="-lm -ldl" ;;  # dlopen for the optional GPU backend
     MINGW*|MSYS*|CYGWIN*) LIBS="-lws2_32" ;;
 esac
 
@@ -70,7 +70,7 @@ SERVE="src/serve.c src/http.c src/json.c"
 # build, because CORE is unconditional. An optional module that is absent simply
 # has no symbols, and any reference to one becomes a loud undefined-symbol error
 # at link time.
-OPT_C="src/gguf_dequant.c"
+OPT_C="src/gguf_dequant.c src/gpu_opencl.c"
 OPT_ASM="src/kernels_gguf_x86_64.S"
 
 OBJS=""

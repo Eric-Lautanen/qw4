@@ -21,7 +21,7 @@ CFLAGS  ?= -O3 -std=c11 -Wall -Wextra -Wno-unused-parameter -fno-strict-aliasing
 CPPFLAGS += -Isrc -D_FILE_OFFSET_BITS=64
 LDFLAGS ?=
 ifneq ($(OS),Windows_NT)
-  LDLIBS := -lm
+  LDLIBS := -lm -ldl   # dlopen for the optional GPU backend
 else
   # The HTTP harness needs Winsock, which is not part of libc on Windows.
   LDLIBS := -lws2_32
@@ -68,7 +68,7 @@ CPPFLAGS += $(ASM_DEFS)
 # Not a silent-skip trap: CORE_SRC is unconditional, so a missing required
 # source still fails; an absent optional module just has no symbols, and any
 # reference to one is a loud undefined-symbol error at link time.
-OPT_C_SRC   := $(wildcard src/gguf_dequant.c)
+OPT_C_SRC   := $(wildcard src/gguf_dequant.c) $(wildcard src/gpu_opencl.c)
 OPT_ASM_SRC := $(if $(filter x86_64 amd64,$(ARCH)),$(wildcard src/kernels_gguf_x86_64.S))
 
 CORE_OBJ := $(patsubst src/%.c,$(BUILD)/%.o,$(CORE_SRC) $(OPT_C_SRC))

@@ -1,10 +1,12 @@
-/* qw4 command line: inspect, plan, run, bench, selftest, serve. */
+/* qw4 command line: inspect, plan, run, bench, selftest, serve, gpu. */
 #define QW4_MATH_IMPL 1
 #include "qw4.h"
+#include "gpu.h"
 
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <math.h>
 
 /* Implemented in serve.c, which is linked into this binary only -- the tools
  * must not inherit a socket dependency. */
@@ -38,6 +40,7 @@ static void usage(void)
 "  tokenize <model.qw4> <text> encode then decode a string\n"
 "  selftest                    verify every assembly kernel against scalar C\n"
 "  serve   [model.qw4] [opts]  run the OpenAI-compatible HTTP API\n"
+"  gpu                         probe optional GPU and check matvec accuracy\n"
 "      --port <n>              listen port (default 8080)\n"
 "      --host <addr>           bind address (default 127.0.0.1)\n"
 "      --ctx <n>               context size (default: from the plan)\n"
@@ -480,6 +483,68 @@ static int cmd_bench(int argc, char **argv)
 }
 
 /* ------------------------------------------------------------------ */
+/* Optional GPU probe. It is a check, not an inference path: it proves the
+ * runtime-loaded backend exists and that its numbers match the CPU reference.
+ * No model is touched, and absence of OpenCL is a normal result. */
+static int cmd_gpu(int argc, char **argv)
+{
+    qw4_gpu *g = NULL;
+    qw4_gpu_buf *b;
+    char err[512] = {0};
+    int rows = argc > 2 ? atoi(argv[2]) : 5120;
+    int cols = argc > 3 ? atoi(argv[3]) : 2048;
+    int i, j, rc;
+    double diff = 0.0, t0, tg, tc;
+    float *w, *x, *yg, *yc;
+
+    if (rows < 32 || rows > 65536 || cols < 32 || cols > 8192 || cols % 32) {
+        fprintf(stderr, "qw4: gpu: use 32..65536 rows and 32..8192 cols (multiple of 32)\n");
+        return 1;
+    }
+    rc = qw4_gpu_open(&g, err, sizeof(err));
+    if (rc == 1) { printf("gpu: unavailable (%s)\n", err); return 0; }
+    if (rc != 0) { fprintf(stderr, "qw4: gpu: %s\n", err); return 1; }
+    printf("gpu: %s (%d compute units)\n", qw4_gpu_name(g), qw4_gpu_cus(g));
+    w = (float *)malloc((size_t)rows * cols * 4);
+    x = (float *)malloc((size_t)cols * 4);
+    yg = (float *)malloc((size_t)rows * 4);
+    yc = (float *)malloc((size_t)rows * 4);
+    if (!w || !x || !yg || !yc) { fprintf(stderr, "qw4: gpu: oom\n"); return 1; }
+    for (j = 0; j < cols; j++) x[j] = (float)(j % 13) * 0.01f - 0.06f;
+    for (i = 0; i < rows * cols; i++) w[i] = (float)((i * 37) % 101) * 0.0001f - 0.005f;
+    b = qw4_gpu_upload_f32(g, w, rows, cols, err, sizeof(err));
+    if (!b) { fprintf(stderr, "qw4: gpu: %s\n", err); return 1; }
+    if (qw4_gpu_matvec_f32(g, b, x, yg, err, sizeof(err)) != 0) {
+        fprintf(stderr, "qw4: gpu: %s\n", err); return 1;
+    }
+    for (i = 0; i < rows; i++) {
+        float s = 0.0f;
+        for (j = 0; j < cols; j++) s += w[(size_t)i * cols + j] * x[j];
+        yc[i] = s;
+        if (fabs((double)yg[i] - (double)s) > diff) diff = fabs((double)yg[i] - (double)s);
+    }
+    t0 = qw4_time_ms();
+    for (j = 0; j < 10; j++) qw4_gpu_matvec_f32(g, b, x, yg, err, sizeof(err));
+    tg = (qw4_time_ms() - t0) / 10.0;
+    t0 = qw4_time_ms();
+    for (j = 0; j < 10; j++)
+        for (i = 0; i < rows; i++) {
+            float s = 0.0f; int k;
+            for (k = 0; k < cols; k++) s += w[(size_t)i * cols + k] * x[k];
+            yc[i] = s;
+        }
+    tc = (qw4_time_ms() - t0) / 10.0;
+    printf("  matvec %dx%d: max diff %.3g  gpu %.2f ms  cpu scalar %.2f ms\n",
+           rows, cols, diff, tg, tc);
+    printf("  note: this is a correctness probe; throughput on an integrated GPU\n"
+           "        sharing host RAM is not a tokens/second measurement.\n");
+    qw4_gpu_buf_free(g, b);
+    qw4_gpu_close(g);
+    free(w); free(x); free(yg); free(yc);
+    return diff > 1e-3;
+}
+
+/* ------------------------------------------------------------------ */
 static uint64_t s_rng = 0x12345678ULL;
 static float rnd(void)
 {
@@ -694,6 +759,7 @@ int main(int argc, char **argv)
     if (!strcmp(cmd, "selftest")) return cmd_selftest();
     if (!strcmp(cmd, "bench")) return cmd_bench(argc, argv);
     if (!strcmp(cmd, "serve")) return qw4_serve_main(argc, argv);
+    if (!strcmp(cmd, "gpu")) return cmd_gpu(argc, argv);
     if (!strcmp(cmd, "-h") || !strcmp(cmd, "--help") || !strcmp(cmd, "help")) { usage(); return 0; }
     if (argc < 3) { usage(); return 1; }
     if (!strcmp(cmd, "inspect")) return cmd_inspect2(argv[2]);
