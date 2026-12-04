@@ -1,0 +1,54 @@
+# ---- build output -------------------------------------------------------
+# Everything generated lives under build/ and is reproducible from source.
+build/
+
+# ---- compiled objects and binaries --------------------------------------
+*.o
+*.obj
+*.a
+*.lib
+*.exe
+*.dll
+*.so
+*.dylib
+*.pdb
+*.ilk
+*.exp
+
+# ---- model weights and containers ---------------------------------------
+# A single checkpoint is 18-36 GB. These are never committed.
+*.qw4
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+models/
+weights/
+
+# ---- local tooling and editor cruft -------------------------------------
+.freebuff/
+.workbuddy-ai/
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+.clangd/
+compile_commands.json
+
+# ---- scratch ------------------------------------------------------------
+# If it starts with an underscore or looks like a temporary, it does not ship.
+_*
+*.tmp
+*.temp
+*.bak
+*.orig
+*.rej
+*.log
+*.stackdump
+core
+core.*

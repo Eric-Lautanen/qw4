@@ -1,0 +1,19 @@
+# Normalize line endings. The repo stores LF; checkouts on Windows get LF too,
+# because a CRLF in a .S file is a genuinely confusing assembler error and there
+# is no reason to risk it.
+* text=auto eol=lf
+
+*.c    text eol=lf
+*.h    text eol=lf
+*.S    text eol=lf
+*.sh   text eol=lf
+*.md   text eol=lf
+Makefile text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+
+# Weights and containers are opaque. Never diff them, never convert them.
+*.gguf       binary
+*.qw4        binary
+*.safetensors binary
+*.bin        binary

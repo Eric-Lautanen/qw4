@@ -1,0 +1,593 @@
+/*
+ * QW4 x86-64 kernels. Hand written AVX2 + FMA.
+ *
+ * Two ABIs from one source:
+ *   SysV  (Linux, macOS, BSD) : args rdi, rsi, rdx, rcx, r8, r9
+ *   Win64 (mingw, clang-cl)   : args rcx, rdx, r8, r9, [rsp+40]
+ * Each entry point moves its arguments into the SysV registers on Windows, so
+ * the bodies below are shared.
+ *
+ * IMPORTANT: only xmm0-5 / ymm0-5 are used. xmm6-15 are callee-saved on Win64,
+ * so touching them would corrupt the caller. r10 and r11 are scratch on both
+ * ABIs (all other GPRs used here are argument registers or caller-saved).
+ */
+#ifdef __APPLE__
+#  define SYM(x) _##x
+#else
+#  define SYM(x) x
+#endif
+
+.intel_syntax noprefix
+.text
+
+#if defined(__ELF__)
+#  define FUNC(n, sz) .globl SYM(n); .type SYM(n), @function; SYM(n):
+#else
+#  define FUNC(n, sz) .globl SYM(n); SYM(n):
+#endif
+
+/* rdi and rsi are callee-saved on Win64, caller-saved on SysV. */
+#ifdef _WIN32
+#  define ENTER_CALLEE  push rdi; push rsi
+#  define EXIT_CALLEE   pop rsi; pop rdi; ret
+#else
+#  define ENTER_CALLEE
+#  define EXIT_CALLEE   ret
+#endif
+
+/* ------------------------------------------------------------------ */
+/* float qw4_dot_f32_avx2(const float *a, const float *b, int n)       */
+/* ------------------------------------------------------------------ */
+FUNC(qw4_dot_f32_avx2, .-qw4_dot_f32_avx2)
+    ENTER_CALLEE
+#ifdef _WIN32
+    mov     rdi, rcx
+    mov     r10, r8
+    mov     rsi, rdx
+    mov     edx, r10d
+#endif
+    xor     eax, eax
+    vxorps  ymm0, ymm0, ymm0
+    vxorps  ymm1, ymm1, ymm1
+    vxorps  ymm2, ymm2, ymm2
+    vxorps  ymm3, ymm3, ymm3
+    mov     r9d, edx
+    and     r9d, -32
+    jz      .Ldf_tail
+
+.Ldf_loop:
+    vmovups ymm4, [rdi + rax*4]
+    vmovups ymm5, [rdi + rax*4 + 32]
+    vfmadd231ps ymm0, ymm4, [rsi + rax*4]
+    vfmadd231ps ymm1, ymm5, [rsi + rax*4 + 32]
+    vmovups ymm4, [rdi + rax*4 + 64]
+    vmovups ymm5, [rdi + rax*4 + 96]
+    vfmadd231ps ymm2, ymm4, [rsi + rax*4 + 64]
+    vfmadd231ps ymm3, ymm5, [rsi + rax*4 + 96]
+    add     eax, 32
+    cmp     eax, r9d
+    jb      .Ldf_loop
+
+    vaddps  ymm0, ymm0, ymm1
+    vaddps  ymm2, ymm2, ymm3
+    vaddps  ymm0, ymm0, ymm2
+    vextractf128 xmm1, ymm0, 1
+    vaddps  xmm0, xmm0, xmm1
+    vpermilps xmm1, xmm0, 0x4E
+    vaddps  xmm0, xmm0, xmm1
+    vpermilps xmm1, xmm0, 0xB1
+    vaddps  xmm0, xmm0, xmm1
+
+.Ldf_tail:
+    cmp     eax, edx
+    jge     .Ldf_done
+.Ldf_tail_loop:
+    vmovss  xmm1, [rdi + rax*4]
+    vmulss  xmm1, xmm1, [rsi + rax*4]
+    vaddss  xmm0, xmm0, xmm1
+    inc     eax
+    cmp     eax, edx
+    jl      .Ldf_tail_loop
+.Ldf_done:
+    vzeroupper
+    EXIT_CALLEE
+
+/* ------------------------------------------------------------------ */
+/* float qw4_dot_q8_avx2(const float *x, const void *blk, int n)       */
+/* block = { f32 d; int8 qs[32]; }  (36 bytes)                         */
+/* ------------------------------------------------------------------ */
+FUNC(qw4_dot_q8_avx2, .-qw4_dot_q8_avx2)
+    ENTER_CALLEE
+#ifdef _WIN32
+    mov     rdi, rcx
+    mov     r10, r8
+    mov     rsi, rdx
+    mov     edx, r10d
+#endif
+    vxorps  ymm0, ymm0, ymm0
+    shr     edx, 5
+    jz      .Ldq8_done
+    xor     eax, eax
+    mov     r11d, edx
+.Ldq8_loop:
+    imul    r10, rax, 36
+    mov     r9, rax
+    shl     r9, 7                   /* x byte offset = block * 128 */
+    vbroadcastss ymm1, [rsi + r10]
+    vpmovsxbd ymm2, qword ptr [rsi + r10 + 4]
+    vpmovsxbd ymm3, qword ptr [rsi + r10 + 12]
+    vcvtdq2ps ymm2, ymm2
+    vcvtdq2ps ymm3, ymm3
+    vmulps  ymm2, ymm2, ymm1
+    vmulps  ymm3, ymm3, ymm1
+    vfmadd231ps ymm0, ymm2, [rdi + r9]
+    vfmadd231ps ymm0, ymm3, [rdi + r9 + 32]
+    vpmovsxbd ymm2, qword ptr [rsi + r10 + 20]
+    vpmovsxbd ymm3, qword ptr [rsi + r10 + 28]
+    vcvtdq2ps ymm2, ymm2
+    vcvtdq2ps ymm3, ymm3
+    vmulps  ymm2, ymm2, ymm1
+    vmulps  ymm3, ymm3, ymm1
+    vfmadd231ps ymm0, ymm2, [rdi + r9 + 64]
+    vfmadd231ps ymm0, ymm3, [rdi + r9 + 96]
+    inc     eax
+    cmp     eax, r11d
+    jb      .Ldq8_loop
+
+    vextractf128 xmm1, ymm0, 1
+    vaddps  xmm0, xmm0, xmm1
+    vpermilps xmm1, xmm0, 0x4E
+    vaddps  xmm0, xmm0, xmm1
+    vpermilps xmm1, xmm0, 0xB1
+    vaddps  xmm0, xmm0, xmm1
+    vzeroupper
+    EXIT_CALLEE
+.Ldq8_done:
+    vxorps  xmm0, xmm0, xmm0
+    vzeroupper
+    EXIT_CALLEE
+
+/* ------------------------------------------------------------------ */
+/* float qw4_dot_q4_avx2(const float *x, const void *blk, int n)       */
+/* block = { f32 d; uint8 qs[16]; } (20 bytes)                         */
+/* elem j    = (qs[j] & 0xF) - 8      elements 0..15                   */
+/* elem j+16 = (qs[j] >> 4)  - 8      elements 16..31                  */
+/* ------------------------------------------------------------------ */
+FUNC(qw4_dot_q4_avx2, .-qw4_dot_q4_avx2)
+    ENTER_CALLEE
+#ifdef _WIN32
+    mov     rdi, rcx
+    mov     r10, r8
+    mov     rsi, rdx
+    mov     edx, r10d
+#endif
+    vxorps  ymm0, ymm0, ymm0
+    vpcmpeqd ymm2, ymm2, ymm2
+    vpsrld  ymm2, ymm2, 28          /* 0x0000000F in every dword */
+    vpcmpeqd ymm3, ymm3, ymm3
+    vpsrld  ymm3, ymm3, 31          /* 1 in every dword */
+    vpslld  ymm3, ymm3, 3           /* 8 in every dword */
+    shr     edx, 5
+    jz      .Ldq4_done
+    xor     eax, eax
+    mov     r11d, edx
+.Ldq4_loop:
+    imul    r10, rax, 20
+    mov     r9, rax
+    shl     r9, 7
+    vbroadcastss ymm1, [rsi + r10]
+    /* first eight packed bytes -> elements 0..7 and 16..23 */
+    vmovq   xmm4, qword ptr [rsi + r10 + 4]
+    vpmovzxbd ymm4, xmm4
+    vpand   ymm5, ymm4, ymm2
+    vpsrld  ymm4, ymm4, 4
+    vpand   ymm4, ymm4, ymm2
+    vpsubd  ymm5, ymm5, ymm3
+    vpsubd  ymm4, ymm4, ymm3
+    vcvtdq2ps ymm5, ymm5
+    vcvtdq2ps ymm4, ymm4
+    vmulps  ymm5, ymm5, ymm1
+    vmulps  ymm4, ymm4, ymm1
+    vfmadd231ps ymm0, ymm5, [rdi + r9]
+    vfmadd231ps ymm0, ymm4, [rdi + r9 + 64]
+    /* next eight packed bytes -> elements 8..15 and 24..31 */
+    vmovq   xmm4, qword ptr [rsi + r10 + 12]
+    vpmovzxbd ymm4, xmm4
+    vpand   ymm5, ymm4, ymm2
+    vpsrld  ymm4, ymm4, 4
+    vpand   ymm4, ymm4, ymm2
+    vpsubd  ymm5, ymm5, ymm3
+    vpsubd  ymm4, ymm4, ymm3
+    vcvtdq2ps ymm5, ymm5
+    vcvtdq2ps ymm4, ymm4
+    vmulps  ymm5, ymm5, ymm1
+    vmulps  ymm4, ymm4, ymm1
+    vfmadd231ps ymm0, ymm5, [rdi + r9 + 32]
+    vfmadd231ps ymm0, ymm4, [rdi + r9 + 96]
+    inc     eax
+    cmp     eax, r11d
+    jb      .Ldq4_loop
+
+    vextractf128 xmm1, ymm0, 1
+    vaddps  xmm0, xmm0, xmm1
+    vpermilps xmm1, xmm0, 0x4E
+    vaddps  xmm0, xmm0, xmm1
+    vpermilps xmm1, xmm0, 0xB1
+    vaddps  xmm0, xmm0, xmm1
+    vzeroupper
+    EXIT_CALLEE
+.Ldq4_done:
+    vxorps  xmm0, xmm0, xmm0
+    vzeroupper
+    EXIT_CALLEE
+
+/* ------------------------------------------------------------------ */
+/* void qw4_rmsnorm_avx2(float*out, const float*in, const float*w,     */
+/*                       int n, float eps)                             */
+/* out = in * (1/sqrt(mean(in^2)+eps)) * w                             */
+/* ------------------------------------------------------------------ */
+FUNC(qw4_rmsnorm_avx2, .-qw4_rmsnorm_avx2)
+#ifdef _WIN32
+    /* read the stack argument before pushing (pushes move [rsp+40]) */
+    movss   xmm0, dword ptr [rsp + 40]
+    ENTER_CALLEE
+    mov     rdi, rcx
+    mov     rsi, rdx
+    mov     r10, r8
+    mov     ecx, r9d
+    mov     rdx, r10
+#else
+    ENTER_CALLEE
+#endif
+    xor     eax, eax
+    vxorps  ymm2, ymm2, ymm2
+    mov     r8d, ecx
+    and     r8d, -16
+    test    r8d, r8d
+    jz      .Lrn_tail_start
+
+.Lrn_sum:
+    vmovups ymm3, [rsi + rax*4]
+    vmovups ymm4, [rsi + rax*4 + 32]
+    vfmadd231ps ymm2, ymm3, ymm3
+    vfmadd231ps ymm2, ymm4, ymm4
+    add     eax, 16
+    cmp     eax, r8d
+    jb      .Lrn_sum
+
+    vextractf128 xmm1, ymm2, 1
+    vaddps  xmm2, xmm2, xmm1
+    vpermilps xmm1, xmm2, 0x4E
+    vaddps  xmm2, xmm2, xmm1
+    vpermilps xmm1, xmm2, 0xB1
+    vaddps  xmm2, xmm2, xmm1
+
+.Lrn_tail_start:
+.Lrn_tail:
+    cmp     eax, ecx
+    jge     .Lrn_have_sum
+    vmovss  xmm3, [rsi + rax*4]
+    vmulss  xmm3, xmm3, xmm3
+    vaddss  xmm2, xmm2, xmm3
+    inc     eax
+    jmp     .Lrn_tail
+
+.Lrn_have_sum:
+    vcvtsi2ss xmm5, xmm5, ecx
+    vdivss  xmm2, xmm2, xmm5
+    vaddss  xmm2, xmm2, xmm0
+    vsqrtss xmm2, xmm2, xmm2
+    vmovss  xmm5, dword ptr [rip + .Lone]
+    vdivss  xmm2, xmm5, xmm2
+    vshufps xmm2, xmm2, xmm2, 0
+    vinsertf128 ymm2, ymm2, xmm2, 1
+
+    xor     eax, eax
+    mov     r9d, ecx
+    and     r9d, -8
+    test    r9d, r9d
+    jz      .Lrn_tail_out
+
+.Lrn_scale:
+    vmovups ymm3, [rsi + rax*4]
+    vmovups ymm4, [rdx + rax*4]
+    vmulps  ymm3, ymm3, ymm2
+    vmulps  ymm3, ymm3, ymm4
+    vmovups [rdi + rax*4], ymm3
+    add     eax, 8
+    cmp     eax, r9d
+    jb      .Lrn_scale
+
+.Lrn_tail_out:
+    cmp     eax, ecx
+    jge     .Lrn_done
+    vmovss  xmm3, [rsi + rax*4]
+    vmovss  xmm4, [rdx + rax*4]
+    vmulss  xmm3, xmm3, xmm2
+    vmulss  xmm3, xmm3, xmm4
+    vmovss  [rdi + rax*4], xmm3
+    inc     eax
+    jmp     .Lrn_tail_out
+
+.Lrn_done:
+    vzeroupper
+    EXIT_CALLEE
+
+/* ------------------------------------------------------------------ */
+/* void qw4_vec_add_avx2(float *dst, const float *src, int n)          */
+/* ------------------------------------------------------------------ */
+FUNC(qw4_vec_add_avx2, .-qw4_vec_add_avx2)
+    ENTER_CALLEE
+#ifdef _WIN32
+    mov     rdi, rcx
+    mov     r10, r8
+    mov     rsi, rdx
+    mov     edx, r10d
+#endif
+    xor     eax, eax
+    mov     r9d, edx
+    and     r9d, -8
+    jz      .Lva_tail
+.Lva_loop:
+    vmovups ymm0, [rdi + rax*4]
+    vaddps  ymm0, ymm0, [rsi + rax*4]
+    vmovups [rdi + rax*4], ymm0
+    add     eax, 8
+    cmp     eax, r9d
+    jb      .Lva_loop
+.Lva_tail:
+    cmp     eax, edx
+    jge     .Lva_done
+    vmovss  xmm0, [rdi + rax*4]
+    vaddss  xmm0, xmm0, [rsi + rax*4]
+    vmovss  [rdi + rax*4], xmm0
+    inc     eax
+    jmp     .Lva_tail
+.Lva_done:
+    vzeroupper
+    EXIT_CALLEE
+
+/* ------------------------------------------------------------------ */
+/* void qw4_vec_scale_avx2(float *x, float s, int n)                   */
+/* ------------------------------------------------------------------ */
+FUNC(qw4_vec_scale_avx2, .-qw4_vec_scale_avx2)
+    ENTER_CALLEE
+#ifdef _WIN32
+    mov     rdi, rcx
+    mov     r10, r8
+    mov     edx, r10d
+#endif
+    vbroadcastss ymm1, xmm1
+    xor     eax, eax
+    mov     r9d, edx
+    and     r9d, -8
+    jz      .Lvs_tail
+.Lvs_loop:
+    vmovups ymm0, [rdi + rax*4]
+    vmulps  ymm0, ymm0, ymm1
+    vmovups [rdi + rax*4], ymm0
+    add     eax, 8
+    cmp     eax, r9d
+    jb      .Lvs_loop
+.Lvs_tail:
+    cmp     eax, edx
+    jge     .Lvs_done
+    vmovss  xmm0, [rdi + rax*4]
+    vmulss  xmm0, xmm0, xmm1
+    vmovss  [rdi + rax*4], xmm0
+    inc     eax
+    jmp     .Lvs_tail
+.Lvs_done:
+    vzeroupper
+    EXIT_CALLEE
+
+.section .rodata
+.align 4
+.Lone:
+    .float 1.0
+#if defined(__ELF__)
+.section .note.GNU-stack,"",@progbits
+#endif
+
+/* ================================================================== */
+/* AVX-512 kernels.                                                    */
+/* NOTE: the rmsnorm constant above opens .rodata, so return to .text   */
+/* before emitting code again or the kernels land in read-only data.    */
+/* ================================================================== */
+.text
+/* ------------------------------------------------------------------ */
+/* Kernels                                                            */
+/* Zen4/Zen5, Skylake-SP and later. 512-bit: 16 floats or 16 dwords     */
+/* per vector, with vpmovzxbd / vpmovsxbd doing the quantised expand.   */
+/* Only zmm0-5 are needed on the f32 path; the q4 path also uses zmm6-7 */
+/* for its masks, whose low 128 bits are the only part Win64 requires  */
+/* us to preserve, so we spill xmm6-15 around the body.                */
+/* ================================================================== */
+#ifdef _WIN32
+#  define SAVE_XMM6_15  sub rsp, 160; \
+        vmovups [rsp+0], xmm6;   vmovups [rsp+16], xmm7; \
+        vmovups [rsp+32], xmm8;  vmovups [rsp+48], xmm9; \
+        vmovups [rsp+64], xmm10; vmovups [rsp+80], xmm11; \
+        vmovups [rsp+96], xmm12; vmovups [rsp+112], xmm13; \
+        vmovups [rsp+128], xmm14; vmovups [rsp+144], xmm15
+#  define REST_XMM6_15  vmovups xmm6, [rsp+0];   vmovups xmm7, [rsp+16]; \
+        vmovups xmm8, [rsp+32];  vmovups xmm9, [rsp+48]; \
+        vmovups xmm10, [rsp+64]; vmovups xmm11, [rsp+80]; \
+        vmovups xmm12, [rsp+96]; vmovups xmm13, [rsp+112]; \
+        vmovups xmm14, [rsp+128]; vmovups xmm15, [rsp+144]; \
+        add rsp, 160
+#else
+#  define SAVE_XMM6_15
+#  define REST_XMM6_15
+#endif
+
+/* float qw4_dot_f32_avx512(const float *a, const float *b, int n) */
+FUNC(qw4_dot_f32_avx512, .-qw4_dot_f32_avx512)
+    ENTER_CALLEE
+#ifdef _WIN32
+    mov     rdi, rcx
+    mov     r10, r8
+    mov     rsi, rdx
+    mov     edx, r10d
+#endif
+    vpxord  zmm0, zmm0, zmm0
+    vpxord  zmm1, zmm1, zmm1
+    vpxord  zmm2, zmm2, zmm2
+    vpxord  zmm3, zmm3, zmm3
+    xor     eax, eax
+    mov     r9d, edx
+    and     r9d, -64
+    jz      .Ldf5_tail
+
+.Ldf5_loop:
+    vmovups zmm4, [rdi + rax*4]
+    vmovups zmm5, [rsi + rax*4]
+    vfmadd231ps zmm0, zmm4, zmm5
+    vmovups zmm4, [rdi + rax*4 + 64]
+    vmovups zmm5, [rsi + rax*4 + 64]
+    vfmadd231ps zmm1, zmm4, zmm5
+    vmovups zmm4, [rdi + rax*4 + 128]
+    vmovups zmm5, [rsi + rax*4 + 128]
+    vfmadd231ps zmm2, zmm4, zmm5
+    vmovups zmm4, [rdi + rax*4 + 192]
+    vmovups zmm5, [rsi + rax*4 + 192]
+    vfmadd231ps zmm3, zmm4, zmm5
+    add     eax, 64
+    cmp     eax, r9d
+    jb      .Ldf5_loop
+
+    vaddps  zmm0, zmm0, zmm1
+    vaddps  zmm2, zmm2, zmm3
+    vaddps  zmm0, zmm0, zmm2
+    vextractf64x4 ymm1, zmm0, 1
+    vaddps  ymm0, ymm0, ymm1
+    vextractf128 xmm1, ymm0, 1
+    vaddps  xmm0, xmm0, xmm1
+    vpermilps xmm1, xmm0, 0x4E
+    vaddps  xmm0, xmm0, xmm1
+    vpermilps xmm1, xmm0, 0xB1
+    vaddps  xmm0, xmm0, xmm1
+
+.Ldf5_tail:
+    cmp     eax, edx
+    jge     .Ldf5_done
+.Ldf5_tail_loop:
+    vmovss  xmm1, [rdi + rax*4]
+    vmulss  xmm1, xmm1, [rsi + rax*4]
+    vaddss  xmm0, xmm0, xmm1
+    inc     eax
+    cmp     eax, edx
+    jl      .Ldf5_tail_loop
+.Ldf5_done:
+    vzeroupper
+    EXIT_CALLEE
+
+/* float qw4_dot_q8_avx512(const float *x, const void *blk, int n) */
+FUNC(qw4_dot_q8_avx512, .-qw4_dot_q8_avx512)
+    ENTER_CALLEE
+#ifdef _WIN32
+    mov     rdi, rcx
+    mov     r10, r8
+    mov     rsi, rdx
+    mov     edx, r10d
+#endif
+    vpxord  zmm0, zmm0, zmm0
+    shr     edx, 5
+    jz      .Ldq85_done
+    xor     eax, eax
+    mov     r11d, edx
+
+.Ldq85_loop:
+    imul    r10, rax, 36
+    mov     r9, rax
+    shl     r9, 7
+    vbroadcastss zmm1, dword ptr [rsi + r10]
+    vpmovsxbd zmm2, xmmword ptr [rsi + r10 + 4]
+    vpmovsxbd zmm3, xmmword ptr [rsi + r10 + 20]
+    vcvtdq2ps zmm2, zmm2
+    vcvtdq2ps zmm3, zmm3
+    vmulps  zmm2, zmm2, zmm1
+    vmulps  zmm3, zmm3, zmm1
+    vmovups zmm4, [rdi + r9]
+    vfmadd231ps zmm0, zmm2, zmm4
+    vmovups zmm4, [rdi + r9 + 64]
+    vfmadd231ps zmm0, zmm3, zmm4
+    inc     eax
+    cmp     eax, r11d
+    jb      .Ldq85_loop
+
+    vextractf64x4 ymm1, zmm0, 1
+    vaddps  ymm0, ymm0, ymm1
+    vextractf128 xmm1, ymm0, 1
+    vaddps  xmm0, xmm0, xmm1
+    vpermilps xmm1, xmm0, 0x4E
+    vaddps  xmm0, xmm0, xmm1
+    vpermilps xmm1, xmm0, 0xB1
+    vaddps  xmm0, xmm0, xmm1
+    vzeroupper
+    EXIT_CALLEE
+.Ldq85_done:
+    vxorps  xmm0, xmm0, xmm0
+    vzeroupper
+    EXIT_CALLEE
+
+/* float qw4_dot_q4_avx512(const float *x, const void *blk, int n) */
+FUNC(qw4_dot_q4_avx512, .-qw4_dot_q4_avx512)
+    ENTER_CALLEE
+    SAVE_XMM6_15
+#ifdef _WIN32
+    mov     rdi, rcx
+    mov     r10, r8
+    mov     rsi, rdx
+    mov     edx, r10d
+#endif
+    vpxord  zmm0, zmm0, zmm0
+    vpternlogd zmm6, zmm6, zmm6, 0xFF      /* all ones */
+    vpsrld  zmm6, zmm6, 28                 /* 0x0F per dword */
+    vpternlogd zmm7, zmm7, zmm7, 0xFF
+    vpsrld  zmm7, zmm7, 31
+    vpslld  zmm7, zmm7, 3                  /* 8 per dword */
+    shr     edx, 5
+    jz      .Ldq45_done
+    xor     eax, eax
+    mov     r11d, edx
+
+.Ldq45_loop:
+    imul    r10, rax, 20
+    mov     r9, rax
+    shl     r9, 7
+    vbroadcastss zmm1, dword ptr [rsi + r10]
+    vpmovzxbd zmm2, xmmword ptr [rsi + r10 + 4]
+    vpandd  zmm3, zmm2, zmm6
+    vpsrld  zmm2, zmm2, 4
+    vpandd  zmm2, zmm2, zmm6
+    vpsubd  zmm3, zmm3, zmm7
+    vpsubd  zmm2, zmm2, zmm7
+    vcvtdq2ps zmm3, zmm3
+    vcvtdq2ps zmm2, zmm2
+    vmulps  zmm3, zmm3, zmm1
+    vmulps  zmm2, zmm2, zmm1
+    vmovups zmm4, [rdi + r9]
+    vfmadd231ps zmm0, zmm3, zmm4
+    vmovups zmm4, [rdi + r9 + 64]
+    vfmadd231ps zmm0, zmm2, zmm4
+    inc     eax
+    cmp     eax, r11d
+    jb      .Ldq45_loop
+
+    vextractf64x4 ymm1, zmm0, 1
+    vaddps  ymm0, ymm0, ymm1
+    vextractf128 xmm1, ymm0, 1
+    vaddps  xmm0, xmm0, xmm1
+    vpermilps xmm1, xmm0, 0x4E
+    vaddps  xmm0, xmm0, xmm1
+    vpermilps xmm1, xmm0, 0xB1
+    vaddps  xmm0, xmm0, xmm1
+    REST_XMM6_15
+    vzeroupper
+    EXIT_CALLEE
+.Ldq45_done:
+    vxorps  xmm0, xmm0, xmm0
+    REST_XMM6_15
+    vzeroupper
+    EXIT_CALLEE

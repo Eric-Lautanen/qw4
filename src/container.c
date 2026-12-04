@@ -1,0 +1,426 @@
+/* Container (.qw4) loader, tensor resolution and matvec entry points. */
+#define QW4_MATH_IMPL 1
+#include "qw4.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+
+/* ------------------------------------------------------------------ */
+/* helpers                                                             */
+/* ------------------------------------------------------------------ */
+static void set_err(char *err, size_t len, const char *msg)
+{
+    if (err && len) snprintf(err, len, "%s", msg);
+}
+
+const qw4_tensor_hdr *qw4_tensor_find(const qw4_model *m, const char *name)
+{
+    int i;
+    for (i = 0; i < m->n_tensors; i++)
+        if (!strcmp(m->tensors[i].name, name)) return &m->tensors[i];
+    return NULL;
+}
+
+static const qw4_tensor_hdr *need(const qw4_model *m, const char *name, char *err, size_t errlen)
+{
+    const qw4_tensor_hdr *t = qw4_tensor_find(m, name);
+    if (!t && err && errlen) snprintf(err, errlen, "missing tensor '%s'", name);
+    return t;
+}
+
+/* fill a qw4_mat from a tensor; rows/cols may be 0 when the tensor is 1-D */
+static void as_mat(qw4_mat *mat, const qw4_model *m, const qw4_tensor_hdr *t)
+{
+    mat->p = m->map + t->offset;
+    mat->dtype = t->dtype;
+    mat->cols = (int)t->shape[0];
+    mat->rows = t->ndim >= 2 ? (int)t->shape[1] : 1;
+    mat->off = t->offset;
+}
+
+static float *as_vec(const qw4_model *m, const qw4_tensor_hdr *t)
+{
+    return (float *)(m->map + t->offset);
+}
+
+/* metadata: "key = value" lines */
+static int meta_get_int(const char *meta, size_t len, const char *key, int def)
+{
+    const char *p = meta;
+    size_t klen = strlen(key);
+    while (p && (size_t)(p - meta) < len) {
+        const char *eol = memchr(p, '\n', len - (size_t)(p - meta));
+        if (!eol) eol = meta + len;
+        if ((size_t)(eol - p) > klen && !strncmp(p, key, klen)) {
+            const char *c = p + klen;
+            while (c < eol && (*c == ' ' || *c == '=' || *c == '\t')) c++;
+            return atoi(c);
+        }
+        p = eol + 1;
+    }
+    return def;
+}
+
+static float meta_get_float(const char *meta, size_t len, const char *key, float def)
+{
+    const char *p = meta;
+    size_t klen = strlen(key);
+    while (p && (size_t)(p - meta) < len) {
+        const char *eol = memchr(p, '\n', len - (size_t)(p - meta));
+        if (!eol) eol = meta + len;
+        if ((size_t)(eol - p) > klen && !strncmp(p, key, klen)) {
+            const char *c = p + klen;
+            while (c < eol && (*c == ' ' || *c == '=' || *c == '\t')) c++;
+            return (float)atof(c);
+        }
+        p = eol + 1;
+    }
+    return def;
+}
+
+/* ------------------------------------------------------------------ */
+/* dequantisation                                                      */
+/* ------------------------------------------------------------------ */
+void qw4_dequant_row(float *dst, const qw4_mat *m, int row)
+{
+    int j;
+    switch (m->dtype) {
+    case QT_F32: {
+        const float *src = (const float *)m->p + (size_t)row * m->cols;
+        memcpy(dst, src, (size_t)m->cols * sizeof(float));
+        break;
+    }
+    case QT_Q8: {
+        const uint8_t *src = m->p + (size_t)row * (size_t)(m->cols / QT_Q8_BLOCK) * QT_Q8_BYTES;
+        int nb = m->cols / QT_Q8_BLOCK, b;
+        for (b = 0; b < nb; b++) {
+            float d;
+            memcpy(&d, src + (size_t)b * QT_Q8_BYTES, 4);
+            for (j = 0; j < QT_Q8_BLOCK; j++)
+                dst[b * QT_Q8_BLOCK + j] =
+                    d * (float)((const int8_t *)(src + (size_t)b * QT_Q8_BYTES + 4))[j];
+        }
+        break;
+    }
+    case QT_Q4: {
+        const uint8_t *src = m->p + (size_t)row * (size_t)(m->cols / QT_Q4_BLOCK) * QT_Q4_BYTES;
+        int nb = m->cols / QT_Q4_BLOCK, b;
+        for (b = 0; b < nb; b++) {
+            const uint8_t *q = src + (size_t)b * QT_Q4_BYTES;
+            float d;
+            memcpy(&d, q, 4);
+            for (j = 0; j < 16; j++) {
+                dst[b * QT_Q4_BLOCK + j] = d * (float)((int)(q[4 + j] & 0x0F) - 8);
+                dst[b * QT_Q4_BLOCK + j + 16] = d * (float)((int)(q[4 + j] >> 4) - 8);
+            }
+        }
+        break;
+    }
+    case QT_F16: {
+        const uint16_t *src = (const uint16_t *)m->p + (size_t)row * m->cols;
+        for (j = 0; j < m->cols; j++) {
+            uint32_t h = src[j];
+            uint32_t sign = (h & 0x8000u) << 16;
+            int32_t exp = (h >> 10) & 0x1F;
+            uint32_t mant = h & 0x3FFu;
+            uint32_t bits;
+            if (exp == 0) {
+                if (mant == 0) { bits = sign; }
+                else {
+                    exp = 1;
+                    while (!(mant & 0x400u)) { mant <<= 1; exp--; }
+                    mant &= 0x3FFu;
+                    bits = sign | ((uint32_t)(exp + 112) << 23) | (mant << 13);
+                }
+            } else if (exp == 31) {
+                bits = sign | 0x7F800000u | (mant << 13);
+            } else {
+                bits = sign | ((uint32_t)(exp + 112) << 23) | (mant << 13);
+            }
+            memcpy(&dst[j], &bits, 4);
+        }
+        break;
+    }
+    default:
+        memset(dst, 0, (size_t)m->cols * sizeof(float));
+        break;
+    }
+}
+
+float qw4_row_dot(const float *x, const qw4_mat *m, int row)
+{
+    switch (m->dtype) {
+    case QT_F32:
+        return g_kern.dot_f32(x, (const float *)m->p + (size_t)row * m->cols, m->cols);
+    case QT_Q8:
+        return g_kern.dot_q8(x, m->p + (size_t)row * (size_t)(m->cols / 32) * QT_Q8_BYTES, m->cols);
+    case QT_Q4:
+        return g_kern.dot_q4(x, m->p + (size_t)row * (size_t)(m->cols / 32) * QT_Q4_BYTES, m->cols);
+    case QT_F16: {
+        float acc = 0.0f;
+        const uint16_t *src = (const uint16_t *)m->p + (size_t)row * m->cols;
+        int j;
+        for (j = 0; j < m->cols; j++) {
+            uint32_t h = src[j], sign = (h & 0x8000u) << 16;
+            int32_t e2 = (h >> 10) & 0x1F;
+            uint32_t mant = h & 0x3FFu, bits;
+            if (e2 == 0) {
+                if (mant == 0) bits = sign;
+                else { e2 = 1; while (!(mant & 0x400u)) { mant <<= 1; e2--; }
+                       mant &= 0x3FFu; bits = sign | ((uint32_t)(e2 + 112) << 23) | (mant << 13); }
+            } else if (e2 == 31) bits = sign | 0x7F800000u | (mant << 13);
+            else bits = sign | ((uint32_t)(e2 + 112) << 23) | (mant << 13);
+            {
+                float f;
+                memcpy(&f, &bits, 4);
+                acc += x[j] * f;
+            }
+        }
+        return acc;
+    }
+    default:
+        return 0.0f;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* parallel matvec                                                     */
+/* ------------------------------------------------------------------ */
+typedef struct {
+    float *out;
+    const qw4_mat *m;
+    const float *x;
+    int row0, rows;
+} mv_task;
+
+static void mv_worker(void *ctx, int t)
+{
+    mv_task *mv = (mv_task *)ctx;
+    int r;
+    for (r = mv->row0 + t; r < mv->row0 + mv->rows; r += qw4_pool_threads())
+        mv->out[r - mv->row0] = qw4_row_dot(mv->x, mv->m, r);
+}
+
+void qw4_matvec(float *out, const qw4_mat *mat, const float *x)
+{
+    qw4_matvec_ex(out, mat, x, 0, mat->rows);
+}
+
+void qw4_matvec_ex(float *out, const qw4_mat *mat, const float *x, int row0, int row1)
+{
+    int rows = row1 - row0, nt = qw4_pool_threads();
+    long long work = (long long)rows * mat->cols;
+    mv_task mv;
+    if (rows <= 0) return;
+    mv.out = out;
+    mv.m = mat;
+    mv.x = x;
+    mv.row0 = row0;
+    mv.rows = rows;
+    if (work >= 262144 && nt > 1) {
+        qw4_parallel_for(nt, mv_worker, &mv);
+    } else {
+        int r;
+        for (r = row0; r < row1; r++) out[r - row0] = qw4_row_dot(x, mat, r);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* model load                                                          */
+/* ------------------------------------------------------------------ */
+static int load_layers(qw4_model *m, char *err, size_t errlen)
+{
+    qw4_config *c = &m->cfg;
+    int l;
+    m->layers = (qw4_layer *)calloc((size_t)c->n_layer, sizeof(qw4_layer));
+    if (!m->layers) { set_err(err, errlen, "out of memory"); return -1; }
+
+    for (l = 0; l < c->n_layer; l++) {
+        qw4_layer *L = &m->layers[l];
+        const qw4_tensor_hdr *t;
+        char nm[QW4_NAME_MAX];
+
+        snprintf(nm, sizeof(nm), "blk.%d.attn_norm.weight", l);
+        if (!(t = need(m, nm, err, errlen))) return -1;
+        L->attn_norm = as_vec(m, t);
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_norm.weight", l);
+        if (!(t = need(m, nm, err, errlen))) return -1;
+        L->ffn_norm = as_vec(m, t);
+
+        L->is_linear = ((l % 4) != 3);
+
+#define OPT(mat_, e1, e2) do { \
+            snprintf(nm, sizeof(nm), e1, l, e2); \
+            t = qw4_tensor_find(m, nm); \
+            if (t) as_mat(&mat_, m, t); else { mat_.p = NULL; mat_.rows = 0; mat_.cols = 0; } \
+        } while (0)
+#define REQ(mat_, e1, e2) do { \
+            snprintf(nm, sizeof(nm), e1, l, e2); \
+            if (!(t = need(m, nm, err, errlen))) return -1; \
+            as_mat(&mat_, m, t); \
+        } while (0)
+
+        if (L->is_linear) {
+            REQ(L->qk, "blk.%d.gdn.%s.weight", "qk");
+            REQ(L->v, "blk.%d.gdn.%s.weight", "v");
+            REQ(L->a, "blk.%d.gdn.%s.weight", "a");
+            REQ(L->b, "blk.%d.gdn.%s.weight", "b");
+            REQ(L->z, "blk.%d.gdn.%s.weight", "z");
+            REQ(L->out, "blk.%d.gdn.%s.weight", "out");
+            snprintf(nm, sizeof(nm), "blk.%d.gdn.conv.weight", l);
+            if (!(t = need(m, nm, err, errlen))) return -1;
+            L->conv_w = as_vec(m, t);
+            L->conv_ch = (int)t->shape[0];
+            L->conv_len = (int)t->shape[1];
+            snprintf(nm, sizeof(nm), "blk.%d.gdn.dt.bias", l);
+            if ((t = qw4_tensor_find(m, nm))) L->dt_bias = as_vec(m, t);
+            snprintf(nm, sizeof(nm), "blk.%d.gdn.a_log", l);
+            if ((t = qw4_tensor_find(m, nm))) L->alog = as_vec(m, t);
+        } else {
+            REQ(L->wq, "blk.%d.sa.%s.weight", "q");
+            REQ(L->wkv, "blk.%d.sa.%s.weight", "kv");
+            REQ(L->wo, "blk.%d.sa.%s.weight", "o");
+            REQ(L->wq_idx, "blk.%d.sa.idx.%s.weight", "q");
+            REQ(L->wk_idx, "blk.%d.sa.idx.%s.weight", "k");
+        }
+
+        REQ(L->router, "blk.%d.moe.%s.weight", "router");
+        REQ(L->sh_gate, "blk.%d.moe.shared.%s", "gate");
+        REQ(L->sh_up, "blk.%d.moe.shared.%s", "up");
+        REQ(L->sh_down, "blk.%d.moe.shared.%s", "down");
+        REQ(L->e_gate, "blk.%d.moe.exp.%s", "gate");
+        REQ(L->e_up, "blk.%d.moe.exp.%s", "up");
+        REQ(L->e_down, "blk.%d.moe.exp.%s", "down");
+
+        OPT(L->gr_u, "blk.%d.gr.%s", "u");
+        OPT(L->gr_v, "blk.%d.gr.%s", "v");
+        OPT(L->gr_g, "blk.%d.gr.%s", "g");
+#undef OPT
+#undef REQ
+    }
+    return 0;
+}
+
+int qw4_model_load(const char *path, qw4_model *m, char *err, size_t errlen)
+{
+    const qw4_disk_hdr *h;
+    int i;
+
+    memset(m, 0, sizeof(*m));
+    snprintf(m->path, sizeof(m->path), "%s", path);
+    m->map = (uint8_t *)qw4_map_file(path, &m->map_size, &m->owns_map);
+    if (!m->map) { set_err(err, errlen, "cannot map model file"); return -1; }
+    if (m->map_size < sizeof(qw4_disk_hdr)) { set_err(err, errlen, "file too small"); goto fail; }
+
+    h = (const qw4_disk_hdr *)m->map;
+    if (memcmp(h->magic, "QW4C", 4) != 0) { set_err(err, errlen, "bad magic (expected QW4C)"); goto fail; }
+    if (h->version != QW4_VERSION) { set_err(err, errlen, "unsupported container version"); goto fail; }
+    if (h->hdr_bytes != sizeof(qw4_tensor_hdr)) { set_err(err, errlen, "tensor header size mismatch"); goto fail; }
+    if (h->tensor_hdr_off + (uint64_t)h->n_tensors * h->hdr_bytes > m->map_size) {
+        set_err(err, errlen, "tensor directory out of range"); goto fail;
+    }
+    if (!h->n_tensors || h->n_tensors > 100000) { set_err(err, errlen, "bad tensor count"); goto fail; }
+
+    m->n_tensors = (int)h->n_tensors;
+    m->tensors = (qw4_tensor_hdr *)calloc((size_t)m->n_tensors, sizeof(qw4_tensor_hdr));
+    if (!m->tensors) { set_err(err, errlen, "out of memory"); goto fail; }
+    memcpy(m->tensors, m->map + h->tensor_hdr_off,
+           (size_t)m->n_tensors * sizeof(qw4_tensor_hdr));
+
+    for (i = 0; i < m->n_tensors; i++) {
+        qw4_tensor_hdr *t = &m->tensors[i];
+        t->name[QW4_NAME_MAX - 1] = 0;
+        if (t->offset + t->nbytes > m->map_size) { set_err(err, errlen, "tensor out of range"); goto fail; }
+        if (t->dtype == QT_Q8 && (t->shape[0] % 32) != 0) { set_err(err, errlen, "q8 width not a multiple of 32"); goto fail; }
+        if (t->dtype == QT_Q4 && (t->shape[0] % 32) != 0) { set_err(err, errlen, "q4 width not a multiple of 32"); goto fail; }
+    }
+
+    m->meta = (char *)(m->map + h->meta_off);
+    m->meta_len = (size_t)h->meta_len;
+
+    {
+        qw4_config *c = &m->cfg;
+        memset(c, 0, sizeof(*c));
+        c->n_layer        = meta_get_int(m->meta, m->meta_len, "n_layer", 40);
+        c->n_embd         = meta_get_int(m->meta, m->meta_len, "n_embd", 2048);
+        c->vocab          = meta_get_int(m->meta, m->meta_len, "vocab", 248320);
+        c->n_gdn_qk_heads = meta_get_int(m->meta, m->meta_len, "gdn_qk_heads", 16);
+        c->n_gdn_v_heads  = meta_get_int(m->meta, m->meta_len, "gdn_v_heads", 32);
+        c->gdn_head_dim   = meta_get_int(m->meta, m->meta_len, "gdn_head_dim", 128);
+        c->gdn_conv       = meta_get_int(m->meta, m->meta_len, "gdn_conv", 4);
+        c->n_q_heads      = meta_get_int(m->meta, m->meta_len, "q_heads", 16);
+        c->n_kv_heads     = meta_get_int(m->meta, m->meta_len, "kv_heads", 2);
+        c->head_dim       = meta_get_int(m->meta, m->meta_len, "head_dim", 256);
+        c->rope_dim       = meta_get_int(m->meta, m->meta_len, "rope_dim", 64);
+        c->idx_heads      = meta_get_int(m->meta, m->meta_len, "idx_heads", 4);
+        c->idx_head_dim   = meta_get_int(m->meta, m->meta_len, "idx_head_dim", 128);
+        c->rope_theta     = meta_get_float(m->meta, m->meta_len, "rope_theta", 1000000.0f);
+        c->sparse_block   = meta_get_int(m->meta, m->meta_len, "sparse_block", 4);
+        c->sparse_budget  = meta_get_int(m->meta, m->meta_len, "sparse_budget", 2048);
+        c->n_expert       = meta_get_int(m->meta, m->meta_len, "n_expert", 256);
+        c->n_expert_used  = meta_get_int(m->meta, m->meta_len, "n_expert_used", 8);
+        c->n_shared_expert= meta_get_int(m->meta, m->meta_len, "n_shared_expert", 1);
+        c->moe_ff         = meta_get_int(m->meta, m->meta_len, "moe_ff", 512);
+        c->ngram_layer    = meta_get_int(m->meta, m->meta_len, "ngram_layer", 2);
+        c->ngram_rows     = meta_get_int(m->meta, m->meta_len, "ngram_rows", 16);
+        c->gr_branches    = meta_get_int(m->meta, m->meta_len, "gr_branches", 0);
+        c->gr_rank        = meta_get_int(m->meta, m->meta_len, "gr_rank", 256);
+        c->rms_eps        = meta_get_float(m->meta, m->meta_len, "rms_eps", 1e-6f);
+        c->ctx_max        = meta_get_int(m->meta, m->meta_len, "ctx_max", 1048576);
+        m->token_eos      = (uint32_t)meta_get_int(m->meta, m->meta_len, "eos", 0);
+        m->token_bos      = (uint32_t)meta_get_int(m->meta, m->meta_len, "bos", 1);
+        m->token_im_start = (uint32_t)meta_get_int(m->meta, m->meta_len, "im_start", 0);
+        m->token_im_end   = (uint32_t)meta_get_int(m->meta, m->meta_len, "im_end", 0);
+    }
+
+    {
+        const qw4_tensor_hdr *t;
+        t = need(m, "token_embd.weight", err, errlen);
+        if (!t) goto fail;
+        as_mat(&m->tok_embd, m, t);
+
+        m->cfg.vocab = m->tok_embd.rows;
+
+        t = need(m, "output_norm.weight", err, errlen);
+        if (!t) goto fail;
+        as_mat(&m->out_norm, m, t);
+
+        t = qw4_tensor_find(m, "output.weight");
+        if (!t) t = qw4_tensor_find(m, "token_embd.weight"); /* tied embeddings */
+        if (!t) { set_err(err, errlen, "missing output projection"); goto fail; }
+        as_mat(&m->lm_head, m, t);
+
+        t = qw4_tensor_find(m, "ngram.table");
+        if (t) {
+            as_mat(&m->ngram, m, t);
+            m->ngram_vocab = t->ndim >= 2 ? t->shape[1] : 0;
+        } else {
+            m->ngram.p = NULL;
+            m->ngram.rows = 0;
+        }
+
+        t = qw4_tensor_find(m, "__vocab");
+        if (t) { m->vocab_blob = m->map + t->offset; m->vocab_blob_len = (size_t)t->nbytes; }
+        t = qw4_tensor_find(m, "__merges");
+        if (t) { m->merge_blob = m->map + t->offset; m->merge_blob_len = (size_t)t->nbytes; }
+    }
+
+    if (load_layers(m, err, errlen) != 0) goto fail;
+    return 0;
+
+fail:
+    qw4_model_free(m);
+    return -1;
+}
+
+void qw4_model_free(qw4_model *m)
+{
+    if (!m) return;
+    free(m->layers);
+    m->layers = NULL;
+    free(m->tensors);
+    m->tensors = NULL;
+    if (m->map) qw4_unmap_file(m->map, m->map_size, m->owns_map);
+    m->map = NULL;
+}

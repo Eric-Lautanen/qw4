@@ -1,0 +1,660 @@
+/* qw4 command line: inspect, plan, run, bench, selftest. */
+#define QW4_MATH_IMPL 1
+#include "qw4.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+static void usage(void)
+{
+    printf(
+"qw4 - portable inference engine for Qwen4-35B-A3B\n"
+"\n"
+"usage: qw4 <command> [options]\n"
+"\n"
+"  info                        probe this machine and show its capabilities\n"
+"  inspect <model.qw4>         print the model config and tensor directory\n"
+"  plan    <model.qw4>         probe hardware and show the auto-tuned plan\n"
+"  run     <model.qw4> [opts]  generate text\n"
+"      --prompt <text>         prompt (default: \"hello\")\n"
+"      --tokens <n>            tokens to generate (default: 32)\n"
+"      --ctx <n>               context size (default: from the plan)\n"
+"      --threads <n>           worker threads (default: from the plan)\n"
+"      --temp <f>              temperature (default: 0.7)\n"
+"      --top-k <n>             default 20\n"
+"      --top-p <f>             default 0.80\n"
+"      --seed <n>              default 12345\n"
+        "      --expert-cache <mb>     expert slabs held resident (default: from the plan)\n"
+        "      --expert-slots <n>      same, in units of one expert across all layers\n"
+"  bench   [model.qw4]         measure kernel throughput\n"
+"  tokenize <model.qw4> <text> encode then decode a string\n"
+"  selftest                    verify every assembly kernel against scalar C\n");
+}
+
+static const char *arg_val(int argc, char **argv, const char *key, const char *def)
+{
+    int i;
+    for (i = 0; i < argc - 1; i++)
+        if (!strcmp(argv[i], key)) return argv[i + 1];
+    return def;
+}
+
+static int arg_int(int argc, char **argv, const char *key, int def)
+{
+    const char *v = arg_val(argc, argv, key, NULL);
+    return v ? atoi(v) : def;
+}
+
+static float arg_float(int argc, char **argv, const char *key, float def)
+{
+    const char *v = arg_val(argc, argv, key, NULL);
+    return v ? (float)atof(v) : def;
+}
+
+/* ------------------------------------------------------------------ */
+static int cmd_info(void)
+{
+    qw4_hw hw;
+    printf("qw4 %s - hardware probe\n", g_kern.isa);
+    qw4_hw_probe(&hw, NULL);
+    qw4_hw_print(&hw, stdout);
+    return 0;
+}
+
+static void print_config(const qw4_model *m)
+{
+    const qw4_config *c = &m->cfg;
+    printf("  hidden        %d\n", c->n_embd);
+    printf("  layers        %d\n", c->n_layer);
+    printf("  vocab         %d\n", c->vocab);
+    printf("  gated deltanet %d v-heads / %d qk-heads x %d\n",
+           c->n_gdn_v_heads, c->n_gdn_qk_heads, c->gdn_head_dim);
+    printf("  sparse attn   %d q-heads / %d kv-heads x %d, rope %d, budget %d tokens\n",
+           c->n_q_heads, c->n_kv_heads, c->head_dim, c->rope_dim, c->sparse_budget);
+    printf("  indexer       %d heads x %d\n", c->idx_heads, c->idx_head_dim);
+    printf("  moe           %d experts, top-%d + %d shared, ff %d\n",
+           c->n_expert, c->n_expert_used, c->n_shared_expert, c->moe_ff);
+    printf("  ngram         layer %d, %d rows per token, %llu buckets\n",
+           c->ngram_layer, c->ngram_rows, (unsigned long long)m->ngram_vocab);
+    printf("  gated resid   %d branches, rank %d\n", c->gr_branches, c->gr_rank);
+}
+
+static int cmd_inspect2(const char *path)
+{
+    qw4_model m;
+    char err[256] = {0};
+    int i, gdn = 0, sa = 0;
+    uint64_t total = 0;
+    if (qw4_model_load(path, &m, err, sizeof(err)) != 0) {
+        fprintf(stderr, "qw4: %s\n", err);
+        return 1;
+    }
+    for (i = 0; i < m.cfg.n_layer; i++) {
+        if (m.layers[i].is_linear) gdn++;
+        else sa++;
+    }
+    for (i = 0; i < m.n_tensors; i++) total += m.tensors[i].nbytes;
+
+    printf("model: %s  (%.2f MB, %d tensors, %d gdn / %d sa layers)\n",
+           path, (double)total / 1048576.0, m.n_tensors, gdn, sa);
+    print_config(&m);
+    if (m.vocab_blob) {
+        qw4_tokenizer *t = qw4_tok_new(m.vocab_blob, m.vocab_blob_len,
+                                       m.merge_blob, m.merge_blob_len);
+        printf("  tokenizer     %d tokens\n", t ? qw4_tok_count(t) : -1);
+        qw4_tok_free(t);
+    }
+    printf("  tensors:\n");
+    for (i = 0; i < m.n_tensors; i++) {
+        const qw4_tensor_hdr *t = &m.tensors[i];
+        if (t->name[0] == '_') continue;
+        printf("    %-34s dt=%u ", t->name, t->dtype);
+        if (t->ndim >= 2) printf("[%llu x %llu]", (unsigned long long)t->shape[0],
+                                 (unsigned long long)t->shape[1]);
+        else printf("[%llu]", (unsigned long long)t->shape[0]);
+        printf("  %.1f KB\n", (double)t->nbytes / 1024.0);
+    }
+    qw4_model_free(&m);
+    return 0;
+}
+
+static int cmd_plan(const char *path)
+{
+    qw4_model m;
+    qw4_hw hw;
+    qw4_plan p;
+    char err[256] = {0};
+    if (qw4_model_load(path, &m, err, sizeof(err)) != 0) {
+        fprintf(stderr, "qw4: %s\n", err);
+        return 1;
+    }
+    qw4_hw_probe(&hw, path);
+    printf("hardware:\n");
+    qw4_hw_print(&hw, stdout);
+    qw4_plan_make(&hw, &m, (uint64_t)m.map_size, &p);
+    printf("\n");
+    qw4_plan_print(&p, stdout);
+    qw4_model_free(&m);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+static int cmd_run(int argc, char **argv)
+{
+    const char *path = argv[2];
+    qw4_model m;
+    qw4_hw hw;
+    qw4_plan plan;
+    qw4_state *st = NULL;
+    qw4_tokenizer *tok = NULL;
+    qw4_sampler sp;
+    char err[256] = {0};
+    const char *prompt = arg_val(argc, argv, "--prompt", "hello");
+    int ngen = arg_int(argc, argv, "--tokens", 32);
+    int nthreads, nctx;
+    int ids[4096];
+    int nids, i, produced = 0;
+    uint64_t rng;
+    uint8_t *recent;
+    double t0, t1, t2;
+
+    if (qw4_model_load(path, &m, err, sizeof(err)) != 0) {
+        fprintf(stderr, "qw4: %s\n", err);
+        return 1;
+    }
+    qw4_hw_probe(&hw, path);
+    qw4_plan_make(&hw, &m, (uint64_t)m.map_size, &plan);
+    nthreads = arg_int(argc, argv, "--threads", plan.threads);
+    nctx = arg_int(argc, argv, "--ctx", plan.n_ctx);
+    if (nctx > m.cfg.ctx_max) nctx = m.cfg.ctx_max;
+
+    printf("qw4 | %s | %d threads | ctx %d | %s\n", path, nthreads, nctx, g_kern.isa);
+    qw4_pool_init(nthreads);
+
+    st = qw4_state_new(&m, nthreads, nctx, err, sizeof(err));
+    if (!st) { fprintf(stderr, "qw4: %s\n", err); return 1; }
+
+    {   /* keep a fixed working set of experts when the weights do not fit */
+        int mb = arg_int(argc, argv, "--expert-cache", plan.expert_cache_mb);
+        int slots = arg_int(argc, argv, "--expert-slots", 0);
+        if (!slots && mb > 0 && m.cfg.n_layer > 0)
+            slots = qw4_ecache_slots_for_mb(&m.layers[0].e_gate, &m.layers[0].e_up,
+                                            &m.layers[0].e_down, m.cfg.n_expert, mb);
+        if (slots > 0) {
+            int per = qw4_set_expert_cache(st, slots, err, sizeof(err));
+            if (per > 0)
+                printf("expert cache | %d of %d experts per layer (%d MB) | pread, freq+lru\n",
+                       per, m.cfg.n_expert, mb);
+            else
+                fprintf(stderr, "qw4: expert cache disabled: %s\n", err);
+        }
+    }
+
+    if (m.vocab_blob && m.merge_blob)
+        tok = qw4_tok_new(m.vocab_blob, m.vocab_blob_len, m.merge_blob, m.merge_blob_len);
+
+    if (tok) {
+        nids = qw4_tok_encode(tok, prompt, ids, 4096);
+    } else {
+        nids = (int)strlen(prompt);
+        if (nids > 4096) nids = 4096;
+        for (i = 0; i < nids; i++) ids[i] = (uint8_t)prompt[i];
+    }
+    if (nids <= 0) { fprintf(stderr, "qw4: empty prompt\n"); return 1; }
+
+    printf("prompt: %s\n---\n", prompt);
+    t0 = qw4_time_ms();
+    for (i = 0; i < nids; i++) {
+        float *lg = NULL;
+        int rc = qw4_forward(st, ids[i] % m.cfg.vocab, &lg);
+        if (rc != 0) { fprintf(stderr, "qw4: forward failed (%d)\n", rc); return 1; }
+    }
+    t1 = qw4_time_ms();
+
+    qw4_sampler_default(&sp, 1);
+    sp.temp = arg_float(argc, argv, "--temp", 0.7f);
+    sp.top_k = arg_int(argc, argv, "--top-k", 20);
+    sp.top_p = arg_float(argc, argv, "--top-p", 0.80f);
+    sp.seed = (uint64_t)arg_int(argc, argv, "--seed", 12345);
+    rng = sp.seed;
+    recent = (uint8_t *)calloc((size_t)m.cfg.vocab, 1);
+    if (!recent) { fprintf(stderr, "qw4: oom\n"); return 1; }
+
+    for (i = 0; i < ngen; i++) {
+        float *lg = NULL;
+        int next;
+        if (recent) memset(recent, 0, (size_t)m.cfg.vocab);
+        next = qw4_sample(&sp, qw4_logits(st), m.cfg.vocab, NULL, &rng);
+        if (tok) {
+            int one = next;
+            char buf[64];
+            int n = qw4_tok_decode(tok, &one, 1, buf, sizeof(buf));
+            if (n > 0) { fwrite(buf, 1, (size_t)n, stdout); fflush(stdout); }
+        } else {
+            putchar(next & 0xFF);
+            fflush(stdout);
+        }
+        produced++;
+        if (next == (int)m.token_eos) break;
+        if (qw4_forward(st, next, &lg) != 0) break;
+    }
+    t2 = qw4_time_ms();
+
+    printf("\n---\n");
+    printf("prefill: %d tokens in %.1f ms (%.1f tok/s)\n", nids, t1 - t0,
+           nids * 1000.0 / (t1 - t0 > 0.001 ? t1 - t0 : 0.001));
+    printf("decode : %d tokens in %.1f ms (%.2f tok/s)\n", produced, t2 - t1,
+           produced * 1000.0 / (t2 - t1 > 0.001 ? t2 - t1 : 0.001));
+    printf("kv     : %.1f MB allocated\n", qw4_kv_bytes(st) / 1048576.0);
+
+    free(recent);
+    qw4_tok_free(tok);
+    {
+        uint64_t h = 0, mi = 0, br = 0;
+        int sl = 0;
+        qw4_expert_cache_stats(st, &h, &mi, &br, &sl);
+        if (sl > 0)
+            printf("expert cache | hit %5.1f%% of %llu lookups | %.2f GB read | %d slots\n",
+                   100.0 * (double)h / (double)(h + mi ? h + mi : 1),
+                   (unsigned long long)(h + mi), br / 1073741824.0, sl);
+    }
+    qw4_state_free(st);
+    qw4_model_free(&m);
+    qw4_pool_shutdown();
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+static int cmd_bench(int argc, char **argv)
+{
+    const char *path = argc > 2 ? argv[2] : NULL;
+    int rows = 5120, cols = 2048, streaming = 0, th = 0, nt, noisy = 0;
+    float *w, *x, *out, wmin = 1e30f, wmax = -1e30f;
+    qw4_mat mf, mq8, mq4;
+    uint8_t *q8, *q4;
+    int i, r;
+    float acc = 0.0f;
+    qw4_hw hw;
+
+    /* --large is a streaming bench: a working set bigger than L3, which is the
+     * DRAM regime real inference runs in. The default stays L3-resident so the
+     * published compute-path baseline remains comparable. */
+    for (i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--large")) { streaming = 1; rows = 32768; }
+        if (!strcmp(argv[i], "--rows") && i + 1 < argc) {
+            int rr = atoi(argv[i + 1]);
+            if (rr >= 256 && rr <= 1048576) { rows = rr; streaming = 1; }
+        }
+        if (!strcmp(argv[i], "--threads") && i + 1 < argc) th = atoi(argv[i + 1]);
+    }
+    w = (float *)malloc((size_t)rows * cols * 4);
+    x = (float *)malloc((size_t)cols * 4);
+    out = (float *)malloc((size_t)rows * 4);
+
+#if defined(QW4_HAVE_ASM_X86)
+    /* `bench --avx512` swaps in the 512-bit kernels so the two paths can be
+     * compared with identical threading and identical data. Guarded: on a
+     * build that does not link the x86 asm these symbols do not exist. */
+    for (i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--avx512")) {
+            g_kern.dot_f32 = qw4_dot_f32_avx512;
+            g_kern.dot_q8 = qw4_dot_q8_avx512;
+            g_kern.dot_q4 = qw4_dot_q4_avx512;
+            g_kern.isa = "avx512";
+        }
+    }
+#endif
+    (void)path;
+
+    qw4_hw_probe(&hw, NULL);
+    nt = th > 0 ? th : (hw.n_physical > 0 ? hw.n_physical : hw.n_logical);
+    qw4_pool_init(nt);
+
+    if (!w || !x || !out) return 1;
+    {
+        uint64_t s = 12345;
+        for (i = 0; i < cols; i++) x[i] = 0.001f * (float)(i % 97);
+        for (i = 0; i < rows * cols; i++) {
+            s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+            w[i] = ((float)((s >> 33) & 0xFFFF) / 32768.0f - 1.0f) * 0.05f;
+            if (w[i] < wmin) wmin = w[i];
+            if (w[i] > wmax) wmax = w[i];
+        }
+    }
+    q8 = (uint8_t *)malloc((size_t)rows * (cols / 32) * QT_Q8_BYTES);
+    q4 = (uint8_t *)malloc((size_t)rows * (cols / 32) * QT_Q4_BYTES);
+    if (!q8 || !q4) return 1;
+    /* A uniform buffer can be backed by one physical page; then a 256 MB
+     * "working set" is really an L3-resident page. Refuse that measurement. */
+    if (wmax - wmin < 0.01f) {
+        fprintf(stderr, "qw4: bench fill is uniform: working set would not be real\n");
+        return 1;
+    }
+    for (r = 0; r < rows; r++) {
+        const float *row = w + (size_t)r * cols;
+        uint8_t *d8 = q8 + (size_t)r * (cols / 32) * QT_Q8_BYTES;
+        uint8_t *d4 = q4 + (size_t)r * (cols / 32) * QT_Q4_BYTES;
+        int b, j;
+        for (b = 0; b < cols / 32; b++) {
+            float amax = 0.0f, d;
+            for (j = 0; j < 32; j++) {
+                float v = row[b * 32 + j];
+                if (v < 0) v = -v;
+                if (v > amax) amax = v;
+            }
+            d = amax / 127.0f;
+            if (d == 0.0f) d = 1e-8f;
+            memcpy(d8 + (size_t)b * QT_Q8_BYTES, &d, 4);
+            for (j = 0; j < 32; j++) {
+                int q = (int)(row[b * 32 + j] / d + (row[b * 32 + j] >= 0 ? 0.5f : -0.5f));
+                if (q > 127) q = 127;
+                if (q < -127) q = -127;
+                ((int8_t *)(d8 + (size_t)b * QT_Q8_BYTES + 4))[j] = (int8_t)q;
+            }
+            {
+                float dq = amax / 7.0f;
+                if (dq == 0.0f) dq = 1e-8f;
+                memcpy(d4 + (size_t)b * QT_Q4_BYTES, &dq, 4);
+                for (j = 0; j < 16; j++) {
+                    int lo = (int)(row[b * 32 + j] / dq + 0.5f);
+                    int hi = (int)(row[b * 32 + j + 16] / dq + 0.5f);
+                    if (lo > 7) lo = 7; if (lo < -8) lo = -8;
+                    if (hi > 7) hi = 7; if (hi < -8) hi = -8;
+                    (d4 + (size_t)b * QT_Q4_BYTES + 4)[j] =
+                        (uint8_t)((lo + 8) | ((hi + 8) << 4));
+                }
+            }
+        }
+    }
+    mf.p = (const uint8_t *)w; mf.dtype = QT_F32; mf.rows = rows; mf.cols = cols;
+    mq8.p = q8; mq8.dtype = QT_Q8; mq8.rows = rows; mq8.cols = cols;
+    mq4.p = q4; mq4.dtype = QT_Q4; mq4.rows = rows; mq4.cols = cols;
+
+    /* Touch every page of every matrix before timing. The LCG fill faults the
+     * pages once, but a 256 MB set can be evicted again before the first batch. */
+    {
+        volatile uint8_t sink = 0;
+        size_t n, j;
+        for (n = (size_t)rows * cols * 4u, j = 0; j < n; j += 4096u) sink ^= ((uint8_t *)w)[j];
+        for (n = (size_t)rows * (cols / 32) * QT_Q8_BYTES, j = 0; j < n; j += 4096u) sink ^= q8[j];
+        for (n = (size_t)rows * (cols / 32) * QT_Q4_BYTES, j = 0; j < n; j += 4096u) sink ^= q4[j];
+        (void)sink;
+    }
+
+    if (streaming)
+        printf("streaming >L3: f32 %.0f MB  q8 %.0f MB  q4 %.0f MB  (L3 %.0f MB, %d threads)\n",
+               (double)rows * cols * 4.0 / 1e6,
+               (double)rows * (cols / 32) * QT_Q8_BYTES / 1e6,
+               (double)rows * (cols / 32) * QT_Q4_BYTES / 1e6,
+               (double)hw.l3_kb / 1024.0, nt);
+    printf("matvec %dx%d (%s)\n", rows, cols, g_kern.isa);
+    {
+        struct { const char *n; qw4_mat *m; } cases[3] = {
+            {"q4", &mq4}, {"q8", &mq8}, {"f32", &mf}
+        };
+        int c;
+        for (c = 0; c < 3; c++) {
+            double batch[3], t0, t1, best, lo;
+            int it, reps = 1, bi;
+            /* Warm-up: fault in the pages and prime the branch predictors. */
+            qw4_matvec(out, cases[c].m, x);
+            /* Size the batch so one timed block runs for ~100 ms. A single
+             * 0.4 ms matvec is dominated by scheduling noise and frequency
+             * scaling; measuring a block and dividing makes the number stable
+             * enough to gate a change on. */
+            t0 = qw4_time_ms();
+            qw4_matvec(out, cases[c].m, x);
+            t1 = qw4_time_ms();
+            if (t1 > t0) reps = (int)(100.0 / (t1 - t0));
+            if (reps < 8) reps = 8;
+            if (reps > 20000) reps = 20000;
+            for (bi = 0; bi < 3; bi++) {
+                t0 = qw4_time_ms();
+                for (it = 0; it < reps; it++) qw4_matvec(out, cases[c].m, x);
+                t1 = qw4_time_ms();
+                batch[bi] = (t1 - t0) / (double)reps;
+            }
+            /* Median of three batches, plus the min. A >10% spread means the
+             * machine was busy: those numbers are not a measurement. */
+            {
+                double mid = batch[1], hi = batch[2], t;
+                lo = batch[0];
+                if (lo > mid) { t = lo; lo = mid; mid = t; }
+                if (mid > hi) { mid = hi; }
+                if (lo > mid) { mid = lo; }
+                best = mid;
+                if ((mid - lo) / mid > 0.10) noisy = 1;
+            }
+            acc += out[0];
+            {
+                /* Bytes actually touched per row. Q4 packs 32 values into 20
+                 * bytes (0.625 B/elem) and Q8 into 36 (1.125 B/elem); using a
+                 * flat 1 B for both overstates q4 by 1.6x. */
+                double bprow = cases[c].m->dtype == QT_F32 ? 4.0 :
+                               cases[c].m->dtype == QT_Q8  ? (double)QT_Q8_BYTES / QT_Q8_BLOCK :
+                               cases[c].m->dtype == QT_Q4  ? (double)QT_Q4_BYTES / QT_Q4_BLOCK : 4.0;
+                printf("  %-3s  %7.2f ms   %6.1f GFLOP/s   %6.1f GB/s   (%d reps)",
+                       cases[c].n, best,
+                       2.0 * rows * cols / 1e9 / (best / 1000.0),
+                       (double)cases[c].m->rows * cols * bprow / 1e9 / (best / 1000.0), reps);
+                if (streaming) printf("   min %7.2f ms", lo);
+                printf("\n");
+            }
+        }
+    }
+    if (noisy)
+        fprintf(stderr, "qw4: bench min/median spread >10%%: machine was busy, numbers are not measurements\n");
+    printf("(checksum %g)\n", acc);
+    free(w); free(x); free(out); free(q8); free(q4);
+    qw4_pool_shutdown();
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+static uint64_t s_rng = 0x12345678ULL;
+static float rnd(void)
+{
+    s_rng = s_rng * 6364136223846793005ULL + 1442695040888963407ULL;
+    return ((float)((s_rng >> 33) & 0xFFFF) / 32768.0f - 1.0f);
+}
+
+static int cmp_dot(const char *name, float got, float want, float scale_eps)
+{
+    float tol = 1e-4f * (scale_eps > 0 ? scale_eps : 1.0f);
+    float diff = got - want;
+    if (diff < 0) diff = -diff;
+    if (diff > tol) {
+        printf("  FAIL %-14s got %.8f want %.8f (diff %.3e)\n", name, got, want, diff);
+        return 1;
+    }
+    printf("  ok   %-14s %.8f\n", name, got);
+    return 0;
+}
+
+static int cmd_selftest(void)
+{
+    int fails = 0, n = 1024, i, r;
+    float *a, *b, *w, *ref, *out;
+    uint8_t *q8, *q4;
+    printf("kernel selftest (%s vs scalar C)\n", g_kern.isa);
+    a = (float *)malloc((size_t)n * 4);
+    b = (float *)malloc((size_t)n * 4);
+    w = (float *)malloc((size_t)n * 4);
+    ref = (float *)malloc((size_t)n * 4);
+    out = (float *)malloc((size_t)n * 4);
+    q8 = (uint8_t *)malloc((size_t)(n / 32) * QT_Q8_BYTES);
+    q4 = (uint8_t *)malloc((size_t)(n / 32) * QT_Q4_BYTES);
+    if (!a || !b || !w || !ref || !out || !q8 || !q4) return 1;
+
+    for (i = 0; i < n; i++) { a[i] = rnd(); b[i] = rnd(); w[i] = 0.5f + 0.5f * rnd(); }
+    fails += cmp_dot("dot_f32", g_kern.dot_f32(a, b, n), qw4_dot_f32_scalar(a, b, n), 256.0f);
+
+    for (i = 0; i < n / 32; i++) {
+        float amax = 0.0f, d;
+        for (r = 0; r < 32; r++) {
+            float v = b[i * 32 + r];
+            if (v < 0) v = -v;
+            if (v > amax) amax = v;
+        }
+        d = amax / 127.0f;
+        memcpy(q8 + (size_t)i * QT_Q8_BYTES, &d, 4);
+        for (r = 0; r < 32; r++)
+            ((int8_t *)(q8 + (size_t)i * QT_Q8_BYTES + 4))[r] =
+                (int8_t)(b[i * 32 + r] / d + (b[i * 32 + r] >= 0 ? 0.5f : -0.5f));
+        {
+            float dq = amax / 7.0f, *bb = b;
+            memcpy(q4 + (size_t)i * QT_Q4_BYTES, &dq, 4);
+            for (r = 0; r < 16; r++) {
+                int lo = (int)(bb[i * 32 + r] / dq + 0.5f);
+                int hi = (int)(bb[i * 32 + r + 16] / dq + 0.5f);
+                if (lo > 7) lo = 7; if (lo < -8) lo = -8;
+                if (hi > 7) hi = 7; if (hi < -8) hi = -8;
+                (q4 + (size_t)i * QT_Q4_BYTES + 4)[r] = (uint8_t)((lo + 8) | ((hi + 8) << 4));
+            }
+        }
+    }
+    fails += cmp_dot("dot_q8", g_kern.dot_q8(a, q8, n), qw4_dot_q8_scalar(a, q8, n), 64.0f);
+    fails += cmp_dot("dot_q4", g_kern.dot_q4(a, q4, n), qw4_dot_q4_scalar(a, q4, n), 64.0f);
+
+    {
+        static const int lens[] = { 1, 3, 7, 8, 15, 16, 17, 31, 64, 100, 1024 };
+        int li, bad = 0;
+        float worst = 0.0f;
+        for (li = 0; li < (int)(sizeof(lens) / sizeof(lens[0])); li++) {
+            int m = lens[li];
+            g_kern.rmsnorm(out, a, w, m, 1e-6f);
+            qw4_rmsnorm_scalar(ref, a, w, m, 1e-6f);
+            for (i = 0; i < m; i++) {
+                float d = out[i] - ref[i];
+                if (d < 0) d = -d;
+                if (d > worst) worst = d;
+                if (d > 1e-4f) bad++;
+            }
+        }
+        if (bad) { printf("  FAIL rmsnorm (%d lanes off, max diff %.3e)\n", bad, worst); fails++; }
+        else printf("  ok   %-14s max diff %.3e across %d lengths\n", "rmsnorm", worst, 11);
+    }
+
+    memcpy(out, a, (size_t)n * 4);
+    g_kern.vec_add(out, b, n);
+    for (i = 0; i < n; i++) ref[i] = a[i] + b[i];
+    {
+        float md = 0.0f;
+        for (i = 0; i < n; i++) { float d = out[i] - ref[i]; if (d < 0) d = -d; if (d > md) md = d; }
+        if (md > 1e-6f) { printf("  FAIL vec_add max diff %.3e\n", md); fails++; }
+        else printf("  ok   %-14s max diff %.3e\n", "vec_add", md);
+    }
+
+    memcpy(out, a, (size_t)n * 4);
+    g_kern.vec_scale(out, 2.5f, n);
+    {
+        float md = 0.0f;
+        for (i = 0; i < n; i++) { float d = out[i] - 2.5f * a[i]; if (d < 0) d = -d; if (d > md) md = d; }
+        if (md > 1e-5f) { printf("  FAIL vec_scale max diff %.3e\n", md); fails++; }
+        else printf("  ok   %-14s max diff %.3e\n", "vec_scale", md);
+    }
+
+    /* fractional tail lengths exercise the scalar epilogues */
+    for (r = 1; r < 40; r += 7) {
+        float g = g_kern.dot_f32(a, b, r), e = qw4_dot_f32_scalar(a, b, r);
+        float d = g - e;
+        if (d < 0) d = -d;
+        if (d > 1e-4f) { printf("  FAIL dot_f32 tail n=%d\n", r); fails++; }
+    }
+    printf("%s\n", fails ? "SELFTEST FAILED" : "all kernels match scalar reference");
+
+    free(a); free(b); free(w); free(ref); free(out); free(q8); free(q4);
+#if defined(QW4_HAVE_ASM_X86)
+    {   /* AVX-512 path, exercised directly: the dispatcher chooses it at runtime */
+        static const int lens512[] = { 32, 64, 96, 128, 1024 };
+        int li, bad = 0;
+        float worst = 0.0f;
+        for (li = 0; li < (int)(sizeof(lens512) / sizeof(lens512[0])); li++) {
+            int m = lens512[li], nb = m / 32, b, j;
+            uint8_t *q8 = (uint8_t *)malloc((size_t)nb * 36);
+            uint8_t *q4 = (uint8_t *)malloc((size_t)nb * 20);
+            float *x = (float *)malloc((size_t)m * 4);
+            float df, dq;
+            for (j = 0; j < m; j++) x[j] = 0.25f * (float)((j % 19) - 9);
+            for (b = 0; b < nb; b++) {
+                float d = 0.01f * (float)(b + 1);
+                memcpy(q8 + (size_t)b * 36, &d, 4);
+                memcpy(q4 + (size_t)b * 20, &d, 4);
+                for (j = 0; j < 32; j++) {
+                    q8[(size_t)b * 36 + 4 + j] = (uint8_t)(int8_t)((j * 7 + b) % 200 - 100);
+                    if (j < 16)
+                        q4[(size_t)b * 20 + 4 + j] =
+                            (uint8_t)(((j * 3 + b) & 0x0F) | (((j * 5 + 1) & 0x0F) << 4));
+                }
+            }
+            df = qw4_dot_f32_avx512(x, x, m) - qw4_dot_f32_scalar(x, x, m);
+            if (df < 0) df = -df;
+            if (df > worst) worst = df;
+            if (df > 1e-3f) bad++;
+            dq = qw4_dot_q8_avx512(x, q8, m) - qw4_dot_q8_scalar(x, q8, m);
+            if (dq < 0) dq = -dq;
+            if (dq > worst) worst = dq;
+            if (dq > 1e-3f) bad++;
+            dq = qw4_dot_q4_avx512(x, q4, m) - qw4_dot_q4_scalar(x, q4, m);
+            if (dq < 0) dq = -dq;
+            if (dq > worst) worst = dq;
+            if (dq > 1e-3f) bad++;
+            free(q8); free(q4); free(x);
+        }
+        if (bad) { printf("  FAIL avx512 (%d mismatches, max diff %.3e)\n", bad, worst); fails++; }
+        else printf("  ok   %-14s max diff %.3e across 5 lengths\n", "avx512 dots", worst);
+    }
+#endif
+
+    return fails ? 1 : 0;
+}
+
+/* ------------------------------------------------------------------ */
+static int cmd_tokenize(const char *path, const char *text)
+{
+    qw4_model m;
+    char err[256] = {0};
+    qw4_tokenizer *t;
+    int ids[4096], n, i;
+    char buf[8192];
+    int bn;
+    if (qw4_model_load(path, &m, err, sizeof(err)) != 0) {
+        fprintf(stderr, "qw4: %s\n", err);
+        return 1;
+    }
+    if (!m.vocab_blob) { fprintf(stderr, "qw4: model has no tokenizer\n"); return 1; }
+    t = qw4_tok_new(m.vocab_blob, m.vocab_blob_len, m.merge_blob, m.merge_blob_len);
+    if (!t) { fprintf(stderr, "qw4: bad tokenizer blobs\n"); return 1; }
+    n = qw4_tok_encode(t, text, ids, 4096);
+    printf("tokens (%d):", n);
+    for (i = 0; i < n; i++) printf(" %d", ids[i]);
+    printf("\n");
+    bn = qw4_tok_decode(t, ids, n, buf, sizeof(buf));
+    printf("roundtrip (%d bytes): %.*s\n", bn, bn, buf);
+    qw4_tok_free(t);
+    qw4_model_free(&m);
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    const char *cmd;
+    setvbuf(stdout, NULL, _IONBF, 0);
+    qw4_kernels_init();
+    if (argc < 2) { usage(); return 1; }
+    cmd = argv[1];
+
+    if (!strcmp(cmd, "info")) return cmd_info();
+    if (!strcmp(cmd, "selftest")) return cmd_selftest();
+    if (!strcmp(cmd, "bench")) return cmd_bench(argc, argv);
+    if (!strcmp(cmd, "-h") || !strcmp(cmd, "--help") || !strcmp(cmd, "help")) { usage(); return 0; }
+    if (argc < 3) { usage(); return 1; }
+    if (!strcmp(cmd, "inspect")) return cmd_inspect2(argv[2]);
+    if (!strcmp(cmd, "plan")) return cmd_plan(argv[2]);
+    if (!strcmp(cmd, "run")) return cmd_run(argc, argv);
+    if (!strcmp(cmd, "tokenize") && argc > 3) return cmd_tokenize(argv[2], argv[3]);
+
+    usage();
+    return 1;
+}

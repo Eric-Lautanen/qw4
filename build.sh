@@ -1,0 +1,113 @@
+#!/bin/sh
+# Dependency-free build. Works anywhere a C compiler and an assembler exist.
+set -e
+CC="${CC:-cc}"
+BUILD="${BUILD:-build}"
+mkdir -p "$BUILD"
+
+# ARCH can be overridden for cross-compilation. `uname -m` reports the host, so
+# a cross build (CC=riscv64-linux-gnu-gcc on an x86 box) would otherwise pick the
+# host's assembly and fail. ARCH=riscv64 ./build.sh is the correct invocation.
+ARCH="${ARCH:-$(uname -m 2>/dev/null || echo unknown)}"
+ASM=""
+case "$ARCH" in
+    x86_64|amd64)  ASM=src/kernels_x86_64.S ;;
+    aarch64|arm64) ASM=src/kernels_aarch64.S ;;
+    *)
+        # Unknown architecture is not an error. It means scalar kernels only:
+        # correct, just slow. Never assemble AVX2 for an arch that cannot run it.
+        echo "  --  no assembly kernels for $ARCH: building scalar-only" ;;
+esac
+
+CFLAGS="${CFLAGS:--O3 -std=c11 -Wall -Wextra -Wno-unused-parameter -fno-strict-aliasing}"
+CFLAGS="$CFLAGS -D_FILE_OFFSET_BITS=64"
+
+# Tell the C which assembly it can actually reference. Without this, dispatch.c
+# and main.c name AVX2/AVX-512 symbols unconditionally and the link fails on any
+# machine whose assembly was not built. The macro is defined ONLY when the
+# matching .S file is in the link, so "is this kernel available" is a build
+# fact, not a guess.
+ASM_DEFS=""
+if [ -n "$ASM" ]; then
+    case "$ARCH" in
+        x86_64|amd64)  ASM_DEFS="-DQW4_HAVE_ASM_X86" ;;
+        aarch64|arm64) ASM_DEFS="-DQW4_HAVE_ASM_ARM" ;;
+    esac
+fi
+CFLAGS="$CFLAGS $ASM_DEFS"
+LIBS=""
+case "$(uname -s 2>/dev/null)" in
+    Linux|Darwin) LIBS="-lm" ;;
+esac
+
+CORE="src/sys.c src/hw.c src/plan.c src/dispatch.c src/kernels_scalar.c \
+src/container.c src/tokenizer.c src/model.c src/moe_cache.c src/sample.c"
+
+# Sources that are landing in parallel with the rest of the work. They are
+# compiled and linked when present, and skipped with a printed note when not, so
+# the tree stays green between commits instead of breaking for everyone until
+# every file exists.
+#
+# This is NOT the silent-skip trap: a missing *required* source still fails the
+# build, because CORE is unconditional. An optional module that is absent simply
+# has no symbols, and any reference to one becomes a loud undefined-symbol error
+# at link time.
+OPT_C="src/hyper.c"
+OPT_ASM="src/kernels_gguf_x86_64.S"
+
+OBJS=""
+for f in $CORE src/main.c; do
+    o="$BUILD/$(basename "$f" .c).o"
+    echo "  CC  $f"
+    $CC $CFLAGS -Isrc -c "$f" -o "$o"
+    OBJS="$OBJS $o"
+done
+OPT_OBJS=""
+for f in $OPT_C; do
+    if [ ! -f "$f" ]; then
+        echo "  --  $f not present: skipping"
+        continue
+    fi
+    o="$BUILD/$(basename "$f" .c).o"
+    echo "  CC  $f"
+    $CC $CFLAGS -Isrc -c "$f" -o "$o"
+    OBJS="$OBJS $o"
+    OPT_OBJS="$OPT_OBJS $o"
+done
+
+ASM_OBJ=""
+if [ -n "$ASM" ]; then
+    echo "  AS  $ASM"
+    $CC -Isrc -c "$ASM" -o "$BUILD/kernels.o"
+    ASM_OBJ="$BUILD/kernels.o"
+fi
+for f in $OPT_ASM; do
+    if [ ! -f "$f" ]; then
+        echo "  --  $f not present: skipping"
+        continue
+    fi
+    o="$BUILD/$(basename "$f" .S).o"
+    echo "  AS  $f"
+    $CC -Isrc -c "$f" -o "$o"
+    ASM_OBJ="$ASM_OBJ $o"
+done
+
+echo "  LD  qw4"
+$CC $CFLAGS -o "$BUILD/qw4" $OBJS $ASM_OBJ $LIBS
+
+CORE_NO_MAIN=""
+for f in $CORE; do CORE_NO_MAIN="$CORE_NO_MAIN $BUILD/$(basename "$f" .c).o"; done
+CORE_NO_MAIN="$CORE_NO_MAIN $OPT_OBJS"
+
+for tool in mkfixture convert gguf2qw4; do
+    if [ ! -f "tools/$tool.c" ]; then
+        echo "  --  tools/$tool.c not present: skipping qw4-$tool"
+        continue
+    fi
+    echo "  CC  tools/$tool.c"
+    $CC $CFLAGS -Isrc -c "tools/$tool.c" -o "$BUILD/tool_$tool.o"
+    echo "  LD  qw4-$tool"
+    $CC $CFLAGS -o "$BUILD/qw4-$tool" "$BUILD/tool_$tool.o" $CORE_NO_MAIN $ASM_OBJ $LIBS
+done
+
+echo "built into $BUILD/"

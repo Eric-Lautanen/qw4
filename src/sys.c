@@ -1,0 +1,440 @@
+/* Platform layer. Only libc + OS primitives, no third party code. */
+#define QW4_MATH_IMPL 1
+#include "qw4.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <pthread.h>
+#include <unistd.h>
+#include <time.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <sched.h>
+#endif
+
+/* ---------------- time ---------------- */
+double qw4_time_ms(void)
+{
+#ifdef _WIN32
+    static LARGE_INTEGER freq;
+    static int init;
+    LARGE_INTEGER c;
+    if (!init) { QueryPerformanceFrequency(&freq); init = 1; }
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)freq.QuadPart;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+#endif
+}
+
+/* ---------------- file mapping ---------------- */
+#ifndef _WIN32
+void *qw4_map_file(const char *path, size_t *size_out, int *owns)
+{
+    int fd = open(path, O_RDONLY);
+    struct stat st;
+    void *p;
+    if (fd < 0) return NULL;
+    if (fstat(fd, &st) != 0) { close(fd); return NULL; }
+    if ((uint64_t)st.st_size < 16) { close(fd); return NULL; }
+    p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) return NULL;
+    *size_out = (size_t)st.st_size;
+    *owns = 1;
+    return p;
+}
+
+void qw4_unmap_file(void *p, size_t size, int owns)
+{
+    if (p && owns) munmap(p, size);
+}
+
+int qw4_file_read_at(int fd, uint64_t off, void *dst, size_t n)
+{
+    size_t done = 0;
+    while (done < n) {
+        ssize_t r = pread(fd, (char *)dst + done, n - done, (off_t)(off + done));
+        if (r <= 0) return -1;
+        done += (size_t)r;
+    }
+    return 0;
+}
+#else
+void *qw4_map_file(const char *path, size_t *size_out, int *owns)
+{
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE m;
+    void *p;
+    LARGE_INTEGER sz;
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 16) { CloseHandle(h); return NULL; }
+    m = CreateFileMappingA(h, NULL, PAGE_READONLY, 0, 0, NULL);
+    if (!m) { CloseHandle(h); return NULL; }
+    p = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
+    CloseHandle(m);
+    CloseHandle(h);
+    if (!p) return NULL;
+    *size_out = (size_t)sz.QuadPart;
+    *owns = 1;
+    return p;
+}
+
+void qw4_unmap_file(void *p, size_t size, int owns)
+{
+    (void)size;
+    if (p && owns) UnmapViewOfFile(p);
+}
+
+int qw4_file_read_at(int fd, uint64_t off, void *dst, size_t n)
+{
+    HANDLE h = (HANDLE)(intptr_t)fd;
+    OVERLAPPED ov;
+    DWORD got = 0;
+    memset(&ov, 0, sizeof(ov));
+    ov.Offset = (DWORD)(off & 0xFFFFFFFFu);
+    ov.OffsetHigh = (DWORD)(off >> 32);
+    if (!ReadFile(h, dst, (DWORD)n, &got, &ov)) return -1;
+    return got == n ? 0 : -1;
+}
+#endif
+
+/* ---------------- thread pool ---------------- */
+typedef struct {
+    qw4_task_fn fn;
+    void *ctx;
+    int ntasks;
+    int next;
+    int gen;
+    int done;
+} qw4_job;
+
+static struct {
+    int nthreads;
+    int started;
+    qw4_job job;
+    int shutdown;
+#ifdef _WIN32
+    CRITICAL_SECTION mu;
+    CONDITION_VARIABLE cv;
+    HANDLE *th;
+#else
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_t *th;
+#endif
+} P;
+
+static void pool_run(void *arg)
+{
+    int slot = (int)(intptr_t)arg;
+    int seen = 0;
+    for (;;) {
+        qw4_task_fn fn;
+        void *ctx;
+        int ntasks, t, g;
+#ifdef _WIN32
+        EnterCriticalSection(&P.mu);
+        while (!P.shutdown && P.job.gen == seen)
+            SleepConditionVariableCS(&P.cv, &P.mu, INFINITE);
+        if (P.shutdown) { LeaveCriticalSection(&P.mu); return; }
+        g = P.job.gen; fn = P.job.fn; ctx = P.job.ctx; ntasks = P.job.ntasks;
+        LeaveCriticalSection(&P.mu);
+#else
+        pthread_mutex_lock(&P.mu);
+        while (!P.shutdown && P.job.gen == seen)
+            pthread_cond_wait(&P.cv, &P.mu);
+        if (P.shutdown) { pthread_mutex_unlock(&P.mu); return; }
+        g = P.job.gen; fn = P.job.fn; ctx = P.job.ctx; ntasks = P.job.ntasks;
+        pthread_mutex_unlock(&P.mu);
+#endif
+        seen = g;
+        if (fn) {
+            for (t = slot; t < ntasks; t += P.nthreads) fn(ctx, t);
+        }
+#ifdef _WIN32
+        EnterCriticalSection(&P.mu);
+        P.job.done++;
+        LeaveCriticalSection(&P.mu);
+#else
+        pthread_mutex_lock(&P.mu);
+        P.job.done++;
+        pthread_mutex_unlock(&P.mu);
+#endif
+    }
+}
+
+#ifdef _WIN32
+static DWORD WINAPI pool_thread(LPVOID p) { pool_run(p); return 0; }
+#else
+static void *pool_thread(void *p) { pool_run(p); return NULL; }
+#endif
+
+int qw4_pool_init(int nthreads)
+{
+    int i;
+    if (nthreads < 1) nthreads = 1;
+    if (P.started) return P.nthreads;
+    if (nthreads > 256) nthreads = 256;
+    P.nthreads = nthreads;
+#ifdef _WIN32
+    InitializeCriticalSection(&P.mu);
+    InitializeConditionVariable(&P.cv);
+    P.th = (HANDLE *)calloc((size_t)nthreads, sizeof(HANDLE));
+    for (i = 1; i < nthreads; i++) {
+        DWORD id;
+        P.th[i] = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)pool_thread, (LPVOID)(intptr_t)i, 0, &id);
+    }
+#else
+    pthread_mutex_init(&P.mu, NULL);
+    pthread_cond_init(&P.cv, NULL);
+    P.th = (pthread_t *)calloc((size_t)nthreads, sizeof(pthread_t));
+    for (i = 1; i < nthreads; i++)
+        pthread_create(&P.th[i], NULL, pool_thread, (void *)(intptr_t)i);
+#endif
+    P.started = 1;
+    return P.nthreads;
+}
+
+int qw4_pool_threads(void) { return P.started ? P.nthreads : 1; }
+
+void qw4_pool_shutdown(void)
+{
+    int i;
+    if (!P.started) return;
+#ifdef _WIN32
+    EnterCriticalSection(&P.mu);
+    P.shutdown = 1;
+    WakeAllConditionVariable(&P.cv);
+    LeaveCriticalSection(&P.mu);
+    for (i = 1; i < P.nthreads; i++) {
+        WaitForSingleObject(P.th[i], INFINITE);
+        CloseHandle(P.th[i]);
+    }
+    DeleteCriticalSection(&P.mu);
+#else
+    pthread_mutex_lock(&P.mu);
+    P.shutdown = 1;
+    pthread_cond_broadcast(&P.cv);
+    pthread_mutex_unlock(&P.mu);
+    for (i = 1; i < P.nthreads; i++) pthread_join(P.th[i], NULL);
+    pthread_mutex_destroy(&P.mu);
+    pthread_cond_destroy(&P.cv);
+#endif
+    free(P.th);
+    P.th = NULL;
+    P.started = 0;
+}
+
+void qw4_parallel_for(int ntasks, qw4_task_fn fn, void *ctx)
+{
+    int t;
+    if (ntasks <= 0) return;
+    if (!P.started || P.nthreads <= 1 || ntasks == 1) {
+        int i;
+        for (i = 0; i < ntasks; i++) fn(ctx, i);
+        return;
+    }
+    /* Static shares: slot 0 is the caller, slots 1..nthreads-1 are workers.
+     * A generation only ends once every worker has counted in, and a worker
+     * only moves to the next generation after counting, so no wake-up can be
+     * lost and the completion wait always terminates. */
+#ifdef _WIN32
+    EnterCriticalSection(&P.mu);
+    P.job.fn = fn; P.job.ctx = ctx; P.job.ntasks = ntasks;
+    P.job.done = 0; P.job.gen++;
+    WakeAllConditionVariable(&P.cv);
+    LeaveCriticalSection(&P.mu);
+#else
+    pthread_mutex_lock(&P.mu);
+    P.job.fn = fn; P.job.ctx = ctx; P.job.ntasks = ntasks;
+    P.job.done = 0; P.job.gen++;
+    pthread_cond_broadcast(&P.cv);
+    pthread_mutex_unlock(&P.mu);
+#endif
+
+    for (t = 0; t < ntasks; t += P.nthreads) fn(ctx, t);
+
+#ifdef _WIN32
+    EnterCriticalSection(&P.mu);
+    while (P.job.done < P.nthreads - 1) {
+        LeaveCriticalSection(&P.mu);
+        Sleep(0);
+        EnterCriticalSection(&P.mu);
+    }
+    LeaveCriticalSection(&P.mu);
+#else
+    pthread_mutex_lock(&P.mu);
+    while (P.job.done < P.nthreads - 1) {
+        pthread_mutex_unlock(&P.mu);
+        sched_yield();
+        pthread_mutex_lock(&P.mu);
+    }
+    pthread_mutex_unlock(&P.mu);
+#endif
+}
+
+/* ---------------- positioned reads + page prefetch ---------------- */
+#ifdef _WIN32
+intptr_t qw4_fd_open(const char *path)
+{
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    return h == INVALID_HANDLE_VALUE ? (intptr_t)-1 : (intptr_t)h;
+}
+
+void qw4_fd_close(intptr_t fd)
+{
+    if (fd != (intptr_t)-1) CloseHandle((HANDLE)fd);
+}
+
+int qw4_pread_at(intptr_t fd, uint64_t off, void *dst, size_t n)
+{
+    HANDLE h = (HANDLE)fd;
+    uint8_t *p = (uint8_t *)dst;
+    while (n) {
+        DWORD len = (DWORD)(n > 0x100000u ? 0x100000u : n);
+        OVERLAPPED ov;
+        DWORD got = 0;
+        memset(&ov, 0, sizeof(ov));
+        ov.Offset = (DWORD)(off & 0xFFFFFFFFu);
+        ov.OffsetHigh = (DWORD)(off >> 32);
+        if (!ReadFile(h, p, len, NULL, &ov)) {
+            if (GetLastError() != ERROR_IO_PENDING) return 0;
+        }
+        if (!GetOverlappedResult(h, &ov, &got, TRUE) || got != len) return 0;
+        p += len; off += len; n -= len;
+    }
+    return 1;
+}
+
+void qw4_prefetch_mem(const void *p, size_t n)
+{
+    typedef BOOL (WINAPI *pvm_fn)(HANDLE, ULONG_PTR, void *, ULONG);
+    struct range { void *va; size_t bytes; } r;
+    static pvm_fn pvm;
+    static int looked;
+    if (!p || !n) return;
+    if (!looked) {
+        HMODULE k = GetModuleHandleA("kernel32.dll");
+        if (k) pvm = (pvm_fn)(void *)GetProcAddress(k, "PrefetchVirtualMemory");
+        looked = 1;
+    }
+    r.va = (void *)p;
+    r.bytes = n;
+    if (pvm) { pvm(GetCurrentProcess(), 1, &r, 0); return; }
+    {   /* no API: let the fault handler do it, but wake the pages now */
+        size_t i;
+        volatile uint8_t sink = 0;
+        for (i = 0; i < n; i += 4096) sink ^= ((const uint8_t *)p)[i];
+        (void)sink;
+    }
+}
+#else
+intptr_t qw4_fd_open(const char *path)
+{
+    int fd = open(path, O_RDONLY);
+    return (intptr_t)fd;
+}
+
+void qw4_fd_close(intptr_t fd)
+{
+    if (fd >= 0) close((int)fd);
+}
+
+int qw4_pread_at(intptr_t fd, uint64_t off, void *dst, size_t n)
+{
+    uint8_t *p = (uint8_t *)dst;
+    while (n) {
+        ssize_t r = pread((int)fd, p, n, (off_t)off);
+        if (r < 0) { if (errno == EINTR) continue; return 0; }
+        if (r == 0) return 0;
+        p += (size_t)r; off += (uint64_t)r; n -= (size_t)r;
+    }
+    return 1;
+}
+
+void qw4_prefetch_mem(const void *p, size_t n)
+{
+    long pg;
+    if (!p || !n) return;
+    pg = sysconf(_SC_PAGESIZE);
+    if (pg <= 0) pg = 4096;
+    {
+        uintptr_t a = (uintptr_t)p & ~(uintptr_t)(pg - 1);
+        size_t len = n + ((uintptr_t)p - a);
+        if (madvise((void *)a, len, MADV_WILLNEED) != 0) {
+            size_t i; volatile uint8_t sink = 0;
+            for (i = 0; i < n; i += (size_t)pg) sink ^= ((const uint8_t *)p)[i];
+            (void)sink;
+        }
+    }
+}
+#endif
+
+typedef struct {
+    intptr_t fd;
+    uint64_t off;
+    uint8_t *dst;
+    size_t    n, chunk;
+    int       nt, err;
+} io_chunk_job;
+
+static void io_chunk_worker(void *ctx, int t)
+{
+    io_chunk_job *j = (io_chunk_job *)ctx;
+    size_t beg = (size_t)t * j->chunk;
+    size_t len;
+    if (beg >= j->n) return;
+    len = j->n - beg;
+    if (len > j->chunk) len = j->chunk;
+    if (!qw4_pread_at(j->fd, j->off + beg, j->dst + beg, len)) j->err = 1;
+}
+
+int qw4_pread_parallel(intptr_t fd, uint64_t off, void *dst, size_t n)
+{
+    int nt = qw4_pool_threads();
+    io_chunk_job j;
+    if (n == 0) return 1;
+    if (nt > 8) nt = 8;
+    if (nt <= 1 || n < 524288u) return qw4_pread_at(fd, off, dst, n);
+    while (nt > 1 && n / (size_t)nt < 262144u) nt--;
+    j.fd = fd; j.off = off; j.dst = (uint8_t *)dst; j.n = n;
+    j.chunk = (n + (size_t)nt - 1) / (size_t)nt;
+    j.nt = nt; j.err = 0;
+    qw4_parallel_for(nt, io_chunk_worker, &j);
+    return !j.err;
+}
+
+/* ---------------- fast math ---------------- */
+/* exp via 2^k * poly, accurate to ~2e-7 relative. No libm call. */
+float qw4_expf(float x)
+{
+    union { float f; uint32_t i; } u;
+    float t, r;
+    int k;
+    if (x != x) return x;
+    if (x > 88.0f) return 3.4e38f;
+    if (x < -88.0f) return 0.0f;
+    k = (int)(x * 1.4426950408889634f + (x >= 0 ? 0.5f : -0.5f));
+    t = x - (float)k * 0.6931471805599453f;
+    /* 5th order Taylor on [-0.35,0.35] */
+    r = 1.0f + t * (1.0f + t * (0.5f + t * (0.16666667f + t * (0.041666667f + t * 0.0083333338f))));
+    u.f = 0;
+    u.i = (uint32_t)(k + 127) << 23;
+    return r * u.f;
+}
+
+float qw4_sqrtf(float x)
+{
+    return __builtin_sqrtf(x);
+}

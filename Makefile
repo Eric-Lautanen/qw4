@@ -1,0 +1,139 @@
+# QW4 - portable inference engine for Qwen4-35B-A3B
+# No third-party dependencies. C11 + hand written assembly kernels.
+
+CC      ?= cc
+BUILD   ?= build
+PREFIX  ?= /usr/local
+
+ifeq ($(OS),Windows_NT)
+  EXE   := .exe
+  RM    := rm -rf
+  MKDIR := mkdir -p
+else
+  EXE   :=
+  RM    := rm -rf
+  MKDIR := mkdir -p
+endif
+
+ARCH    := $(shell uname -m 2>/dev/null || echo unknown)
+
+CFLAGS  ?= -O3 -std=c11 -Wall -Wextra -Wno-unused-parameter -fno-strict-aliasing
+CPPFLAGS += -Isrc -D_FILE_OFFSET_BITS=64
+LDFLAGS ?=
+ifneq ($(OS),Windows_NT)
+  LDLIBS := -lm
+else
+  LDLIBS :=
+endif
+
+CORE_SRC := src/sys.c src/hw.c src/plan.c src/dispatch.c src/kernels_scalar.c \
+            src/moe_cache.c src/container.c src/tokenizer.c src/model.c \
+            src/sample.c src/main.c
+
+# Keep this list identical to CORE in build.sh. A source file that is in one
+# build path and not the other is a link error waiting for the next person.
+ifeq ($(ARCH),aarch64)
+  ASM_SRC := src/kernels_aarch64.S
+  ASM_DEFS := -DQW4_HAVE_ASM_ARM
+else ifeq ($(ARCH),arm64)
+  ASM_SRC := src/kernels_aarch64.S
+  ASM_DEFS := -DQW4_HAVE_ASM_ARM
+else ifeq ($(filter x86_64 amd64,$(ARCH)),$(ARCH))
+  ASM_SRC := src/kernels_x86_64.S
+  ASM_DEFS := -DQW4_HAVE_ASM_X86
+else
+  # Unknown architecture: no assembly, scalar kernels only. The build must
+  # still succeed -- a slow machine is a supported machine.
+  ASM_SRC :=
+  ASM_DEFS :=
+  $(warning no assembly kernels for ARCH=$(ARCH): building scalar-only)
+endif
+
+# Must match ASM_DEFS in build.sh: the C may only name kernel symbols that the
+# build actually produced.
+CPPFLAGS += $(ASM_DEFS)
+
+# Optional modules landing in parallel with the rest of the work. Picked up by
+# wildcard when they exist, ignored when they do not, so the tree stays green
+# between commits. Keep in step with OPT_C / OPT_ASM in build.sh.
+#
+# Not a silent-skip trap: CORE_SRC is unconditional, so a missing required
+# source still fails; an absent optional module just has no symbols, and any
+# reference to one is a loud undefined-symbol error at link time.
+OPT_C_SRC   := $(wildcard src/hyper.c)
+OPT_ASM_SRC := $(if $(filter x86_64 amd64,$(ARCH)),$(wildcard src/kernels_gguf_x86_64.S))
+
+CORE_OBJ := $(patsubst src/%.c,$(BUILD)/%.o,$(CORE_SRC) $(OPT_C_SRC))
+ASM_OBJ  := $(patsubst src/%.S,$(BUILD)/%.o,$(ASM_SRC) $(OPT_ASM_SRC))
+CORE_OBJ_NO_MAIN := $(filter-out $(BUILD)/main.o,$(CORE_OBJ))
+LINK_LIBS := $(LDLIBS)
+
+TARGET   := $(BUILD)/qw4$(EXE)
+TARGETS  := $(TARGET) $(BUILD)/qw4-mkfixture$(EXE)
+
+# build.sh skips a tool whose source is absent, so only add the target when the
+# source is here. A target for a missing source would make `make` fail where
+# build.sh succeeds, which is the drift this list exists to prevent.
+ifneq ($(wildcard tools/gguf2qw4.c),)
+  TARGETS += $(BUILD)/qw4-gguf2qw4$(EXE)
+endif
+ifneq ($(wildcard tools/gguf2qw4.c),)
+  TARGETS += $(BUILD)/qw4-gguf2qw4$(EXE)
+endif
+
+.PHONY: all clean check bench install
+
+all: $(TARGETS)
+
+$(TARGET): $(CORE_OBJ) $(ASM_OBJ)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LINK_LIBS)
+
+$(BUILD)/qw4-mkfixture$(EXE): $(BUILD)/tools_mkfixture.o $(CORE_OBJ_NO_MAIN) $(ASM_OBJ)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LINK_LIBS)
+
+$(BUILD)/qw4-gguf2qw4$(EXE): $(BUILD)/tools_gguf2qw4.o $(CORE_OBJ_NO_MAIN) $(ASM_OBJ)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LINK_LIBS)
+
+$(BUILD)/qw4-gguf2qw4$(EXE): $(BUILD)/tools_gguf2qw4.o $(CORE_OBJ_NO_MAIN) $(ASM_OBJ)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LINK_LIBS)
+
+$(BUILD)/main.o: src/main.c
+	@$(MKDIR) $(dir $@)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -c -o $@ $<
+
+$(BUILD)/tools_%.o: tools/%.c
+	@$(MKDIR) $(dir $@)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -c -o $@ $<
+
+$(BUILD)/%.o: src/%.c
+	@$(MKDIR) $(dir $@)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -c -o $@ $<
+
+$(BUILD)/%.o: src/%.S
+	@$(MKDIR) $(dir $@)
+	$(CC) $(CPPFLAGS) -c -o $@ $<
+
+# The correctness + regression gate. Kept free of text tools (grep/sed) so it
+# runs on a bare Windows box as well as a POSIX one. The determinism check needs
+# a pipe, so it lives in AGENTS.md instead of here.
+check: $(TARGETS)
+	$(TARGET) selftest
+	$(BUILD)/qw4-mkfixture$(EXE) $(BUILD)/fixture.qw4 tiny
+	$(TARGET) inspect $(BUILD)/fixture.qw4
+	$(TARGET) plan $(BUILD)/fixture.qw4
+	$(TARGET) run $(BUILD)/fixture.qw4 --tokens 32 --prompt "hello world"
+	$(TARGET) bench
+
+bench: $(TARGET)
+	$(TARGET) bench
+
+clean:
+	$(RM) $(BUILD)
+
+install: $(TARGET)
+	install -d $(DESTDIR)$(PREFIX)/bin
+	install -m 0755 $(TARGET) $(DESTDIR)$(PREFIX)/bin/qw4

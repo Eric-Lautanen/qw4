@@ -1,0 +1,362 @@
+# AGENTS.md
+
+Operating rules for anyone — human or agent — changing this repository.
+
+`qw4` is a portable CPU inference engine for Qwen4-35B-A3B. It is built from C11
+plus hand-written assembly against libc only. No crates, no third-party code, no
+build system beyond `cc`.
+
+Read this before your first edit. These are not suggestions; a change that
+violates one is rejected regardless of whether it works.
+
+---
+
+## R1 — The tree stays clean
+
+**No scratch files. Ever. Not even briefly.**
+
+This repo has already been polluted once by helper scripts that outlived their
+purpose. The rule that came out of it: **if a tool can do it in one command, do
+not write a file to do it.**
+
+| Forbidden | Why |
+|---|---|
+| `_post.py`, `_mkpayload_*.py`, `_msg*.txt`, `_sent_*.flag` | payload builders and guard flags are a smell, not a tool |
+| `*.tmp`, `*.bak`, `*.orig`, `*.rej`, `nul`, `*.stackdump`, `core*` | crash debris |
+| `a.out`, `*.o`, `*.exe` outside `build/` | build debris in the source tree |
+| `__pycache__/`, `.pytest_cache/`, `.venv/`, `node_modules/` | there is no Python or Node in this project |
+| any file whose name starts with `_` or contains `scratch`, `tmp`, `test2`, `copy`, `old` | self-documenting junk |
+| a second working copy of a source file | edit the real one |
+
+The **only** directory allowed to hold generated files is `build/`. It is
+gitignored and reproducible from source.
+
+**Do not `rm -rf build`.** It is shared scratch: on a machine where more than one
+person or agent is working, deleting it removes someone else's binary and fixture
+mid-test and they lose the run. If you need a clean build, build into your own
+directory — `build.sh` honours `BUILD`:
+
+```sh
+BUILD=build/mine ./build.sh && ./build/mine/qw4 selftest
+```
+
+Delete only `build/<yourdir>`. A clean-build gate is not worth someone else's
+re-run.
+
+Before you report a task complete, run this and expect no output:
+
+```sh
+find . -path ./build -prune -o -path ./.freebuff -prune -o -type f \
+  \( -name '_*' -o -name '*.tmp' -o -name '*.bak' -o -name '*.orig' \
+     -o -name '*.rej' -o -name '*.o' -o -name '*.exe' -o -name 'core*' \) -print
+```
+
+If you genuinely need a scratch area, use `build/scratch/`, and remove it before
+you finish. Say so in your report — "I used build/scratch and removed it" is a
+complete sentence.
+
+**Never delete anything you did not create and cannot regenerate.** `build/` is
+regenerable; a `.qw4` weight file is not — it can be 20 GB and hours of download.
+Ask before removing one.
+
+---
+
+## R2 — 100% assembly is the target, and the C surface only shrinks
+
+The binding rule: **every operation that multiplies weights by activations, and
+every operation in the per-token path, is hand-written assembly.** No compiler
+intrinsics, no autovectorised C, no library call standing in for a kernel.
+
+Current measured state, so nobody has to guess:
+
+| | lines | share |
+|---|---|---|
+| assembly (`kernels_x86_64.S` 593 + `kernels_aarch64.S` 347) | 940 | 20% |
+| C in `src/` (`*.c` 3453 + `qw4.h` 288) | 3741 | 80% |
+| C tooling (`tools/mkfixture.c`) | 436 | — |
+
+So: **the math is 100% assembly; the program is 20% assembly by line count.**
+Do not describe it as "assembly-only" — that is false today and the README
+already says so honestly at "Where the assembly is". Keep it that way.
+
+**The rule that makes 100% reachable:** no change may *increase* the C line
+count in `src/`. Every change moves it down or leaves it flat. Adding C requires
+a one-line justification in the commit message naming why assembly was not
+practical for that specific function.
+
+Migration ladder — work top down, and never skip a rung because the lower one is
+easier:
+
+1. **done** — `dot_f32/q8/q4`, `rmsnorm`, `vec_add`, `vec_scale`
+2. sampler inner loops (`src/sample.c`: top-k/top-p sort and the softmax scan run
+   once per token over 248320 logits — this is real time, not glue)
+3. tokenizer merge loop (`src/tokenizer.c`: per-token, small, branchy)
+4. container dequant and the matvec driver (`src/container.c`)
+5. thread pool and `qw4_pread_parallel` (`src/sys.c`)
+6. CLI and argument parsing (`src/main.c`) — **purity only, zero perf value**
+
+Rung 6 is last on purpose. Porting a CLI to assembly buys nothing and costs
+portability, which is R3. Do not do it before rungs 2–5, and do not do it at all
+if it endangers R3.
+
+**Every assembly entry point must ship with:**
+- both ABIs (`SysV` rdi/rsi/rdx/rcx/r8/r9 and `Win64` rcx/rdx/r8/r9/`[rsp+40]`),
+  the way `kernels_x86_64.S` already remaps them;
+- a scalar C twin in `kernels_scalar.c`;
+- a `selftest` case comparing the two.
+
+A kernel with no scalar twin cannot be verified and is therefore not accepted.
+When you add one, add all three.
+
+**Respect the callee-saved set, because no assembler will tell you.** x86-64
+Win64 keeps `rdi`, `rsi`, `xmm6-15`; AAPCS64 keeps `x0`-`x18`'s callee half,
+`x19`-`x29`, and **`v8`-`v15`**. Using one of those as scratch corrupts the
+caller silently and produces wrong numbers that look like a maths bug. The x86
+kernels stay inside `ymm0-5` for this reason; the ARM kernels stay inside
+`v0`-`v7` and `v16`-`v31`.
+
+**Document preconditions in the kernel header comment.** `qw4_dot_q8_avx2` and
+`qw4_dot_q4_avx2` do `shr edx, 5` and silently ignore a remainder — correct only
+because the container guarantees `cols % 32 == 0`. That is a contract, not an
+accident; write it down next to the code and assert it at the call site.
+
+---
+
+## R3 — Portable by construction, never by luck
+
+The binary must run on whatever machine it lands on. That is a property of the
+build and the dispatch, not of the developer's laptop.
+
+**Never compile the C for a specific ISA.** Forbidden in `CFLAGS`:
+`-march=native`, `-mtune=native`, `-mavx2`, `-mfma`, `-msse4.2`, `-mcpu=native`.
+The C compiles for baseline x86-64 (SSE2) and baseline AArch64. ISA selection
+happens **at runtime only**, in `src/dispatch.c`.
+
+**`src/dispatch.c` is the only file allowed to name an ISA-specific kernel.**
+Everything else goes through `g_kern`. This is not style — naming
+`qw4_dot_q8_avx2` from `main.c` makes the symbol a link-time dependency, so a
+build that does not produce the assembly fails to link. That is exactly how the
+scalar-only and ARM builds were broken.
+
+Kernel availability is a **build fact, not a guess**. The build defines
+`QW4_HAVE_ASM_X86` or `QW4_HAVE_ASM_ARM`, and only when the matching `.S` file is
+actually in the link. Guard every reference with it:
+
+```c
+#if defined(QW4_HAVE_ASM_X86) && (defined(__x86_64__) || defined(_M_X64))
+#define QW4_X86_KERNELS 1
+#endif
+```
+
+CPUID/XGETBV probing stays *outside* the guard — it references no symbols, and
+the probe should still report what the CPU can do even when we shipped no
+assembly for it. Only the assignments to `g_kern` belong inside.
+
+**Degrade in tiers, and never fall off the bottom.**
+
+| machine | must select |
+|---|---|
+| x86-64, AVX2 + FMA + OS YMM state | `avx2+fma` |
+| x86-64, AVX2 without FMA | AVX2 kernels that avoid FMA (`vmulps` + `vaddps`) |
+| x86-64, SSE2 only (pre-2013, most VMs, some cloud) | SSE2 kernels |
+| x86-64 with no usable SIMD, or unknown arch | scalar C — correct, just slow |
+| AArch64 | NEON; `sdot`/`udot` when `ID_AA64ISAR0` says it is there |
+| anything else | scalar C, and the build must still succeed |
+
+The bottom rung is the promise: **the build never fails and the binary never
+refuses to run.** A slow machine gets fewer tokens per second, not an error.
+
+**`build.sh` is the contract.** It is the documented entry point and it must
+work with nothing but `cc`. `Makefile` is a convenience and must always compile
+the same source list — a Makefile that drifts from `build.sh` is a broken build
+path, and it was broken for exactly that reason (G1).
+
+Two flags that are easy to forget and expensive to forget: `_FILE_OFFSET_BITS=64`
+must be on **both** paths (a model file is over 2 GB on 32-bit `off_t`), and
+`-fno-strict-aliasing` must stay (the container reinterprets aligned tensor
+bytes).
+
+---
+
+## R4 — Auto-adjust, and never fail to plan
+
+`qw4 plan` is the brain that makes portability real. It must always emit a
+runnable configuration.
+
+- **It never errors out.** On a machine it does not recognise it picks the safe
+  floor — 1 thread, context 2048, scalar kernels, n-gram off, no expert cache —
+  and prints *why* in `decisions:`.
+- **Every decision cites a measured number.** `plan.c` already does this well
+  ("model needs X MB, only Y MB ram free"). Keep it. A tuning constant with no
+  measured justification behind it is a bug.
+- **No dead branches.** A no-op that reads as tuning is worse than no code:
+  `if (has_avx512f) threads = threads;` and `mmap_weights = 1` when it is
+  already 1 both lived here and both looked like decisions. Delete them or make
+  them do the thing.
+- **The probe must be honest.** `hw_disk_mbps` times a read of the *model file*;
+  on a 753 KB fixture it reported 74 MB/s, which is the file, not the disk, and
+  that number then fed the `disk_read_mbps > 200` residency decision. It now
+  reports "unknown" when the file is smaller than the probe window. Any probe
+  that can silently measure the wrong thing is worse than one that fails.
+- **Make it testable without owning the hardware.** `plan` should accept
+  `--assume ram=4096,cores=2,isa=scalar` so the slow-machine path can be
+  exercised on a fast one. Untested fallback paths rot.
+
+---
+
+## R5 — As close to bare metal as the machine allows
+
+Each of these is a real, measured-or-measurable cost. Do not add abstraction
+between the kernel and the memory.
+
+| item | state | note |
+|---|---|---|
+| 64-byte aligned tensors | done | container aligns data to 64 |
+| `vzeroupper` on every AVX exit | done | keep it, or the next SSE code eats a penalty |
+| no allocation in the token loop | done | `model.c` allocates at init only — preserve this |
+| **FTZ/DAZ (`MXCSR`)** | **absent** | f32 accumulation hits denormals; one `ldmxcsr` at startup |
+| **huge pages for weights + expert arena** | **absent** | 2 MB pages cut TLB misses on a 20 GB working set |
+| **`MAP_POPULATE` / `MADV_HUGEPAGE`** | **partially** | `madvise` exists in `sys.c`; populate does not |
+| **`O_DIRECT` for expert-cache reads** | **absent** | stops the page cache double-buffering a file it will never reuse |
+| **thread affinity / no cross-CCD migration** | **absent** | a matvec that migrates mid-row loses its L2 |
+| prefetch distance | static, now correct | `plan.c` keys off L2/L3 size, which read as 0 until G14 was fixed; measure actual latency instead |
+| indirect call per kernel | per row | `g_kern.dot_q4` is called millions of times; hoist the pointer out of the loop |
+
+Two more that are cheap and always true: **non-temporal stores only where the
+destination is not re-read** (never on activations), and **no `printf`/`malloc`/
+`clock_gettime` inside a per-token loop** — sampling and timing belong outside.
+
+When in doubt, prefer the version with fewer instructions on the critical path
+over the version that reads better. This is the one file where that trade is
+correct.
+
+---
+
+## R6 — Measure, timestamp, and don't lie with the fixture
+
+- **Never quote `build/tiny.qw4` for tokens/second.** It is an
+  architecture-identical toy. Cache hit rates from it are meaningful; throughput
+  is not. The README already states this — do not break that honesty.
+- **Every perf number carries its machine.** CPU model, physical cores, kernel
+  ISA string, thread count, and the command that produced it.
+- **`selftest` is the correctness gate, `bench` is the regression gate.** Quote
+  both, before and after.
+- **Measure sustained, not burst.** `bench` times 100 ms blocks and reports the
+  median of three. A best-of-three *single* matvec runs at boost clock.
+- **Measure on a quiet machine, and say if you could not.** The working set is
+  small enough to sit in L3 (see below), so a build running on another core moves
+  these numbers by up to 1.7x. Numbers taken while someone else was compiling are
+  not measurements. Use `BUILD=<yourdir> ./build.sh` — never `rm -rf build`,
+  which is shared scratch and will delete another agent's fixture mid-run.
+- **Determinism is a feature.** Two runs at `--temp 0` on the same fixture must
+  produce identical output. Verify it, but **exclude the timing lines** — `run`
+  prints tok/s, so `md5sum` over raw stdout always differs:
+
+  ```sh
+  ./build/qw4 run build/f.qw4 --prompt hello --tokens 24 --temp 0 \
+    | grep -vE 'tok/s|prefill:|decode :|kv  *:' | md5sum
+  ```
+
+### The benchmark does not measure inference
+
+`bench` uses a 5120x2048 matvec: **6.25 MB at q4, 11.25 MB at q8, 40 MB at f32,
+against 16 MB of L3.** q4 and q8 are therefore L3-resident, and what it measures
+is the compute path. Real inference streams an 18-20 GB working set from DRAM or
+SSD, which is a different regime entirely — the one the expert cache, the
+parallel `pread` and the n-gram prefetch exist for.
+
+Consequence: **do not tune residency decisions against `bench`**, and do not
+conclude that a kernel change which moves `bench` will move tokens/second. A
+benchmark worth gating real performance on needs a working set larger than L3.
+
+Baseline on this machine — Ryzen 7 8840HS (Zen 4), 8 threads, `avx2+fma`,
+win32/mingw, measured with nothing else running:
+
+```
+bench  q4  0.28 ms   ~37.5 G elements/s
+       q8  0.27 ms   ~38.8 G elements/s
+       f32 1.08 ms   ~9.7  G elements/s
+selftest  7/7 ok, rmsnorm max diff 2.384e-07
+hw     L1 32K  L2 1024K  L3 16384K   avx2 fma avx512f avx512bw avx512_vnni
+```
+
+q4 and q8 reach the same per-element rate — q4 is *not* unpack-bound. AVX-512 was
+measured on this part and is a wash at 8 threads, slower at 1. Do not select it
+because CPUID says yes on Zen 4; gate it on a startup micro-benchmark or on a
+known-good uarch list.
+
+---
+
+## R7 — Definition of done
+
+A change is finished when all of these hold. Not before.
+
+1. `BUILD=build/verify ./build.sh` succeeds from clean, with no warnings added.
+   (Not `rm -rf build` — see R1.)
+2. `./build/qw4 selftest` → `all kernels match scalar reference`.
+3. `./build/qw4 bench` is within 3% of baseline **on a quiet machine**, or better
+   with a note. If something else was running, say so and do not claim a number.
+4. `./build/qw4 run build/tiny.qw4 --prompt "hello" --tokens 32 --temp 0` twice
+   → identical output **once the timing lines are stripped** (see R6; a raw
+   `md5sum` of stdout always differs).
+5. `make` produces the same binaries as `build.sh` (or you fixed the drift).
+6. The R1 `find` command returns nothing.
+7. `README.md` updated if behaviour, flags, or status changed. It is the front
+   door and it is currently accurate — keep it that way.
+
+---
+
+## Known gaps — fix these first
+
+Found by reading the tree and running it, not by guessing. Status as of
+2026-12-04 00:20.
+
+| # | where | what | status |
+|---|---|---|---|
+| G1 | `Makefile` | `CORE_SRC` omitted `src/moe_cache.c` while `model.c` calls into it, so `make` could not link. | **fixed** |
+| G2 | `build.sh` | arch `case` defaulted to the x86-64 assembly, so any unknown arch assembled AVX2 and failed. | **fixed** — unknown arch now builds scalar-only, `ARCH=` is overridable for cross builds |
+| G3 | `dispatch.c` | only `avx2 && fma` above scalar; AVX2-without-FMA falls to C. | open |
+| G4 | `dispatch.c` | no SSE2 tier. SSE2 is guaranteed on x86-64, so this tier alone removes the scalar cliff for every x86-64 machine. | open |
+| G5 | `hw.c` | `hw_disk_mbps` timed a read of the *model file* and reported the file's size as disk speed (74 MB/s on a 753 KB fixture), feeding `plan.c`'s residency decision. | **fixed** — returns "unknown" when the file is smaller than the probe window |
+| G6 | `plan.c` | two no-op tuning branches (`threads = threads`, `mmap_weights = 1` when already 1). | **fixed** |
+| G7 | `dispatch.c` | AVX-512 kernels exist but are never auto-selected. **Measured on this Zen 4 part: a wash at 8 threads and slower at 1**, so do not "fix" this by enabling it — decide deliberately, from a startup micro-benchmark or a known-good uarch list. | open, needs a decision not a switch |
+| G8 | `build.sh` | a missing `tools/convert.c` was skipped silently, so it looked like a successful build. | **fixed** |
+| G9 | `src/` | No FTZ/DAZ, no huge pages, no affinity, no `O_DIRECT`. See R5. | open |
+| G10 | repo | No git repository — nothing can be reverted. | open |
+| G11 | `dispatch.c`, `main.c` | ISA symbols referenced unconditionally, so scalar-only and ARM builds do not link (9 undefined symbols). The build now defines `QW4_HAVE_ASM_X86`/`_ARM`; the C side still has to use it. | **build half fixed** |
+| G12 | `main.c` `bench` | Working set (6.25/11.25/40 MB) fits in L3, so the benchmark measures the compute path, not the DRAM/SSD streaming that dominates real inference. | open |
+| G13 | `sys.c` | `qw4_parallel_for` **deadlocked**: a worker that woke late and found no tasks never counted in, so the caller's completion wait spun forever. Latent in the generation path. | **fixed** — replaced with static-share assignment (caller is slot 0, worker *i* takes *i, i+n, …*, and a worker only advances after counting in) |
+| G14 | `hw.c` | Cache sizes were **always 0 on every machine**: CPUID leaf 4 had type and level swapped, and leaf 4 is empty on this AMD part (it reports at `0x8000001D`). Because `plan.c` keys prefetch distance off `l2_kb`/`l3_kb`, prefetch had been pinned to its floor of 2 rows since it was written. Now L1 32K / L2 1024K / L3 16M and prefetch 8. | **fixed** |
+| G15 | `kernels_aarch64.S` | **The ARM64 kernels had never been assembled.** `ldr q, [xN, xM, lsl #2]` is not encodable (a 128-bit access allows only `lsl #0` or `#4`), so every load and store was invalid and the whole file failed to build. Any ARM machine got a build error, not a slow binary. Also `qw4_vec_scale_neon` read `n` from `w2` when AAPCS64 passes it in `w1`. | **fixed** — rewritten with post-indexed pointers |
+| G16 | `kernels_aarch64.S` | `dot_f32` and `dot_q4` used `v8`–`v15` as scratch. **Those are callee-saved on AAPCS64**, so every call silently corrupted the caller's registers. No assembler would ever catch this. | **fixed** — scratch is now confined to `v0`–`v7` and `v16`–`v31` |
+
+G15/G16 are a standing warning: **an assembly file that has never been
+assembled is not code, it is a plan.** If you touch a `.S` file, assemble it for
+its target even if you cannot run it:
+
+```sh
+clang --target=aarch64-linux-gnu   -c src/kernels_aarch64.S -o /dev/null
+clang --target=arm64-apple-darwin  -c src/kernels_aarch64.S -o /dev/null
+```
+
+That catches G15. It does **not** catch G16 — nothing but reading the ABI does.
+The ARM path is assemble-verified and hand-reviewed, **not executed**; it needs a
+real machine or qemu before anyone claims it works.
+
+G11 is the urgent one: it is the difference between "portable" and "portable on
+my machine".
+
+---
+
+## Style
+
+Match the existing code. C11, `snprintf`, `intptr_t` file descriptors, no
+`//`-comment essays, no emoji in source. Comments explain *why* — the header of
+`moe_cache.c` is the standard to hit: it says why `mmap` is the wrong answer
+before it says what the code does.
+
+Errors return 0 or NULL and fill a `char *err, size_t errlen` when the function
+has one. Never `exit()` from library code. Never print from a kernel.
+
+Commit messages: one line of what, one paragraph of why, and the measured
+number if there is one.
