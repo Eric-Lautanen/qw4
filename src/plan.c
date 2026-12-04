@@ -168,3 +168,58 @@ void qw4_plan_print(const qw4_plan *p, FILE *f)
     fprintf(f, "  prefetch     : %d rows\n", p->prefetch_rows);
     if (p->notes[0]) fprintf(f, "  decisions:\n    %s", p->notes);
 }
+
+/* Testability hook (R4): override the probe with explicit hardware facts so
+ * the slow-machine path can be exercised on a fast one. Unknown keys are an
+ * error, not a silently ignored tuning hint. */
+int qw4_plan_assume(qw4_hw *hw, const char *spec, char *err, size_t errlen)
+{
+    const char *p = spec;
+    if (err && errlen) err[0] = 0;
+    if (!spec || !*spec) return 0;
+    while (*p) {
+        char key[32], val[64];
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        char *eq;
+        if (len == 0 || len >= sizeof(key)) goto bad;
+        memcpy(key, p, len); key[len] = 0;
+        p += len;
+        if (*p == ',') p++;
+        eq = strchr(key, '=');
+        if (!eq) goto bad;
+        *eq = 0;
+        snprintf(val, sizeof(val), "%s", eq + 1);
+        if (!strcmp(key, "ram")) {
+            unsigned long v = strtoul(val, NULL, 10);
+            if (!v || v > 1048576UL) goto bad;
+            hw->ram_total_mb = (uint64_t)v;
+            hw->ram_avail_mb = (uint64_t)v - (uint64_t)v / 4;
+        } else if (!strcmp(key, "cores")) {
+            int v = atoi(val);
+            if (v < 1 || v > 256) goto bad;
+            hw->n_physical = v;
+            hw->n_logical = v > 128 ? 256 : v * 2;
+        } else if (!strcmp(key, "isa")) {
+            if (qw4_kernels_select(val) != 0) goto bad;
+            if (!strcmp(val, "scalar")) {
+                hw->has_avx2 = hw->has_fma = 0;
+                hw->has_avx512f = hw->has_avx512bw = 0;
+                hw->has_avx512_vnni = hw->has_neon = hw->has_sve = 0;
+            }
+        } else if (!strcmp(key, "disk")) {
+            hw->disk_read_mbps = strtoul(val, NULL, 10);
+        } else if (!strcmp(key, "l3")) {
+            int v = atoi(val);
+            if (v < 0 || v > 1048576) goto bad;
+            hw->l3_kb = v;
+        } else {
+            goto bad;
+        }
+    }
+    return 0;
+bad:
+    if (err && errlen)
+        snprintf(err, errlen, "bad --assume spec '%s'; use ram=,cores=,isa=,disk=,l3=", spec);
+    return 1;
+}

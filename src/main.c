@@ -22,6 +22,7 @@ static void usage(void)
 "  info                        probe this machine and show its capabilities\n"
 "  inspect <model.qw4>         print the model config and tensor directory\n"
 "  plan    <model.qw4>         probe hardware and show the auto-tuned plan\n"
+"      --assume k=v,...        override probe: ram=,cores=,isa=,disk=,l3=\n"
 "  run     <model.qw4> [opts]  generate text\n"
 "      --prompt <text>         prompt (default: \"hello\")\n"
 "      --tokens <n>            tokens to generate (default: 32)\n"
@@ -132,8 +133,13 @@ static int cmd_inspect2(const char *path)
     return 0;
 }
 
-static int cmd_plan(const char *path)
+/* declared here, not in qw4.h, so the planner hook stays out of buffy's header */
+extern int qw4_plan_assume(qw4_hw *hw, const char *spec, char *err, size_t errlen);
+
+static int cmd_plan(int argc, char **argv)
 {
+    const char *path = argv[2];
+    const char *assume = arg_val(argc, argv, "--assume", NULL);
     qw4_model m;
     qw4_hw hw;
     qw4_plan p;
@@ -143,6 +149,15 @@ static int cmd_plan(const char *path)
         return 1;
     }
     qw4_hw_probe(&hw, path);
+    if (assume) {
+        char aerr[256] = {0};
+        if (qw4_plan_assume(&hw, assume, aerr, sizeof(aerr)) != 0) {
+            fprintf(stderr, "qw4: --assume: %s\n", aerr);
+            qw4_model_free(&m);
+            return 1;
+        }
+        printf("assumptions : %s\n", assume);
+    }
     printf("hardware:\n");
     qw4_hw_print(&hw, stdout);
     qw4_plan_make(&hw, &m, (uint64_t)m.map_size, &p);
@@ -682,7 +697,7 @@ int main(int argc, char **argv)
     if (!strcmp(cmd, "-h") || !strcmp(cmd, "--help") || !strcmp(cmd, "help")) { usage(); return 0; }
     if (argc < 3) { usage(); return 1; }
     if (!strcmp(cmd, "inspect")) return cmd_inspect2(argv[2]);
-    if (!strcmp(cmd, "plan")) return cmd_plan(argv[2]);
+    if (!strcmp(cmd, "plan")) return cmd_plan(argc, argv);
     if (!strcmp(cmd, "run")) return cmd_run(argc, argv);
     if (!strcmp(cmd, "tokenize") && argc > 3) return cmd_tokenize(argv[2], argv[3]);
 
