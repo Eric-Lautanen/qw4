@@ -79,12 +79,48 @@ https://github.com/ikawrakow/ik_llama.cpp
   read overlap and the 34.5 GB container are the local answers, and they are
   ahead of both projects *for this machine*.
 
+## The integrated GPU is not a win here, and the reason is structural
+
+Re-measured 2026-12-04 on the head-q4 container, same prompt, same machine:
+
+| run | prefill | decode |
+|---|---:|---:|
+| CPU | 0.3 tok/s | 0.22 tok/s |
+| `QW4_GPU=1` (forced) | 0.2 tok/s | **0.05 tok/s** |
+
+(The absolute numbers are a cold-cache run; the comparison is what matters, and
+it agrees with the earlier 6x measurement.) Three things cause it, and none of
+them is a tuning mistake:
+
+1. **The backend only uploads QT_F32 matrices** (`gpu_accel.c` calls
+   `qw4_gpu_upload_f32` and nothing else). The model is 96% q4, so the GPU sits
+   idle for almost every matvec and the only work it could take is 1.4 GB of
+   hyper-connection tensors.
+2. **Each matrix is copied** into a device buffer (`clCreateBuffer(..., NULL)`
+   then `clEnqueueWriteBuffer`) in a **512 MB** carve-out, against an 18.75 GB
+   expert set. Nothing stays resident, so the copy cost is paid forever.
+3. **An APU shares DRAM with the CPU.** The GPU adds FLOPs, not bandwidth, and
+   this model is disk-bound when it spills. The dense part it *could* accelerate
+   is 714 MB per token, which is ~18 ms of shared DRAM traffic at ~40 GB/s no
+   matter which engine reads it, against ~89 ms of CPU time today.
+
+To use the 780M at all you would need q4/q8 OpenCL kernels **and** zero-copy
+buffers (`CL_MEM_USE_HOST_PTR` over the mapped weights; the expert slabs happen
+to be 4 KB-aligned, so it is legal). The ceiling on that work is the dense part,
+i.e. decode from ~420 ms to maybe ~370 ms per token — **10–15%**, for a new
+kernel set and a new failure surface. Vulkan over shared GPU memory would be the
+only route to more, and it is a whole backend.
+
+`plan` already refuses the GPU on this class of device (512 MB = integrated);
+that decision is correct and now measured, not assumed.
+
 ## What this changes about the plan
 
 1. VNNI int8 dots + repacked rows (items 1 and 4) — the only change with a
    published 2–3x attached, and it is what makes every batched-projection idea
    viable. Big: 3 file-tiers of asm plus the scalar twin, and an int8 activation
-   path through `qw4_matvec`.
+   path through `qw4_matvec`. It is also the honest alternative to the GPU: same
+   target (the compute-bound dense work), no 512 MB ceiling, no new runtime.
 2. Tiled GEMM for prefill (item 2), on top of VNNI: 3–7x reported.
 3. 3-bit expert slabs — still the only decode lever, because decode is disk-bound
    and no instruction set fixes that.
