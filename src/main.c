@@ -40,7 +40,7 @@ static void usage(void)
 "  tokenize <model.qw4> <text> encode then decode a string\n"
 "  selftest                    verify every assembly kernel against scalar C\n"
 "  serve   [model.qw4] [opts]  run the OpenAI-compatible HTTP API\n"
-"  gpu                         probe optional GPU and check matvec accuracy\n"
+"  gpu [rows] [cols] [dtype]   probe GPU matvec (f32/q4/q8, default f32)\n"
 "      --port <n>              listen port (default 8080)\n"
 "      --host <addr>           bind address (default 127.0.0.1)\n"
 "      --ctx <n>               context size (default: from the plan)\n"
@@ -483,6 +483,49 @@ static int cmd_bench(int argc, char **argv)
 }
 
 /* ------------------------------------------------------------------ */
+/* Pack f32 test data into the container's q4/q8 block layout so the GPU
+ * kernels are checked against the same bytes the inference engine reads. */
+static void gpu_pack_q4(uint8_t *dst, const float *w, int rows, int cols)
+{
+    int r, b, i;
+    for (r = 0; r < rows; r++)
+        for (b = 0; b < cols / 32; b++) {
+            const float *v = w + (size_t)r * cols + b * 32;
+            uint8_t *blk = dst + ((size_t)r * (cols / 32) + b) * 20;
+            float amax = 0.0f, d;
+            for (i = 0; i < 32; i++) if (fabsf(v[i]) > amax) amax = fabsf(v[i]);
+            d = amax / 7.0f; if (d == 0.0f) d = 1e-8f;
+            memcpy(blk, &d, 4);
+            for (i = 0; i < 16; i++) {
+                int lo = (int)(v[i] / d + (v[i] >= 0 ? 0.5f : -0.5f)) + 8;
+                int hi = (int)(v[i+16] / d + (v[i+16] >= 0 ? 0.5f : -0.5f)) + 8;
+                if (lo < 0) lo = 0; if (lo > 15) lo = 15;
+                if (hi < 0) hi = 0; if (hi > 15) hi = 15;
+                blk[4 + i] = (uint8_t)(lo | (hi << 4));
+            }
+        }
+}
+
+static void gpu_pack_q8(uint8_t *dst, const float *w, int rows, int cols)
+{
+    int r, b, i;
+    for (r = 0; r < rows; r++)
+        for (b = 0; b < cols / 32; b++) {
+            const float *v = w + (size_t)r * cols + b * 32;
+            uint8_t *blk = dst + ((size_t)r * (cols / 32) + b) * 36;
+            float amax = 0.0f, d;
+            for (i = 0; i < 32; i++) if (fabsf(v[i]) > amax) amax = fabsf(v[i]);
+            d = amax / 127.0f; if (d == 0.0f) d = 1e-8f;
+            memcpy(blk, &d, 4);
+            for (i = 0; i < 32; i++) {
+                int q = (int)(v[i] / d + (v[i] >= 0 ? 0.5f : -0.5f));
+                if (q > 127) q = 127;
+                if (q < -127) q = -127;
+                blk[4 + i] = (uint8_t)(int8_t)q;
+            }
+        }
+}
+
 /* Optional GPU probe. It is a check, not an inference path: it proves the
  * runtime-loaded backend exists and that its numbers match the CPU reference.
  * No model is touched, and absence of OpenCL is a normal result. */
@@ -493,9 +536,12 @@ static int cmd_gpu(int argc, char **argv)
     char err[512] = {0};
     int rows = argc > 2 ? atoi(argv[2]) : 5120;
     int cols = argc > 3 ? atoi(argv[3]) : 2048;
+    const char *dt = argc > 4 ? argv[4] : "f32";
+    int is_q4 = !strcmp(dt, "q4"), is_q8 = !strcmp(dt, "q8");
     int i, j, rc;
     double diff = 0.0, t0, tg, tc;
-    float *w, *x, *yg, *yc;
+    float *w, *x, *yg, *yc, *row = NULL;
+    uint8_t *qw = NULL;
 
     if (rows < 32 || rows > 65536 || cols < 32 || cols > 8192 || cols % 32) {
         fprintf(stderr, "qw4: gpu: use 32..65536 rows and 32..8192 cols (multiple of 32)\n");
@@ -512,19 +558,44 @@ static int cmd_gpu(int argc, char **argv)
     if (!w || !x || !yg || !yc) { fprintf(stderr, "qw4: gpu: oom\n"); return 1; }
     for (j = 0; j < cols; j++) x[j] = (float)(j % 13) * 0.01f - 0.06f;
     for (i = 0; i < rows * cols; i++) w[i] = (float)((i * 37) % 101) * 0.0001f - 0.005f;
-    b = qw4_gpu_upload_f32(g, w, rows, cols, err, sizeof(err));
-    if (!b) { fprintf(stderr, "qw4: gpu: %s\n", err); return 1; }
-    if (qw4_gpu_matvec_f32(g, b, x, yg, err, sizeof(err)) != 0) {
-        fprintf(stderr, "qw4: gpu: %s\n", err); return 1;
+    if (is_q4 || is_q8) {
+        qw = (uint8_t *)malloc((size_t)rows * (cols / 32) * (is_q4 ? 20 : 36));
+        row = (float *)malloc((size_t)cols * 4);
+        if (!qw || !row) { fprintf(stderr, "qw4: gpu: oom\n"); return 1; }
+        if (is_q4) gpu_pack_q4(qw, w, rows, cols); else gpu_pack_q8(qw, w, rows, cols);
+        b = is_q4 ? qw4_gpu_upload_q4(g, qw, rows, cols, err, sizeof(err))
+                  : qw4_gpu_upload_q8(g, qw, rows, cols, err, sizeof(err));
+    } else {
+        b = qw4_gpu_upload_f32(g, w, rows, cols, err, sizeof(err));
     }
-    for (i = 0; i < rows; i++) {
-        float s = 0.0f;
-        for (j = 0; j < cols; j++) s += w[(size_t)i * cols + j] * x[j];
-        yc[i] = s;
-        if (fabs((double)yg[i] - (double)s) > diff) diff = fabs((double)yg[i] - (double)s);
+    if (!b) { fprintf(stderr, "qw4: gpu: %s\n", err); return 1; }
+    rc = is_q4 ? qw4_gpu_matvec_q4(g, b, x, yg, err, sizeof(err))
+         : is_q8 ? qw4_gpu_matvec_q8(g, b, x, yg, err, sizeof(err))
+                 : qw4_gpu_matvec_f32(g, b, x, yg, err, sizeof(err));
+    if (rc != 0) { fprintf(stderr, "qw4: gpu: %s\n", err); return 1; }
+    {
+        qw4_mat qm;
+        qm.p = qw ? (const uint8_t *)qw : (const uint8_t *)w;
+        qm.dtype = is_q4 ? QT_Q4 : is_q8 ? QT_Q8 : QT_F32;
+        qm.rows = rows; qm.cols = cols; qm.off = 0;
+        for (i = 0; i < rows; i++) {
+            float s = 0.0f;
+            if (qw) {
+                qw4_dequant_row(row, &qm, i);
+                for (j = 0; j < cols; j++) s += row[j] * x[j];
+            } else {
+                for (j = 0; j < cols; j++) s += w[(size_t)i * cols + j] * x[j];
+            }
+            yc[i] = s;
+            if (fabs((double)yg[i] - (double)s) > diff) diff = fabs((double)yg[i] - (double)s);
+        }
     }
     t0 = qw4_time_ms();
-    for (j = 0; j < 10; j++) qw4_gpu_matvec_f32(g, b, x, yg, err, sizeof(err));
+    for (j = 0; j < 10; j++) {
+        rc = is_q4 ? qw4_gpu_matvec_q4(g, b, x, yg, err, sizeof(err))
+             : is_q8 ? qw4_gpu_matvec_q8(g, b, x, yg, err, sizeof(err))
+                     : qw4_gpu_matvec_f32(g, b, x, yg, err, sizeof(err));
+    }
     tg = (qw4_time_ms() - t0) / 10.0;
     t0 = qw4_time_ms();
     for (j = 0; j < 10; j++)
@@ -534,13 +605,13 @@ static int cmd_gpu(int argc, char **argv)
             yc[i] = s;
         }
     tc = (qw4_time_ms() - t0) / 10.0;
-    printf("  matvec %dx%d: max diff %.3g  gpu %.2f ms  cpu scalar %.2f ms\n",
-           rows, cols, diff, tg, tc);
+    printf("  matvec %dx%d %-3s: max diff %.3g  gpu %.2f ms  cpu scalar %.2f ms\n",
+           rows, cols, dt, diff, tg, tc);
     printf("  note: this is a correctness probe; throughput on an integrated GPU\n"
            "        sharing host RAM is not a tokens/second measurement.\n");
     qw4_gpu_buf_free(g, b);
     qw4_gpu_close(g);
-    free(w); free(x); free(yg); free(yc);
+    free(w); free(x); free(yg); free(yc); free(qw); free(row);
     return diff > 1e-3;
 }
 
