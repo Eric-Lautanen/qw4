@@ -1,0 +1,92 @@
+# Performance gaps: what the fastest CPU engines do that qw4 does not
+
+Written 2026-12-04 after reading the ggml/ik_llama.cpp work on Zen 4 rather than
+inventing more local tuning. Every claim below is sourced; none of it has been
+implemented in qw4 yet, so none of it is a measured qw4 result.
+
+The local numbers to beat: decode 5.3 tok/s warm (2.2–2.4 when the model spills),
+prefill 5.1 tok/s on a 38-token prompt after MoE grouping and read overlap.
+
+## 1. We do not use VNNI. This is the biggest single gap.
+
+`src/kernels_x86_64.S` dequantises q4/q8 to f32 and accumulates with FMA. Zen 4
+has `avx512_vnni` — our own probe prints it — and an int8 `vpdpbusd` dot does 4
+multiply-adds per lane per instruction without ever producing a float.
+
+- llama.cpp PR #30036 (VNNI repack kernels for Q8_0/Q4_0, Zen 4/5): prompt
+  processing **1.68x–3.24x** faster, token generation **1.00x** (unchanged).
+  https://github.com/ggml-org/llama.cpp/pull/30036
+- llama.cpp PR #33331 (AVX-512 VBMI/VNNI for IQ2/IQ3): **1.15–2.3x** over AVX2,
+  explicitly "used for token generation, small batches and MoE experts with
+  fewer than 8 tokens; larger batches take the tiled path".
+  https://github.com/ggml-org/llama.cpp/pull/33331
+- The kernels are built around a **repacked weight layout** (8x4 ymm, 16x4 zmm),
+  not the row-major layout we store. Repacking at load is what makes `vpdpbusd`
+  cheap; without it the shuffles eat the win.
+
+What it would take here: quantise the activation to int8 per 32 values (that is
+the `q8_K` trick), repack q4/q8 rows into the 16x4 window at load, add
+`qw4_dot_q4_vnni` / `qw4_dot_q8_vnni` in assembly, a scalar twin, and a selftest
+case. R2 requires the asm and the twin; the repack is a layout change in the
+container loader, not a kernel change.
+
+llama.cpp measured VNNI as neutral for token generation, and that is consistent
+with their model fitting in RAM: they are bandwidth-bound, we are not always.
+Our own thread scaling says which regime we are in — 1/2/4/8 threads measured
+1.10 / 1.50 / 2.99 / 5.07 tok/s warm, i.e. **4.6x from 8x the threads**. A decode
+that was purely DRAM-bound would flatten by 4 threads. Warm decode here is
+limited by kernel throughput, which is exactly the quantity VNNI multiplies, so
+the 2–3x should land on warm decode as well as prefill. Thrashed decode (2.2–2.4
+tok/s) is disk-bound and will not move at all.
+
+## 2. We have no tiled GEMM, only GEMV per token.
+
+llama.cpp PR #27851 replaces the vec_dot mul_mat with a 256x256 tiled int8 matmul
+that unpacks each quant block once per window instead of once per dot:
+"**3–7x faster** CPU mul_mat … 2x compared to repack … for tall src1 (prefills)".
+https://github.com/ggml-org/llama.cpp/pull/27851
+
+Our prefill batches the MoE (measured 1.9x) but every dense projection is still a
+GEMV per prompt token, which re-unpacks the same weights once per token. The
+tiled path is the same idea applied to the weights instead of the routing, and
+the reported gain is much larger than what routing gave us.
+
+What it would take: a tiled kernel with an int8 microkernel (VNNI, i.e. item 1
+first), plus calling it from prefill for the attention/GDN projections. This is
+the "batch the attention projections" item on my list, with a published size.
+
+## 3. ik_llama.cpp is +74% decode and 3x prefill over llama.cpp on the same MoE.
+
+CPU-only, Qwen3.5-35B-A3B Q5, Asus ROG Flow Z13 (16 threads):
+decode 13.06 → **22.74 tok/s**, prompt 512: 112 → **346 tok/s**.
+https://github.com/jimliddle/ik-llama-cpu-moe-benchmarks
+
+That machine has far more RAM than ours (the model nearly fits), so the absolute
+numbers are not transferable. The technique list is: repacked quants (`Q4_0_R8`,
+`MXFP4_R8`), MoE-specialised kernels for small batches, AVX-512 VNNI + `vpdpwssd`
+scales, indexer top-k optimisation, and quantised KV.
+https://github.com/ikawrakow/ik_llama.cpp
+
+## 4. Smaller items we are also behind on
+
+- **Quantised KV cache.** We keep KV in f32: 45 KB/token. q8 halves that and q4
+  quarters it, which matters for context length on a 15.6 GB machine, not for
+  tok/s at ctx 256.
+- **Weight repacking for row reuse.** Their `_R8` quants store 8 rows
+  interleaved so one load feeds 8 dots. We read row-major and rely on L1.
+- **Nothing about decode on a machine where the model does not fit.** Neither
+  project has a trick for that: they assume the model fits. Our expert grouping,
+  read overlap and the 34.5 GB container are the local answers, and they are
+  ahead of both projects *for this machine*.
+
+## What this changes about the plan
+
+1. VNNI int8 dots + repacked rows (items 1 and 4) — the only change with a
+   published 2–3x attached, and it is what makes every batched-projection idea
+   viable. Big: 3 file-tiers of asm plus the scalar twin, and an int8 activation
+   path through `qw4_matvec`.
+2. Tiled GEMM for prefill (item 2), on top of VNNI: 3–7x reported.
+3. 3-bit expert slabs — still the only decode lever, because decode is disk-bound
+   and no instruction set fixes that.
+4. A real accuracy suite, because every quantisation claim in this repo is
+   currently a single-prompt spot check.

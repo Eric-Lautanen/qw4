@@ -247,6 +247,15 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
    2× on a 64-token prompt, and it needs gdn_forward/sa_forward split into
    projection, recurrence and output projection.
 
+## What we are missing
+
+`docs/perf-gaps.md` records what llama.cpp and ik_llama.cpp do that this engine
+does not, with sources: AVX-512 VNNI int8 dots and repacked rows (2–3x on
+prompt processing), a 256x256 tiled matmul for prefill (3–7x reported), and
+ik_llama.cpp's MoE-specific kernels (+74% decode, 3x prefill on a machine where
+the model mostly fits). The local thread scaling says warm decode here is
+kernel-bound, not bandwidth-bound, so the VNNI work should lift it too.
+
 ## Repository
 
 ```
