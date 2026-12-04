@@ -3,20 +3,22 @@
 **A CPU inference engine for Qwen4-35B-A3B, written from scratch in C11 and
 hand-written assembly.** No BLAS, no ggml, no third-party code — libc and `cc`.
 
-It runs the real 47 GB checkpoint on a 15.6 GB laptop, streams the experts it
-needs, and degrades by measured ISA tier from AVX-512 down to scalar C.
+It runs the real checkpoint on a 15.6 GB laptop, streams the experts it needs,
+and degrades by measured ISA tier from AVX-512 down to scalar C.
 
 | | |
 |---|---|
 | Model | Qwen4-35B-A3B, 40 layers (30 Gated DeltaNet + 10 attention), 256 experts top-8 |
-| Weights | 47.1 GB `.qw4` from a 36 GB GGUF; 964 tensors |
-| Throughput | **~5 tok/s** decode, 8 threads, hot page cache — 1–2 tok/s when the 49 GB mapping has thrashed |
-| Source | 12.7k lines, 14% of it assembly; `cc` is the whole build system |
+| Weights | 34.7 GB `.qw4` from a 34 GB GGUF; 964 tensors — 47.1 GB if you keep the
+reference conversion |
+| Throughput | **~5 tok/s** decode, 8 threads, hot page cache — 2.2–2.8 tok/s when the
+mapping has thrashed, and 26% faster than the 47 GB build in that state |
+| Source | 12.9k lines, 14% of it assembly; `cc` is the whole build system |
 | Verified | every ISA tier checked against a scalar oracle; byte-identical output at 1…8 threads |
 
 ```sh
 ./build.sh                                            # ~20 s, no dependencies
-./build/qw4-gguf2qw4 Qwen4-35B-A3B-Q4_K_M.gguf model.qw4 --ple
+./build/qw4-gguf2qw4 Qwen4-35B-A3B-Q4_K_M.gguf model.qw4 --ple --ple-q4 --down-q4
 ./build/qw4 run model.qw4 --prompt "The capital of France is" --tokens 16 -t 8
 ./build/qw4 serve model.qw4 --port 8080               # OpenAI-compatible API
 ```
@@ -56,6 +58,22 @@ The gap between 5.07 and 1.72 is not the engine changing — it is 2 GB of weigh
 per token against 15.6 GB of RAM. A machine that holds the hot set sees the
 upper row.
 
+### What the container costs
+
+The reference conversion keeps the PLE table and the expert down projections at
+q8. Both are read on every token and both came from a coarser source, so
+`--ple-q4 --down-q4` stores them at q4 instead:
+
+| build | file | decode tok/s (thrashed) | answer |
+|---|---:|---:|---|
+| reference (`--ple`) | 47.1 GB | 2.15, 2.17 | `Paris.` |
+| `--ple --ple-q4 --down-q4` | **34.7 GB** | **2.70, 2.75** | `Paris.` |
+
+Each round warms its own model, then measures 16 tokens at ctx 256, `--temp 0`,
+8 threads; two rounds, `The capital of France is`. 26% fewer bytes bought 26%
+more throughput in the state where bytes are the limit. The spot check is not an
+accuracy evaluation: q4 is lossy, and a task suite has not been run on it.
+
 ### Kernels
 
 `./build/qw4 bench --threads N` — a 5120×2048 matvec, L3-resident, which
@@ -92,9 +110,12 @@ a double-injected PLE term, and the value/key head pairing.
 - **Map and compute.** Weights are `mmap`ed and matvecs read straight from the
   mapping. Copying them into a private arena measured *slower* here
   (2.93–3.04 tok/s against 3.81–3.98), so it is opt-in.
-- **Stream the experts.** A token routes 8 of 256 experts per layer — 777 MB per
-  token — out of a 21.2 GB expert set, plus 3.2 GB of dense weights and a 545 MB
-  q8 output head.
+- **Stream the experts.** A token routes 8 of 256 experts per layer — 583 MB per
+  token in the slim container, 777 MB in the reference one — plus 3.2 GB of dense
+  weights and a 545 MB q8 output head.
+- **Prefill never samples.** Every prompt token runs the stack, but only the last
+  one needs logits, so the other `n-1` skip the output projection: 545 MB of reads
+  per prompt token that nothing reads back.
 - **Plan to the machine.** `qw4 plan` sizes threads, context, n-gram residency
   and the GPU decision from the probe, prints the number behind each choice, and
   never fails: `qw4 plan model.qw4`.
@@ -151,7 +172,9 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 1. **One model family.** The forward pass is Qwen4's stack; a checkpoint with a
    different function would be computed wrongly rather than rejected.
 2. **Repacking, not passthrough.** Conversion dequantises and re-quantises into
-   q4/q8, so output is not bit-identical to the source.
+   q4/q8, so output is not bit-identical to the source. `--ple-q4` and
+   `--down-q4` trade further accuracy for 12 GB of file size, and that trade has
+   only been checked on single prompts.
 3. **No vision, no MTP drafting.** Text in, text out.
 4. **ARM path unproven.** Assembles and is ABI-reviewed; has never run.
 5. **Long context is RAM-bound.** 45 KB per token (5.6 MB at ctx 128), so 1M
