@@ -315,6 +315,10 @@ int main(int argc, char **argv)
     int qh = 4, kvh = 2, hd = 32, rope = 8, idxh = 1, idxd = 8;
     int ne = 8, top = 2, ff = 32;
     int ngram_rows_total = 4096, ngram_rows = 16;
+    /* qwen4exp residual plumbing; 0 keeps the single-stream layout */
+    /* widths must stay multiples of 32: the container refuses a q8/q4 row
+     * that is not block aligned (the real model has rank 256, head dim 128). */
+    int hc = 0, hc_rank = 32, ple_layer = -1, ple_ngram = 3, ple_heads = 4, ple_head_dim = 32;
 
     if (!strcmp(preset, "small")) {
         n_layer = 8; n_embd = 256;
@@ -322,6 +326,18 @@ int main(int argc, char **argv)
         qh = 8; kvh = 2; hd = 64; rope = 16; idxh = 2; idxd = 16;
         ne = 32; top = 4; ff = 64;
         ngram_rows_total = 8192;
+    }
+    /* preset "hc" is the released architecture in miniature: 4 residual
+     * streams, hyper-connection mixers, a shared-expert gate and the PLE
+     * branch on one layer. "tiny" stays single-stream so both layouts are
+     * exercised from the same fixture writer. */
+    int qq_gate = 0, idx_kpool = 0;
+    if (!strcmp(preset, "hc")) {
+        hc = 4;
+        hc_rank = 32;
+        ple_layer = 1;
+        qq_gate = 1;      /* wq holds [q | gate] per head */
+        idx_kpool = 4;    /* indexer keys pooled over 4 cells */
     }
     if (!strcmp(dt, "q8")) dtype = QT_Q8;
     else if (!strcmp(dt, "q4")) dtype = QT_Q4;
@@ -333,6 +349,19 @@ int main(int argc, char **argv)
     add_vec(&b, "output_norm.weight", n_embd, 1.0f, 0.02f);
     add_mat(&b, "output.weight", vocab, n_embd, 0.08f, dtype);
     add_ngram(&b, ngram_rows_total, n_embd);
+
+    if (hc > 0) {
+        int hc_dim = hc * n_embd;
+        /* the final mixer replaces the output norm */
+        add_vec(&b, "hc_head_norm.weight", hc_dim, 1.0f, 0.02f);
+        add_mat(&b, "hc_head_up.weight", hc_dim, hc_rank, 0.06f, dtype);
+        add_mat(&b, "hc_head_down.weight", hc_rank, hc_dim, 0.06f, dtype);
+    }
+    if (ple_heads > 0) {
+        /* rows = one small range per head, so the hash gather never runs off */
+        add_mat(&b, "per_layer_token_embd.weight", ple_heads * ple_head_dim, ple_head_dim,
+                0.05f, dtype);
+    }
 
     for (l = 0; l < n_layer; l++) {
         char nm[QW4_NAME_MAX];
@@ -362,9 +391,19 @@ int main(int argc, char **argv)
             add_vec(&b, nm, gv, 0.0f, 0.1f);
             snprintf(nm, sizeof(nm), "blk.%d.gdn.a_log", l);
             add_vec(&b, nm, gv, 1.0f, 0.2f);
+            if (hc > 0) {
+                snprintf(nm, sizeof(nm), "blk.%d.gdn.norm.weight", l);
+                add_vec(&b, nm, ghd, 1.0f, 0.02f);
+            }
         } else {
             snprintf(nm, sizeof(nm), "blk.%d.sa.q.weight", l);
-            add_mat(&b, nm, qh * hd, n_embd, 0.06f, dtype);
+            add_mat(&b, nm, qq_gate ? 2 * qh * hd : qh * hd, n_embd, 0.06f, dtype);
+            if (hc > 0) {
+                snprintf(nm, sizeof(nm), "blk.%d.sa.q_norm.weight", l);
+                add_vec(&b, nm, hd, 1.0f, 0.02f);
+                snprintf(nm, sizeof(nm), "blk.%d.sa.k_norm.weight", l);
+                add_vec(&b, nm, hd, 1.0f, 0.02f);
+            }
             snprintf(nm, sizeof(nm), "blk.%d.sa.kv.weight", l);
             add_mat(&b, nm, 2 * kvh * hd, n_embd, 0.06f, dtype);
             snprintf(nm, sizeof(nm), "blk.%d.sa.o.weight", l);
@@ -389,6 +428,41 @@ int main(int argc, char **argv)
         add_mat(&b, nm, ne * ff, n_embd, 0.06f, dtype);
         snprintf(nm, sizeof(nm), "blk.%d.moe.exp.down", l);
         add_mat(&b, nm, ne * n_embd, ff, 0.06f, dtype);
+
+        if (hc > 0) {
+            int hc_dim = hc * n_embd;
+            /* two mixers per block: before the token mixer, before the MoE */
+            snprintf(nm, sizeof(nm), "blk.%d.hc_attn_norm.weight", l);
+            add_vec(&b, nm, hc_dim, 1.0f, 0.02f);
+            snprintf(nm, sizeof(nm), "blk.%d.hc_attn_up.weight", l);
+            add_mat(&b, nm, hc_dim, hc_rank, 0.06f, dtype);
+            snprintf(nm, sizeof(nm), "blk.%d.hc_attn_down_inject.weight", l);
+            add_mat(&b, nm, hc_rank + hc, hc_dim, 0.06f, dtype);
+            snprintf(nm, sizeof(nm), "blk.%d.hc_ffn_norm.weight", l);
+            add_vec(&b, nm, hc_dim, 1.0f, 0.02f);
+            snprintf(nm, sizeof(nm), "blk.%d.hc_ffn_up.weight", l);
+            add_mat(&b, nm, hc_dim, hc_rank, 0.06f, dtype);
+            snprintf(nm, sizeof(nm), "blk.%d.hc_ffn_down_inject.weight", l);
+            add_mat(&b, nm, hc_rank + hc, hc_dim, 0.06f, dtype);
+            snprintf(nm, sizeof(nm), "blk.%d.moe.shexp_gate.weight", l);
+            add_vec(&b, nm, n_embd, 0.10f, 0.05f);
+        }
+
+        if (l == ple_layer) {
+            int hc_dim = hc * n_embd, emb = ple_heads * ple_head_dim;
+            snprintf(nm, sizeof(nm), "blk.%d.ple.key.weight", l);
+            add_mat(&b, nm, hc_dim, emb, 0.06f, dtype);
+            snprintf(nm, sizeof(nm), "blk.%d.ple.value.weight", l);
+            add_mat(&b, nm, n_embd, emb, 0.06f, dtype);
+            snprintf(nm, sizeof(nm), "blk.%d.ple.norm_key.weight", l);
+            add_vec(&b, nm, hc_dim, 1.0f, 0.02f);
+            snprintf(nm, sizeof(nm), "blk.%d.ple.norm_query.weight", l);
+            add_vec(&b, nm, hc_dim, 1.0f, 0.02f);
+            snprintf(nm, sizeof(nm), "blk.%d.ple.norm_conv.weight", l);
+            add_vec(&b, nm, hc_dim, 1.0f, 0.02f);
+            snprintf(nm, sizeof(nm), "blk.%d.ple.conv1d.weight", l);
+            add_conv(&b, nm, hc_dim, 4);
+        }
     }
 
     dims = (int[]){ n_layer, n_embd, vocab, gqk, gv, ghd, gconv, qh, kvh, hd, rope,
@@ -426,6 +500,25 @@ int main(int argc, char **argv)
              dims[0], dims[1], dims[2], dims[3], dims[4], dims[5], dims[6],
              dims[7], dims[8], dims[9], dims[10], dims[11], dims[12],
              dims[13], dims[14], dims[15], dims[17]);
+
+    if (hc > 0) {
+        size_t have = strlen(meta);
+        int h;
+        const int room = (int)sizeof(meta) - (int)have - 1;
+        have += (size_t)snprintf(meta + have, (size_t)room > 0 ? (size_t)room : 0,
+                                 "hc = %d\nhc_rank = %d\nple_layer = %d\nple_ngram = %d\n"
+                                 "ple_heads = %d\nple_head_dim = %d\nqq_gate = %d\nidx_kpool = %d\n"
+                                 "ple_head_ranges = ",
+                                 hc, hc_rank, ple_layer, ple_ngram, ple_heads, ple_head_dim,
+                                 qq_gate, idx_kpool);
+        for (h = 0; h < ple_heads; h++)
+            have += (size_t)snprintf(meta + have, ((int)sizeof(meta) - (int)have) > 0
+                                     ? (size_t)((int)sizeof(meta) - (int)have) : 0,
+                                     "%s%d:%d", h ? "," : "", h * ple_head_dim, ple_head_dim);
+        snprintf(meta + have, ((int)sizeof(meta) - (int)have) > 0
+                 ? (size_t)((int)sizeof(meta) - (int)have) : 0,
+                 "\nple_layer_multipliers = 1000003,2654435761,40503\n");
+    }
 
     if (write_container(path, &b, meta) != 0) {
         fprintf(stderr, "mkfixture: cannot write %s\n", path);
