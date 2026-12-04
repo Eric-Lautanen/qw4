@@ -642,3 +642,107 @@ void json_put_bool(json_buf *b, int v)
 }
 
 void json_put_null(json_buf *b) { sep(b); put(b, "null", 4); }
+
+/* ---------------- self test ---------------- */
+
+/* Returns the number of failures. Called from `qw4 selftest`, next to the
+ * kernel checks: this parser is in front of every HTTP request and had a
+ * segfault on its first real input, so it gets proven rather than assumed. */
+int qw4_json_selftest(void);
+
+int qw4_json_selftest(void)
+{
+    char err[256];
+    int fails = 0;
+
+    /* 1. basic shapes and accessors */
+    {
+        static const char src[] = "{\"a\":1,\"b\":[1,2,3],\"c\":{\"d\":true,\"e\":null},\"f\":\"hi\"}";
+        json_doc *d = json_parse(src, sizeof(src) - 1, err, sizeof(err));
+        json_val *r, *b;
+        if (!d) { printf("    json: %s\n", err); return 1; }
+        r = json_root(d);
+        b = json_get(r, "b");
+        if (json_int(json_get(r, "a"), -1) != 1) fails++;
+        if (json_len(b) != 3) fails++;
+        if (json_int(b->items[2], -1) != 3) fails++;
+        if (json_bool(json_get(json_get(r, "c"), "d"), 0) != 1) fails++;
+        if (json_get(json_get(r, "c"), "e")->type != JSON_NULL) fails++;
+        if (strcmp(json_str(json_get(r, "f"), ""), "hi") != 0) fails++;
+        if (json_get(r, "missing") != NULL) fails++;
+        json_free(d);
+    }
+
+    /* 2. escapes, including a UTF-8 sequence and a surrogate pair */
+    {
+        static const char src[] = "[\"a\\\"b\\\\c\\nd\",\"\\u00e9\",\"\\ud83d\\ude00\"]";
+        json_doc *d = json_parse(src, sizeof(src) - 1, err, sizeof(err));
+        if (!d) { printf("    json: %s\n", err); return fails + 1; }
+        if (strcmp(json_root(d)->items[0]->s, "a\"b\\c\nd") != 0) fails++;
+        if (json_root(d)->items[1]->n != 2) fails++;              /* C3 A9 */
+        if (json_root(d)->items[2]->n != 4) fails++;              /* F0 9F 98 80 */
+        json_free(d);
+    }
+
+    /* 3. malformed input must be refused, not half-parsed */
+    {
+        static const char *bad[] = {
+            "{\"a\":}", "{\"a\" 1}", "[1,2", "{\"a\":1} x", "tru", "01", "1.",
+            "\"open", "{\"a\":\"\\q\"}", "", "[", "{\"a\":1,}",
+        };
+        size_t i;
+        for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            json_doc *d = json_parse(bad[i], strlen(bad[i]), err, sizeof(err));
+            if (d) { fails++; json_free(d); }
+        }
+    }
+
+    /* 4. a nesting bomb must be refused, not overflow the stack */
+    {
+        char deep[512];
+        json_doc *d;
+        int i;
+        for (i = 0; i < 200; i++) deep[i] = '[';
+        for (i = 0; i < 200; i++) deep[200 + i] = ']';
+        deep[400] = '\0';
+        d = json_parse(deep, 400, err, sizeof(err));
+        if (d) { fails++; json_free(d); }
+    }
+
+    /* 5. writer -> parser round trip, including a value that %.6f would lose */
+    {
+        json_buf b;
+        json_doc *d;
+        json_buf_init(&b);
+        json_obj_open(&b);
+        json_key(&b, "model"); json_put_str(&b, "qw4");
+        json_key(&b, "n");     json_put_int(&b, -42);
+        json_key(&b, "t");     json_put_num(&b, 0.7);
+        json_key(&b, "tiny");  json_put_num(&b, 1e-7);
+        json_key(&b, "arr");
+        json_arr_open(&b);
+        json_put_int(&b, 1);
+        json_put_str(&b, "two\nline");
+        json_obj_open(&b); json_key(&b, "k"); json_put_null(&b); json_obj_close(&b);
+        json_arr_close(&b);
+        json_obj_close(&b);
+        if (b.oom) fails++;
+        else {
+            d = json_parse(b.p, b.len, err, sizeof(err));
+            if (!d) { printf("    json: %s\n", err); fails++; }
+            else {
+                if (strcmp(json_str(json_get(json_root(d), "model"), ""), "qw4") != 0) fails++;
+                if (json_int(json_get(json_root(d), "n"), 0) != -42) fails++;
+                if (json_num(json_get(json_root(d), "t"), 0) != 0.7) fails++;
+                /* must not collapse to 0 the way a plain %.6f would */
+                if (json_num(json_get(json_root(d), "tiny"), 0) != 1e-7) fails++;
+                if (json_len(json_get(json_root(d), "arr")) != 3) fails++;
+                if (strcmp(json_get(json_root(d), "arr")->items[1]->s, "two\nline") != 0) fails++;
+                json_free(d);
+            }
+        }
+        json_buf_free(&b);
+    }
+
+    return fails;
+}

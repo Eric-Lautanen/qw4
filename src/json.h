@@ -93,4 +93,8 @@ void json_put_bool(json_buf *b, int v);
 void json_put_null(json_buf *b);
 void json_put_raw(json_buf *b, const char *s, size_t n);  /* no escaping */
 
+/* Run the parser/writer test battery. Returns the number of failures; called
+ * from `qw4 selftest`. */
+int qw4_json_selftest(void);
+
 #endif /* QW4_JSON_H */
