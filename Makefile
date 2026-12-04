@@ -23,12 +23,17 @@ LDFLAGS ?=
 ifneq ($(OS),Windows_NT)
   LDLIBS := -lm
 else
-  LDLIBS :=
+  # The HTTP harness needs Winsock, which is not part of libc on Windows.
+  LDLIBS := -lws2_32
 endif
 
 CORE_SRC := src/sys.c src/hw.c src/plan.c src/dispatch.c src/kernels_scalar.c \
             src/moe_cache.c src/container.c src/tokenizer.c src/model.c \
             src/sample.c src/main.c
+
+# The HTTP harness. Linked into the qw4 binary only, never into the tools, so a
+# conversion tool does not drag in Winsock. Mirrors SERVE in build.sh.
+SERVE_SRC := src/serve.c src/http.c src/json.c
 
 # Keep this list identical to CORE in build.sh. A source file that is in one
 # build path and not the other is a link error waiting for the next person.
@@ -64,6 +69,7 @@ OPT_C_SRC   := $(wildcard src/hyper.c) $(wildcard src/gguf_dequant.c)
 OPT_ASM_SRC := $(if $(filter x86_64 amd64,$(ARCH)),$(wildcard src/kernels_gguf_x86_64.S))
 
 CORE_OBJ := $(patsubst src/%.c,$(BUILD)/%.o,$(CORE_SRC) $(OPT_C_SRC))
+SERVE_OBJ := $(patsubst src/%.c,$(BUILD)/%.o,$(SERVE_SRC))
 ASM_OBJ  := $(patsubst src/%.S,$(BUILD)/%.o,$(ASM_SRC) $(OPT_ASM_SRC))
 CORE_OBJ_NO_MAIN := $(filter-out $(BUILD)/main.o,$(CORE_OBJ))
 LINK_LIBS := $(LDLIBS)
@@ -82,7 +88,7 @@ endif
 
 all: $(TARGETS)
 
-$(TARGET): $(CORE_OBJ) $(ASM_OBJ)
+$(TARGET): $(CORE_OBJ) $(SERVE_OBJ) $(ASM_OBJ)
 	@$(MKDIR) $(dir $@)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LINK_LIBS)
 

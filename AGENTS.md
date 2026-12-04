@@ -80,9 +80,25 @@ Do not describe it as "assembly-only" — that is false today and the README
 already says so honestly at "Where the assembly is". Keep it that way.
 
 **The rule that makes 100% reachable:** no change may *increase* the C line
-count in `src/`. Every change moves it down or leaves it flat. Adding C requires
-a one-line justification in the commit message naming why assembly was not
-practical for that specific function.
+count **in the per-token path**. Every change there moves it down or leaves it
+flat. Adding C to the hot path requires a one-line justification naming why
+assembly was not practical for that specific function.
+
+**The mandate is the hot path, not the whole program.** Three areas are
+explicitly outside it, because assembly there buys nothing and costs
+correctness:
+
+- **One-time conversion.** Dequantising a 36 GB checkpoint happens once, at
+  conversion time. A subtly wrong dequant silently corrupts the whole model, and
+  a scalar implementation with a bit-exact reference test is worth more than a
+  fast one with a plausible one. `src/gguf_dequant.c` is C on purpose.
+- **I/O and serving.** HTTP parsing, JSON, socket handling, the CLI. Throughput
+  here is measured in requests, not tokens.
+- **Test and tooling code** under `tools/`.
+
+This distinction exists because the rule was read too literally once and nearly
+talked someone out of writing the correct thing. If the rule is stopping you
+from doing the *right* engineering, say so — the rule is wrong, not you.
 
 Migration ladder — work top down, and never skip a rung because the lower one is
 easier:

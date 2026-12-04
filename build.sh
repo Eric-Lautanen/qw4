@@ -38,10 +38,17 @@ CFLAGS="$CFLAGS $ASM_DEFS"
 LIBS=""
 case "$(uname -s 2>/dev/null)" in
     Linux|Darwin) LIBS="-lm" ;;
+    MINGW*|MSYS*|CYGWIN*) LIBS="-lws2_32" ;;
 esac
 
 CORE="src/sys.c src/hw.c src/plan.c src/dispatch.c src/kernels_scalar.c \
 src/container.c src/tokenizer.c src/model.c src/moe_cache.c src/sample.c"
+
+# The HTTP harness. Linked into the qw4 binary ONLY, never into the tools: a
+# conversion tool that drags in Winsock is a tool that fails to link on a bare
+# build host for no reason. This is also why it is a separate list rather than
+# an addition to CORE.
+SERVE="src/serve.c src/http.c src/json.c"
 
 # Sources that are landing in parallel with the rest of the work. They are
 # compiled and linked when present, and skipped with a printed note when not, so
@@ -92,8 +99,16 @@ for f in $OPT_ASM; do
     ASM_OBJ="$ASM_OBJ $o"
 done
 
+SERVE_OBJ=""
+for f in $SERVE; do
+    o="$BUILD/$(basename "$f" .c).o"
+    echo "  CC  $f"
+    $CC $CFLAGS -Isrc -c "$f" -o "$o"
+    SERVE_OBJ="$SERVE_OBJ $o"
+done
+
 echo "  LD  qw4"
-$CC $CFLAGS -o "$BUILD/qw4" $OBJS $ASM_OBJ $LIBS
+$CC $CFLAGS -o "$BUILD/qw4" $OBJS $SERVE_OBJ $ASM_OBJ $LIBS
 
 CORE_NO_MAIN=""
 for f in $CORE; do CORE_NO_MAIN="$CORE_NO_MAIN $BUILD/$(basename "$f" .c).o"; done

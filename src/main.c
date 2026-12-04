@@ -1,10 +1,14 @@
-/* qw4 command line: inspect, plan, run, bench, selftest. */
+/* qw4 command line: inspect, plan, run, bench, selftest, serve. */
 #define QW4_MATH_IMPL 1
 #include "qw4.h"
 
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+
+/* Implemented in serve.c, which is linked into this binary only -- the tools
+ * must not inherit a socket dependency. */
+int qw4_serve_main(int argc, char **argv);
 
 static void usage(void)
 {
@@ -29,7 +33,14 @@ static void usage(void)
         "      --expert-slots <n>      same, in units of one expert across all layers\n"
 "  bench   [model.qw4]         measure kernel throughput\n"
 "  tokenize <model.qw4> <text> encode then decode a string\n"
-"  selftest                    verify every assembly kernel against scalar C\n");
+"  selftest                    verify every assembly kernel against scalar C\n"
+"  serve   [model.qw4] [opts]  run the OpenAI-compatible HTTP API\n"
+"      --port <n>              listen port (default 8080)\n"
+"      --host <addr>           bind address (default 127.0.0.1)\n"
+"      --ctx <n>               context size (default: from the plan)\n"
+"      --threads <n>           worker threads (default: from the plan)\n"
+"      --api-key <key>         require Authorization: Bearer <key>\n"
+"      (omit the model to start empty and load it over the API)\n");
 }
 
 static const char *arg_val(int argc, char **argv, const char *key, const char *def)
@@ -648,6 +659,7 @@ int main(int argc, char **argv)
     if (!strcmp(cmd, "info")) return cmd_info();
     if (!strcmp(cmd, "selftest")) return cmd_selftest();
     if (!strcmp(cmd, "bench")) return cmd_bench(argc, argv);
+    if (!strcmp(cmd, "serve")) return qw4_serve_main(argc, argv);
     if (!strcmp(cmd, "-h") || !strcmp(cmd, "--help") || !strcmp(cmd, "help")) { usage(); return 0; }
     if (argc < 3) { usage(); return 1; }
     if (!strcmp(cmd, "inspect")) return cmd_inspect2(argv[2]);

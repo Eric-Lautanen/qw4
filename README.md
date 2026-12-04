@@ -86,6 +86,7 @@ The build is portable by construction:
 ./build/qw4 selftest                  # every asm kernel vs scalar C
 ./build/qw4 run     build/toy.qw4 --prompt "hello" --tokens 32
 ./build/qw4 tokenize build/toy.qw4 "hello there"
+./build/qw4 serve   build/toy.qw4 --port 8080
 ./build/qw4 bench
 ```
 
@@ -106,6 +107,66 @@ cannot load is 36 GB of waste.
 
 `run` options: `--tokens --ctx --threads --temp --top-k --top-p --seed
 --expert-cache <mb> --expert-slots <n>`.
+
+---
+
+## HTTP API
+
+`qw4 serve` is an OpenAI-compatible endpoint, written from scratch in C11 over
+raw sockets — no HTTP library, no JSON library, no TLS. It exists so any existing
+OpenAI client or agent harness can drive this engine without a shim.
+
+```sh
+./build/qw4 serve build/toy.qw4 --port 8080          # load at start
+./build/qw4 serve --port 8080                        # start empty, load over the API
+./build/qw4 serve build/toy.qw4 --api-key sk-xxx     # require Bearer auth
+```
+
+```sh
+curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages":[{"role":"user","content":"hello"}], "max_tokens":64, "stream":true }'
+```
+
+| Endpoint | What it does |
+|---|---|
+| `GET /health` | liveness, model state, uptime |
+| `GET /v1/models` | loaded model, or an empty list |
+| `GET /v1/models/{id}` | one model object |
+| `POST /v1/models/load` | load a `.qw4` by path; `{"async":true}` returns 202 immediately |
+| `POST /v1/models/{id}/unload` | free the model and return its memory |
+| `POST /v1/chat/completions` | ChatML, streaming and non-streaming |
+| `POST /v1/completions` | legacy text completion |
+| `POST /v1/tokenize` · `/v1/detokenize` | inspect prompt assembly |
+| `GET /v1/admin/stats` | tokens, tok/s, KV bytes, expert-cache hit rate |
+| `GET /metrics` | Prometheus text format |
+
+Supported request fields: `model messages max_tokens stream stop temperature
+top_p top_k min_p presence_penalty seed stream_options.include_usage`. Content
+parts of type `text` are concatenated; any other part type is a 400, because
+this engine has no vision encoder and silently dropping an image would be worse
+than refusing it.
+
+Three decisions worth knowing, because each one is a correctness call rather
+than a style call:
+
+- **Generation is serialised.** There is one `qw4_state` and therefore one KV
+  cache. Two concurrent completions sharing it would interleave into a single
+  history and produce fluent nonsense. Requests queue on a lock; the accept loop
+  and streaming stay responsive. Real concurrency means N states with N caches,
+  which at 35B is a memory decision, not a threading one.
+- **Stop sequences are held back.** The last `max(len(stop)) - 1` bytes are not
+  emitted until they can no longer become a stop string, so a client never sees
+  the first half of one.
+- **A load is not a hang.** An empty slot answers 503 with the reason instead of
+  blocking. A 36 GB load takes minutes, so `/v1/models` reports `loading` and
+  `ready` and the client can poll.
+
+Deltas are cut on UTF-8 boundaries: a token can split a multi-byte character, and
+a client that assumes every SSE frame is valid UTF-8 would render a replacement
+glyph for the rest of the stream.
+
+The harness serves the toy fixture today. It cannot serve the released
+checkpoint yet, for the same reason `run` cannot — see [Status](#status).
 
 ---
 
@@ -281,11 +342,17 @@ src/tokenizer.c         byte-level BPE
 src/model.c             GDN, sparse attention, MoE, gated residual, forward pass
 src/sample.c            sampler
 src/main.c              CLI
+src/serve.c             OpenAI-compatible endpoints, model slot, generation loop
+src/http.c              sockets, HTTP/1.1 parsing, SSE framing
+src/json.c              JSON parser and writer
 tools/mkfixture.c       generates architecture-identical toy models
 tools/gguf2qw4.c        GGUF header reader: tensor inventory, mapping, refusal
 docs/qwen4exp-arch.md   confirmed architecture of the real checkpoint
 AGENTS.md               engineering rules for working in this repo
 ```
+
+`serve.c`, `http.c` and `json.c` are linked into the `qw4` binary only, never
+into the tools: a conversion tool should not need Winsock to build.
 
 ## Container
 
@@ -329,6 +396,10 @@ In rough order of how much they matter:
 6. **No GPU compute.** A GPU is detected and reported, but this build has CPU
    kernels only; the planner keeps weights in host memory and says so.
 7. **No vision encoder, no MTP drafting.** Text in, text out.
+8. **The HTTP harness is plaintext and serial.** No TLS (put a reverse proxy in
+   front if it leaves localhost), no chunked request bodies, and one completion
+   at a time — the last one is deliberate, not a shortcut, and the reason is in
+   [HTTP API](#http-api).
 
 ## License
 
