@@ -286,6 +286,56 @@ void qw4_matvec_ex(float *out, const qw4_mat *mat, const float *x, int row0, int
     }
 }
 
+/* One weight row, several activations.
+ *
+ * Prefill gives the same expert slab to every prompt token that routed to it.
+ * Calling the single-token matvec once per token re-reads that row from L2 or
+ * DRAM each time and re-enters the pool for every call; walking the rows once
+ * with the token loop inside keeps the row in L1 across tokens and takes the
+ * pool dispatch once per tensor. The arithmetic is the same asm dot kernel,
+ * called in a different order -- no new maths, no new C on the hot path.
+ *
+ * No GPU path: the accel uploads per matrix and is built around one activation
+ * vector, so routing a chunk through it would serialise the tokens and copy the
+ * slab more often than the CPU reads it. */
+typedef struct {
+    float *out;
+    const qw4_mat *m;
+    const float *x;
+    size_t out_stride, x_stride;
+    int row0, rows, n;
+} mmv_task;
+
+static void mmv_worker(void *ctx, int t)
+{
+    mmv_task *mv = (mmv_task *)ctx;
+    int r, i, nt = qw4_pool_threads();
+    for (r = mv->row0 + t; r < mv->row0 + mv->rows; r += nt)
+        for (i = 0; i < mv->n; i++)
+            mv->out[(size_t)i * mv->out_stride + (size_t)(r - mv->row0)] =
+                qw4_row_dot(mv->x + (size_t)i * mv->x_stride, mv->m, r);
+}
+
+void qw4_matvec_multi(float *out, size_t out_stride, const qw4_mat *mat,
+                      const float *x, size_t x_stride, int n, int row0, int row1)
+{
+    int rows = row1 - row0, nt = qw4_pool_threads(), i, r;
+    mmv_task mv;
+    if (n <= 0 || rows <= 0) return;
+    if (n == 1) { qw4_matvec_ex(out, mat, x, row0, row1); return; }
+    mv.out = out; mv.m = mat; mv.x = x;
+    mv.out_stride = out_stride; mv.x_stride = x_stride;
+    mv.row0 = row0; mv.rows = rows; mv.n = n;
+    if ((long long)rows * mat->cols * n >= 262144 && nt > 1) {
+        qw4_parallel_for(nt, mmv_worker, &mv);
+    } else {
+        for (r = row0; r < row1; r++)
+            for (i = 0; i < n; i++)
+                out[(size_t)i * out_stride + (size_t)(r - row0)] =
+                    qw4_row_dot(x + (size_t)i * x_stride, mat, r);
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* model load                                                          */
 /* ------------------------------------------------------------------ */

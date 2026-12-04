@@ -752,19 +752,17 @@ static void sa_forward(qw4_state *s, int l)
 /* ---------------- mixture of experts ---------------- */
 typedef struct { float w; int e; } route;
 
-static void moe_forward(qw4_state *s, int l)
+static int moe_route(qw4_state *s, int l, const float *xn, route *top)
 {
     const qw4_model *m = s->m;
     const qw4_config *c = &m->cfg;
     const qw4_layer *L = &m->layers[l];
-    int ff = c->moe_ff;
     int ne = c->n_expert;
     int k = c->n_expert_used;
-    int i, j, e;
-    route top[32];
+    int i, e;
     float mx = -1e30f, sum = 0.0f;
 
-    qw4_matvec(s->router, &L->router, s->xn);
+    qw4_matvec(s->router, &L->router, xn);
     for (i = 0; i < ne; i++) if (s->router[i] > mx) mx = s->router[i];
     for (i = 0; i < ne; i++) { s->router[i] = qw4_expf(s->router[i] - mx); sum += s->router[i]; }
 
@@ -787,11 +785,19 @@ static void moe_forward(qw4_state *s, int l)
         for (i = 0; i < k; i++) top[i].w /= tot;
     }
 
-    memset(s->moe_out, 0, (size_t)c->n_embd * 4);
+    return k;
+}
 
-    /* shared expert */
-    qw4_matvec(s->gate, &L->sh_gate, s->xn);
-    qw4_matvec(s->up, &L->sh_up, s->xn);
+/* The shared expert, added into `out`: two matvecs, the silu product, the down
+ * projection, then the one scalar gate the branch needs. */
+static void moe_shared(qw4_state *s, int l, const float *xn, float *out)
+{
+    const qw4_config *c = &s->m->cfg;
+    const qw4_layer *L = &s->m->layers[l];
+    int ff = c->moe_ff, j;
+
+    qw4_matvec(s->gate, &L->sh_gate, xn);
+    qw4_matvec(s->up, &L->sh_up, xn);
     for (j = 0; j < ff; j++) s->gate[j] = silu(s->gate[j]) * s->up[j];
     qw4_matvec(s->proj, &L->sh_down, s->gate);
     /* the shared expert has its own sigmoided gate: one scalar per token from a
@@ -799,11 +805,47 @@ static void moe_forward(qw4_state *s, int l)
      * shared branch is always fully on, which is a different function. */
     if (L->sh_gate_inp) {
         float g = 0.0f;
-        for (j = 0; j < c->n_embd; j++) g += s->xn[j] * L->sh_gate_inp[j];
+        for (j = 0; j < c->n_embd; j++) g += xn[j] * L->sh_gate_inp[j];
         g = sigmoid(g);
         for (j = 0; j < c->n_embd; j++) s->proj[j] *= g;
     }
-    g_kern.vec_add(s->moe_out, s->proj, c->n_embd);
+    g_kern.vec_add(out, s->proj, c->n_embd);
+}
+
+/* One routed expert, scaled by its routing weight and accumulated into `out`. */
+static void moe_expert(qw4_state *s, int l, const float *xn, int e, float w, float *out)
+{
+    const qw4_config *c = &s->m->cfg;
+    const qw4_layer *L = &s->m->layers[l];
+    const qw4_mat *mg = &L->e_gate, *mu = &L->e_up, *md = &L->e_down;
+    int ff = c->moe_ff, ne = c->n_expert, col = 0, dcol = 0, j;
+    qw4_mat cg, cu, cd;
+
+    /* Clamp before the id is used: col/dcol below are computed from e, so a
+     * guard placed after them would leave the offsets pointing outside the
+     * tensor while the clamp looked reassuring. */
+    if (e < 0 || e >= ne) e = 0;
+    if (s->ec && s->ec[l] && qw4_ecache_get(s->ec[l], e, &cg, &cu, &cd)) {
+        mg = &cg; mu = &cu; md = &cd;
+    } else {
+        col = e * ff;
+        dcol = e * c->n_embd;
+    }
+    qw4_matvec_ex(s->gate, mg, xn, col, col + ff);
+    qw4_matvec_ex(s->up, mu, xn, col, col + ff);
+    for (j = 0; j < ff; j++) s->gate[j] = silu(s->gate[j]) * s->up[j];
+    qw4_matvec_ex(s->proj, md, s->gate, dcol, dcol + c->n_embd);
+    for (j = 0; j < c->n_embd; j++) out[j] += w * s->proj[j];
+}
+
+static void moe_forward(qw4_state *s, int l)
+{
+    const qw4_config *c = &s->m->cfg;
+    route top[32];
+    int k = moe_route(s, l, s->xn, top), i;
+
+    memset(s->moe_out, 0, (size_t)c->n_embd * 4);
+    moe_shared(s, l, s->xn, s->moe_out);
 
     /* Routed experts. Start every slab the token needs at once: on a model that
      * does not fit in RAM these reads are most of the wall time, and issuing
@@ -816,30 +858,7 @@ static void moe_forward(qw4_state *s, int l)
         qw4_ecache_prefetch(s->ec[l], k, ids);
     }
 
-    for (i = 0; i < k; i++) {
-        const qw4_mat *mg = &L->e_gate, *mu = &L->e_up, *md = &L->e_down;
-        int col = 0, dcol = 0, nrow = ff, dnrow = c->n_embd;
-        qw4_mat cg, cu, cd;
-        /* Clamp before the id is used: col/dcol below are computed from e, so a
-         * guard placed after them would leave the offsets pointing outside the
-         * tensor while the clamp looked reassuring. */
-        e = top[i].e;
-        if (e < 0 || e >= ne) e = top[i].e = 0;
-        if (s->ec && s->ec[l] && qw4_ecache_get(s->ec[l], e, &cg, &cu, &cd)) {
-            mg = &cg; mu = &cu; md = &cd;
-        } else {
-            col = e * ff;
-            dcol = e * c->n_embd;
-        }
-        qw4_matvec_ex(s->gate, mg, s->xn, col, col + nrow);
-        qw4_matvec_ex(s->up, mu, s->xn, col, col + nrow);
-        for (j = 0; j < ff; j++) s->gate[j] = silu(s->gate[j]) * s->up[j];
-        qw4_matvec_ex(s->proj, md, s->gate, dcol, dcol + dnrow);
-        {
-            float w = top[i].w;
-            for (j = 0; j < c->n_embd; j++) s->moe_out[j] += w * s->proj[j];
-        }
-    }
+    for (i = 0; i < k; i++) moe_expert(s, l, s->xn, top[i].e, top[i].w, s->moe_out);
 }
 
 /* ---------------- gated residual + ngram ---------------- */
@@ -1157,4 +1176,206 @@ int qw4_forward(qw4_state *s, int token, float **logits)
 int qw4_forward_prefill(qw4_state *s, int token)
 {
     return qw4_forward_opts(s, token, NULL, 0);
+}
+
+/* ---------------- batched prefill ---------------- */
+/* Layer-major prefill.
+ *
+ * Attention and the GDN recurrence stay token-serial: they carry state and
+ * causality, and their weights are the RAM-resident ~714 MB, not the stream.
+ * The MoE is position-independent, so a chunk of prompt tokens is routed first
+ * and then executed expert by expert: each expert's three slabs (1.9 MB) are
+ * read once for every token in the chunk that chose it, and come out in expert
+ * order instead of routing order. That sharing is the only reason prefill can
+ * beat decode at all -- both read 760 MiB of expert slabs per token, and decode
+ * has no second token to share them with.
+ *
+ * The size of the win is geometry, not tuning: a chunk of B tokens touches
+ * min(union, 256) of the 256 experts per layer, and that union fills up fast.
+ * B=8 averages ~30 distinct experts for 64 draws, so experts are read twice
+ * instead of eight times; B=128 touches ~250 of 256, so the whole expert set is
+ * read once for 128 tokens. A five-token prompt draws 40 slots from 256 and
+ * shares almost nothing -- short prompts cannot be made much faster this way.
+ *
+ * Returns the number of tokens consumed, or -1 if the path cannot run here, in
+ * which case the caller must use qw4_forward per token. */
+typedef struct {
+    float *slots;            /* per token: res[hc*n_embd] | xn | inject | moe_out */
+    size_t per;              /* floats per slot */
+    route *rt;
+    int   *cnt, *start, *ptok;
+    float *pw;
+    float *gxb;              /* gathered activations, one row per token */
+    float *ggb, *gub, *gob;  /* gate / up / down results */
+    float *sdm;              /* shared-expert down result */
+    int b, hc, ne, ff, k, nex;   /* nex = experts, ne = n_embd: not the same thing */
+} pref_sc;
+
+static void bind_slot(qw4_state *s, float *slot, int hc, int ne)
+{
+    s->res = slot;
+    s->xn = slot + (size_t)hc * (size_t)ne;
+    s->inject = s->xn + ne;
+    s->moe_out = s->inject + ne;
+}
+
+static void prefill_moe_chunk(qw4_state *s, int l, pref_sc *q)
+{
+    const qw4_layer *L = &s->m->layers[l];
+    int ne = q->ne, nex = q->nex, ff = q->ff, hc = q->hc, b = q->b, i, j, e, p;
+    size_t per = q->per;
+    size_t xoff = (size_t)hc * (size_t)ne;
+    size_t moff = xoff + 2 * (size_t)ne;
+
+    for (i = 0; i < b; i++) memset(q->slots + (size_t)i * per + moff, 0, (size_t)ne * 4);
+
+    /* Shared expert over the whole chunk: three row passes instead of 3*b. */
+    qw4_matvec_multi(q->gxb, (size_t)ff, &L->sh_gate, q->slots + xoff, per, b, 0, ff);
+    qw4_matvec_multi(q->ggb, (size_t)ff, &L->sh_up, q->slots + xoff, per, b, 0, ff);
+    for (i = 0; i < b; i++) {
+        float *g = q->gxb + (size_t)i * ff, *u = q->ggb + (size_t)i * ff;
+        for (j = 0; j < ff; j++) g[j] = silu(g[j]) * u[j];
+    }
+    qw4_matvec_multi(q->sdm, (size_t)ne, &L->sh_down, q->gxb, (size_t)ff, b, 0, ne);
+    for (i = 0; i < b; i++) {
+        float *xn = q->slots + (size_t)i * per + xoff;
+        float *out = q->slots + (size_t)i * per + moff;
+        float *sd = q->sdm + (size_t)i * ne;
+        float g = 1.0f;
+        if (L->sh_gate_inp) {
+            float d = 0.0f;
+            for (j = 0; j < ne; j++) d += xn[j] * L->sh_gate_inp[j];
+            g = sigmoid(d);
+        }
+        for (j = 0; j < ne; j++) out[j] += g * sd[j];
+    }
+
+    /* Bucket (token, expert, weight) by expert: a counting sort over 256 ids.
+     * Grouping is the whole point -- it is what turns b reads of a slab into
+     * one, and it sorts the reads into expert order on the way. */
+    memset(q->cnt, 0, (size_t)(nex + 1) * sizeof(int));
+    for (i = 0; i < b; i++)
+        for (j = 0; j < q->k; j++) {
+            e = q->rt[(size_t)i * 32 + j].e;
+            if (e < 0 || e >= nex) e = 0;
+            q->cnt[e]++;
+        }
+    q->start[0] = 0;
+    for (e = 0; e < nex; e++) q->start[e + 1] = q->start[e] + q->cnt[e];
+    memcpy(q->cnt, q->start, (size_t)nex * sizeof(int));
+    for (i = 0; i < b; i++)
+        for (j = 0; j < q->k; j++) {
+            e = q->rt[(size_t)i * 32 + j].e;
+            if (e < 0 || e >= nex) e = 0;
+            p = q->cnt[e]++;
+            q->ptok[p] = i;
+            q->pw[p] = q->rt[(size_t)i * 32 + j].w;
+        }
+
+    for (e = 0; e < nex; e++) {
+        const qw4_mat *mg = &L->e_gate, *mu = &L->e_up, *md = &L->e_down;
+        qw4_mat cg, cu, cd;
+        int s0 = q->start[e], s1 = q->start[e + 1], col = 0, dcol = 0, nt = s1 - s0;
+        if (nt <= 0) continue;
+        if (s->ec && s->ec[l] && qw4_ecache_get(s->ec[l], e, &cg, &cu, &cd)) {
+            mg = &cg; mu = &cu; md = &cd;
+        } else {
+            col = e * ff;
+            dcol = e * ne;
+        }
+        for (p = s0; p < s1; p++)
+            memcpy(q->gxb + (size_t)(p - s0) * ne,
+                   q->slots + (size_t)q->ptok[p] * per + xoff, (size_t)ne * 4);
+        qw4_matvec_multi(q->ggb, (size_t)ff, mg, q->gxb, (size_t)ne, nt, col, col + ff);
+        qw4_matvec_multi(q->gub, (size_t)ff, mu, q->gxb, (size_t)ne, nt, col, col + ff);
+        for (i = 0; i < nt; i++) {
+            float *g = q->ggb + (size_t)i * ff, *u = q->gub + (size_t)i * ff;
+            for (j = 0; j < ff; j++) g[j] = silu(g[j]) * u[j];
+        }
+        qw4_matvec_multi(q->gob, (size_t)ne, md, q->ggb, (size_t)ff, nt, dcol, dcol + ne);
+        for (p = s0; p < s1; p++) {
+            float *out = q->slots + (size_t)q->ptok[p] * per + moff;
+            float *o = q->gob + (size_t)(p - s0) * ne;
+            float w = q->pw[p];
+            for (j = 0; j < ne; j++) out[j] += w * o[j];
+        }
+    }
+}
+
+int qw4_prefill_batch(qw4_state *s, const int *ids, int n, int batch)
+{
+    const qw4_model *m = s->m;
+    const qw4_config *c = &m->cfg;
+    int hc = s->hc, ne = c->n_embd, ff = c->moe_ff, k = c->n_expert_used;
+    float *or_ = s->res, *oxn = s->xn, *oinj = s->inject, *omoe = s->moe_out;
+    pref_sc q;
+    int off, l, i, j, done = 0;
+
+    if (hc <= 0 || c->n_expert <= 0 || c->n_expert > 256 || n <= 0 || batch <= 0) return -1;
+    if (batch > 256) batch = 256;
+    if (k > 32) k = 32;
+    memset(&q, 0, sizeof(q));
+    q.per = (size_t)hc * (size_t)ne + 3 * (size_t)ne;
+    q.hc = hc; q.ne = ne; q.ff = ff; q.k = k; q.b = batch; q.nex = c->n_expert;
+    q.slots = (float *)malloc((size_t)batch * q.per * sizeof(float));
+    q.rt    = (route *)malloc((size_t)batch * 32 * sizeof(route));
+    q.cnt   = (int *)malloc((size_t)(c->n_expert + 1) * sizeof(int));
+    q.start = (int *)malloc((size_t)(c->n_expert + 1) * sizeof(int));
+    q.ptok  = (int *)malloc((size_t)batch * 32 * sizeof(int));
+    q.pw    = (float *)malloc((size_t)batch * 32 * sizeof(float));
+    /* gxb doubles as the shared expert's gate buffer (stride ff) and as the
+     * gathered activations (stride ne), so it must hold the wider of the two. */
+    q.gxb   = (float *)malloc((size_t)batch * (size_t)(ff > ne ? ff : ne) * sizeof(float));
+    q.ggb   = (float *)malloc((size_t)batch * (size_t)ff * sizeof(float));
+    q.gub   = (float *)malloc((size_t)batch * (size_t)ff * sizeof(float));
+    q.gob   = (float *)malloc((size_t)batch * (size_t)ne * sizeof(float));
+    q.sdm   = (float *)malloc((size_t)batch * (size_t)ne * sizeof(float));
+    if (!q.slots || !q.rt || !q.cnt || !q.start || !q.ptok || !q.pw ||
+        !q.gxb || !q.ggb || !q.gub || !q.gob || !q.sdm) { done = -1; goto out; }
+
+    for (off = 0; off < n; off += batch) {
+        int b = n - off, base = s->pos;
+        if (base >= s->n_ctx) break;
+        if (b > batch) b = batch;
+        /* Never split a chunk at the context edge: a half-processed layer would
+         * leave the GDN state advanced and the attention cache half written. */
+        if (b > s->n_ctx - base) b = s->n_ctx - base;
+        q.b = b;
+
+        for (i = 0; i < b; i++) {
+            float *slot = q.slots + (size_t)i * q.per;
+            int tok = ids[off + i] % m->tok_embd.rows;
+            bind_slot(s, slot, hc, ne);
+            s->hist[base + i] = tok;
+            qw4_dequant_row(s->x, &m->tok_embd, tok);
+            for (j = 0; j < hc; j++)
+                memcpy(s->res + (size_t)j * ne, s->x, (size_t)ne * 4);
+        }
+
+        for (l = 0; l < c->n_layer; l++) {
+            const qw4_layer *L = &m->layers[l];
+            for (i = 0; i < b; i++) {
+                bind_slot(s, q.slots + (size_t)i * q.per, hc, ne);
+                s->pos = base + i;
+                if (l == c->ple_layer) ple_apply(s, l);
+                qw4_hc_mix(s->xn, s->inject, s->res, &L->hc_attn, ne, hc, c->rms_eps, s->hc_scratch);
+                if (L->is_linear) gdn_forward(s, l); else sa_forward(s, l);
+                qw4_hc_combine(s->res, s->proj, s->inject, ne, hc);
+                qw4_hc_mix(s->xn, s->inject, s->res, &L->hc_ffn, ne, hc, c->rms_eps, s->hc_scratch);
+                moe_route(s, l, s->xn, q.rt + (size_t)i * 32);
+            }
+            prefill_moe_chunk(s, l, &q);
+            for (i = 0; i < b; i++) {
+                bind_slot(s, q.slots + (size_t)i * q.per, hc, ne);
+                qw4_hc_combine(s->res, s->moe_out, s->inject, ne, hc);
+            }
+        }
+        s->pos = base + b;
+        done = off + b;
+    }
+out:
+    s->res = or_; s->xn = oxn; s->inject = oinj; s->moe_out = omoe;
+    free(q.slots); free(q.rt); free(q.cnt); free(q.start); free(q.ptok);
+    free(q.pw); free(q.gxb); free(q.ggb); free(q.gub); free(q.gob); free(q.sdm);
+    return done;
 }

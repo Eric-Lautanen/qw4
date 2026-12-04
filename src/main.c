@@ -245,13 +245,24 @@ static int cmd_run(int argc, char **argv)
 
     printf("prompt: %s\n---\n", prompt);
     t0 = qw4_time_ms();
-    for (i = 0; i < nids; i++) {
-        float *lg = NULL;
-        /* Only the final prompt token is sampled, so every earlier one runs the
-         * stack without the 545 MB output head. */
-        int rc = (i + 1 < nids) ? qw4_forward_prefill(st, ids[i] % m.cfg.vocab)
-                                : qw4_forward(st, ids[i] % m.cfg.vocab, &lg);
-        if (rc != 0) { fprintf(stderr, "qw4: forward failed (%d)\n", rc); return 1; }
+    {
+        /* The prompt is a batch: route it once and let each expert slab serve
+         * every token that chose it. The last token runs the ordinary path so
+         * the sampler has logits. */
+        int pb = arg_int(argc, argv, "--prefill-batch", 64);
+        int got = 0;
+        if (pb > 0 && nids > 1) {
+            got = qw4_prefill_batch(st, ids, nids - 1, pb);
+            if (got < 0) got = 0;
+        }
+        for (i = got; i < nids; i++) {
+            float *lg = NULL;
+            /* Only the final prompt token is sampled, so every earlier one runs
+             * the stack without the 545 MB output head. */
+            int rc = (i + 1 < nids) ? qw4_forward_prefill(st, ids[i] % m.cfg.vocab)
+                                    : qw4_forward(st, ids[i] % m.cfg.vocab, &lg);
+            if (rc != 0) { fprintf(stderr, "qw4: forward failed (%d)\n", rc); return 1; }
+        }
     }
     t1 = qw4_time_ms();
 

@@ -71,15 +71,21 @@ Current measured state, so nobody has to guess:
 
 | | lines | share |
 |---|---|---|
-| assembly (`kernels_x86_64.S` 597 + `kernels_x86_fallback.S` 780 + `kernels_aarch64.S` 370) | 1753 | 14% |
-| C in `src/` (`*.c` incl. the `kernels_scalar.c` twin + `qw4.h`) | 9374 | 72% |
+| assembly (`kernels_x86_64.S` 597 + `kernels_x86_fallback.S` 780 + `kernels_aarch64.S` 370) | 1753 | 13% |
+| C in `src/` (`*.c` incl. the `kernels_scalar.c` twin + `qw4.h`) | 9663 | 73% |
 | C tooling (`tools/*.c`) | 1806 | 14% |
 
-Measured with `wc -l` on the tree at 12,933 lines total. So: **the math is 100%
+Measured with `wc -l` on the tree at 13,222 lines total. So: **the math is 100%
 assembly; the program is 14% assembly by line count** — the fallback rung alone
 is 780 lines, because four ISA tiers each have to be spelled out.
 Do not describe it as "assembly-only" — that is false today. The README states
 the measured split in its summary table; keep it that way.
+
+The last +289 lines in `src/` are the batched-prefill orchestrator
+(`qw4_prefill_batch`, `prefill_moe_chunk`, `bind_slot`). They add no arithmetic:
+they route a chunk, counting-sort the expert ids, bind per-token buffers and call
+the same asm dot kernels in a different order. That is the justification R2 asks
+for, and the rule it must not break — no kernel replaced by C — is intact.
 
 **The rule that makes 100% reachable:** no change may *increase* the C line
 count **in the per-token path**. Every change there moves it down or leaves it

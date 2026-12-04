@@ -349,6 +349,13 @@ int  qw4_hw_gpu_useful(const qw4_hw *hw);
 /* Run the stack without the 545 MB output projection (prefill tokens that are
  * never sampled). Use qw4_forward for the token whose logits you need. */
 int  qw4_forward_prefill(qw4_state *s, int token);
+/* Layer-major prefill: route a chunk of prompt tokens, then run the MoE expert
+ * by expert so each slab is read once per chunk instead of once per token.
+ * Returns the number of tokens consumed, or -1 if the path cannot run here. */
+int  qw4_prefill_batch(qw4_state *s, const int *ids, int n, int batch);
+/* Apply one weight row to n activations while the row is still in L1. */
+void qw4_matvec_multi(float *out, size_t out_stride, const qw4_mat *mat,
+                      const float *x, size_t x_stride, int n, int row0, int row1);
 /* Hand the load-time GPU decision to the offload backend (see gpu_accel.c). */
 void qw4_gpu_accel_auto(int on);
 

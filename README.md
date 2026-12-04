@@ -80,6 +80,25 @@ throughput in the state where bytes are the limit; warm, both builds measure
 5.1–5.3 tok/s and the container stops mattering. The spot check is not an
 accuracy evaluation: q4 is lossy, and a task suite has not been run on it.
 
+### Prefill: what batching the experts buys
+
+`--prefill-batch N` (default 64) routes a chunk of prompt tokens and then runs
+the MoE expert by expert. Same machine and container, ctx 256, 8 threads, in the
+state where the model does not fit:
+
+| prompt | token path | batched | gain |
+|---|---:|---:|---:|
+| 5 tokens | 2.09 s | 1.97 s | 1.06× |
+| 38 tokens | 38.6 s | **20.1 s** | **1.9×** |
+| 102 tokens | 90.1 s | **70.3 s** | **1.3×** |
+
+The gain tracks the expert union, not the chunk size: 38 tokens draw 304 expert
+slots from 256, so ~178 distinct experts are read instead of 304 (1.7× less
+slab traffic, plus the shared expert and router amortised); 5 tokens draw 40
+slots and share almost nothing. The 102-token row runs as two chunks and its
+second chunk starts with a cold cache, which is why it gains less than the
+38-token row. Nothing here changes decode.
+
 ### Kernels
 
 `./build/qw4 bench --threads N` — a 5120×2048 matvec, L3-resident, which
@@ -123,6 +142,13 @@ a double-injected PLE term, and the value/key head pairing.
 - **Prefill never samples.** Every prompt token runs the stack, but only the last
   one needs logits, so the other `n-1` skip the output projection: 545 MB of reads
   per prompt token that nothing reads back.
+- **Prefill batches the experts.** Attention and the GDN recurrence stay
+  token-serial (they carry state and causality), but the MoE is
+  position-independent, so a chunk of prompt tokens is routed first and then
+  executed expert by expert. Each expert's three slabs are read once for every
+  token in the chunk that chose it, and the reads come out in expert order. This
+  is the only reason prefill can beat decode: both read the same 600 MiB of slabs
+  per token, and decode has no second token to share them with.
 - **Plan to the machine.** `qw4 plan` sizes threads, context, n-gram residency
   and the GPU decision from the probe, prints the number behind each choice, and
   never fails: `qw4 plan model.qw4`.
@@ -189,10 +215,12 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 6. **The GPU offload is unproven on real cards.** The 8 GB rule is a device
    class, not a measurement on discrete hardware.
 7. **The server is plaintext and serial.** Put a reverse proxy in front.
-8. **Prefill is token-serial.** Each prompt token is its own matvec, so a prompt
-   costs roughly what its tokens cost to decode. One weight pass per batch of
-   prompt tokens (GEMM instead of GEMV) is the largest remaining optimisation
-   and is not implemented.
+8. **Prefill batches the MoE, not the attention.** The routed experts are grouped
+   per chunk, but every attention and GDN projection is still one matvec per
+   prompt token, and those are the RAM-resident 714 MB read once per token. That
+   is the largest remaining optimisation: batching them is worth roughly another
+   2× on a 64-token prompt, and it needs gdn_forward/sa_forward split into
+   projection, recurrence and output projection.
 
 ## Repository
 
