@@ -71,11 +71,13 @@ Current measured state, so nobody has to guess:
 
 | | lines | share |
 |---|---|---|
-| assembly (`kernels_x86_64.S` 593 + `kernels_aarch64.S` 347) | 940 | 20% |
-| C in `src/` (`*.c` 3453 + `qw4.h` 288) | 3741 | 80% |
-| C tooling (`tools/mkfixture.c`) | 436 | — |
+| assembly (`kernels_x86_64.S` 597 + `kernels_x86_fallback.S` 780 + `kernels_aarch64.S` 370) | 1747 | 14% |
+| C in `src/` (`*.c` incl. the `kernels_scalar.c` twin + `qw4.h`) | 9196 | 72% |
+| C tooling (`tools/*.c`) | 1783 | 14% |
 
-So: **the math is 100% assembly; the program is 20% assembly by line count.**
+Measured with `wc -l` on the tree at 12,726 lines total. So: **the math is 100%
+assembly; the program is 14% assembly by line count** — the fallback rung alone
+is 780 lines, because four ISA tiers each have to be spelled out.
 Do not describe it as "assembly-only" — that is false today and the README
 already says so honestly at "Where the assembly is". Keep it that way.
 
@@ -235,7 +237,7 @@ between the kernel and the memory.
 | **`MAP_POPULATE` / `MADV_HUGEPAGE`** | **partially** | `madvise` exists in `sys.c`; populate does not |
 | **`O_DIRECT` for expert-cache reads** | **absent** | stops the page cache double-buffering a file it will never reuse |
 | **thread affinity / no cross-CCD migration** | **absent** | a matvec that migrates mid-row loses its L2 |
-| prefetch distance | static, now correct | `plan.c` keys off L2/L3 size, which read as 0 until G14 was fixed; measure actual latency instead |
+| prefetch distance | fixed in the kernels | 384 B (q4) / 512 B (q8) ahead of the cursor: +3.6% decode on the real model (7 interleaved rounds). The old `plan.c` knob was read by nobody and is gone |
 | indirect call per kernel | per row | `g_kern.dot_q4` is called millions of times; hoist the pointer out of the loop |
 
 Two more that are cheap and always true: **non-temporal stores only where the
@@ -345,8 +347,8 @@ Found by reading the tree and running it, not by guessing. Status as of
 |---|---|---|---|
 | G1 | `Makefile` | `CORE_SRC` omitted `src/moe_cache.c` while `model.c` calls into it, so `make` could not link. | **fixed** |
 | G2 | `build.sh` | arch `case` defaulted to the x86-64 assembly, so any unknown arch assembled AVX2 and failed. | **fixed** — unknown arch now builds scalar-only, `ARCH=` is overridable for cross builds |
-| G3 | `dispatch.c` | only `avx2 && fma` above scalar; AVX2-without-FMA falls to C. | open |
-| G4 | `dispatch.c` | no SSE2 tier. SSE2 is guaranteed on x86-64, so this tier alone removes the scalar cliff for every x86-64 machine. | open |
+| G3 | `dispatch.c` | only `avx2 && fma` above scalar; AVX2-without-FMA fell to C. | **fixed** — the `avx2` tier now names the `_nofma` kernels from `kernels_x86_fallback.S` |
+| G4 | `dispatch.c` | no SSE2 tier. SSE2 is guaranteed on x86-64, so this tier alone removes the scalar cliff for every x86-64 machine. | **fixed** — `sse2` tier wired; `selftest` exercises all five rungs against the scalar oracle |
 | G5 | `hw.c` | `hw_disk_mbps` timed a read of the *model file* and reported the file's size as disk speed (74 MB/s on a 753 KB fixture), feeding `plan.c`'s residency decision. | **fixed** — returns "unknown" when the file is smaller than the probe window |
 | G6 | `plan.c` | two no-op tuning branches (`threads = threads`, `mmap_weights = 1` when already 1). | **fixed** |
 | G7 | `dispatch.c` | AVX-512 kernels existed but were never auto-selected. **Resolved by measurement, not by a switch**: dispatch times AVX-512 against AVX2+FMA interleaved over a 32 MB stream past L3 and keeps AVX-512 only if it wins by >5%. On this Zen 4 part it wins ~20% at 8 threads, because the q4 kernel is load-bound and 512-bit halves the memory ops. | **fixed** |
