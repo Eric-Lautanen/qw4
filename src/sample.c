@@ -33,12 +33,12 @@ int qw4_sample(const qw4_sampler *sp, const float *logits, int n, const uint8_t 
                uint64_t *rng)
 {
     int k = sp->top_k > 0 ? sp->top_k : n;
-    pick small[64], *heap = small; /* per-token path allocates nothing */
+    pick small[512], *heap = small; /* per-token path allocates nothing at top-k <= 512 */
     int nh = 0, i, j, pen = recent && sp->presence_penalty > 0.0f;
     float inv = 1.0f / (sp->temp > 0.0f ? sp->temp : 1.0f);
 
     if (k > n) k = n;
-    if (k > 64) { heap = (pick *)malloc(sizeof(pick) * (size_t)k); if (!heap) return 0; }
+    if (k > 512) { heap = (pick *)malloc(sizeof(pick) * (size_t)k); if (!heap) return 0; }
 
     for (i = 0; i < n; i++) {
         float v = logits[i] * inv;
