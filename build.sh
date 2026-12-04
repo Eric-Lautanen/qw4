@@ -52,7 +52,7 @@ src/container.c src/tokenizer.c src/model.c src/moe_cache.c src/sample.c"
 # build, because CORE is unconditional. An optional module that is absent simply
 # has no symbols, and any reference to one becomes a loud undefined-symbol error
 # at link time.
-OPT_C="src/hyper.c"
+OPT_C="src/hyper.c src/gguf_dequant.c"
 OPT_ASM="src/kernels_gguf_x86_64.S"
 
 OBJS=""
