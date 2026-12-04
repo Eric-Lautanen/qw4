@@ -142,6 +142,7 @@ typedef struct qw4_model {
 
     qw4_mat  tok_embd, lm_head, out_norm;
     qw4_mat  ngram;
+    int      pinned_mb;                  /* hot weights copied out of the mapping */
     uint64_t ngram_vocab;
 
     /* final hyper-connection mixer; it replaces the output norm */
@@ -167,10 +168,18 @@ typedef struct qw4_model {
 
 /* ---- model / container ------------------------------------------------- */
 int  qw4_model_load(const char *path, qw4_model *m, char *err, size_t errlen);
+int  qw4_model_pin_hot(qw4_model *m);   /* copy the every-token weights into RAM */
 void qw4_model_free(qw4_model *m);
 const qw4_tensor_hdr *qw4_tensor_find(const qw4_model *m, const char *name);
 void qw4_matvec(float *out, const qw4_mat *mat, const float *x);
 void qw4_matvec_ex(float *out, const qw4_mat *mat, const float *x, int row0, int row1);
+
+/* Optional accelerator hook. The GPU backend installs one of these when it has
+ * a device and can serve the tensor's dtype; returning 0 means "not mine", and
+ * the caller runs the CPU kernel. Stays NULL when no GPU source is compiled in,
+ * so containers never depend on the backend being present. */
+typedef int (*qw4_accel_mv_fn)(float *out, const qw4_mat *mat, const float *x, int row0, int row1);
+extern qw4_accel_mv_fn qw4_accel_mv;
 
 /* ---- inference --------------------------------------------------------- */
 typedef struct qw4_state qw4_state;
@@ -306,6 +315,7 @@ qw4_ecache *qw4_ecache_new(const char *path, const qw4_mat *gate, const qw4_mat 
 void qw4_ecache_free(qw4_ecache *c);
 /* 1 when the three mats point at the resident copy of this expert */
 int  qw4_ecache_get(qw4_ecache *c, int expert, qw4_mat *gate, qw4_mat *up, qw4_mat *down);
+int  qw4_ecache_prefetch(qw4_ecache *c, int n, const int *experts);
 void qw4_ecache_stats(const qw4_ecache *c, uint64_t *hits, uint64_t *misses,
                       uint64_t *bytes_read, int *slots);
 /* how many slots a megabyte budget buys for this layer's experts */
@@ -333,6 +343,11 @@ typedef struct {
 
 void qw4_hw_probe(qw4_hw *hw, const char *model_path);
 void qw4_hw_print(const qw4_hw *hw, FILE *f);
+/* 1 when the device has enough memory of its own for the offload to be worth
+ * offering. Decides what is offered; it is not a speed claim. */
+int  qw4_hw_gpu_useful(const qw4_hw *hw);
+/* Hand the load-time GPU decision to the offload backend (see gpu_accel.c). */
+void qw4_gpu_accel_auto(int on);
 
 /* ---- plan -------------------------------------------------------------- */
 typedef struct {
@@ -341,9 +356,9 @@ typedef struct {
     int   use_ngram;
     int   prefer_dtype;      /* QT_F32 / QT_Q8 / QT_Q4 */
     int   mmap_weights;
-    int   prefetch_rows;
     int   kv_f16;
     int   expert_cache_mb;
+    int   use_gpu;           /* 1 when the probe says the offload is worth offering */
     char  notes[1024];
 } qw4_plan;
 
