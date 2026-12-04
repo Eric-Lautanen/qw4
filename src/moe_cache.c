@@ -32,6 +32,7 @@ static size_t align64(size_t n) { return (n + 63u) & ~(size_t)63u; }
 
 struct ec_slot {
     int      expert;   /* -1 when free */
+    int      counted;  /* already tallied by the prefetch that filled it */
     uint64_t used;     /* LRU stamp */
 };
 
@@ -67,8 +68,11 @@ int qw4_ecache_slots_for_mb(const qw4_mat *gate, const qw4_mat *up,
     slab = align64((size_t)ff * rb_g) + align64((size_t)ff * rb_u) +
            align64((size_t)(down->rows / ne) * rb_d);
     if (slab == 0) return 0;
+    /* The result is a budget for the whole model; qw4_set_expert_cache divides
+     * it across layers. Clamping it to n_expert here instead was the bug that
+     * pinned every cache above ~600 MB at six slabs per layer, which is fewer
+     * than a token routes to and therefore reuses nothing. */
     slots = (int)(((uint64_t)mb * 1024ull * 1024ull) / (uint64_t)slab);
-    if (slots > ne) slots = ne;
     return slots;
 }
 
@@ -144,10 +148,24 @@ void qw4_ecache_free(qw4_ecache *c)
     free(c);
 }
 
+static int pick_victim_ex(qw4_ecache *c, const int *taken, int ntaken);
+
 static int pick_victim(qw4_ecache *c)
 {
-    int i, best = -1;
+    return pick_victim_ex(c, NULL, 0);
+}
+
+/* A batch claims several slots before any read starts. A slot claimed moments
+ * ago still looks like the coldest one - its expert has no routing history yet -
+ * so without `taken` the same slot would be handed to two experts and both reads
+ * would race into the same arena, which corrupts both slabs. */
+static int pick_victim_ex(qw4_ecache *c, const int *taken, int ntaken)
+{
+    int i, j, best = -1;
     for (i = 0; i < c->n_slots; i++) {
+        int skip = 0;
+        for (j = 0; j < ntaken; j++) if (taken[j] == i) { skip = 1; break; }
+        if (skip) continue;
         if (c->slot[i].expert < 0) return i;          /* free slot wins */
         if (best < 0) { best = i; continue; }
         {
@@ -174,12 +192,14 @@ static int load_expert(qw4_ecache *c, int expert, int slot)
     size_t rb_g = row_bytes(&c->g), rb_u = row_bytes(&c->u), rb_d = row_bytes(&c->d);
     uint64_t off;
 
+    /* Reads stay serial here; qw4_ecache_prefetch issues a token's whole routing
+     * set in one parallel burst, which is what uses the drive's queue depth. */
     off = c->g.off + (uint64_t)expert * c->ff * rb_g;
-    if (!qw4_pread_parallel(c->fd, off, base + c->off_g, c->g_bytes)) return 0;
+    if (!qw4_pread_at(c->fd, off, base + c->off_g, c->g_bytes)) return 0;
     off = c->u.off + (uint64_t)expert * c->ff * rb_u;
-    if (!qw4_pread_parallel(c->fd, off, base + c->off_u, c->u_bytes)) return 0;
+    if (!qw4_pread_at(c->fd, off, base + c->off_u, c->u_bytes)) return 0;
     off = c->d.off + (uint64_t)expert * c->n_embd * rb_d;
-    if (!qw4_pread_parallel(c->fd, off, base + c->off_d, c->d_bytes)) return 0;
+    if (!qw4_pread_at(c->fd, off, base + c->off_d, c->d_bytes)) return 0;
 
     c->bytes_read += (uint64_t)(c->g_bytes + c->u_bytes + c->d_bytes);
     return 1;
@@ -193,7 +213,10 @@ int qw4_ecache_get(qw4_ecache *c, int expert, qw4_mat *gate, qw4_mat *up, qw4_ma
     c->freq[expert]++;
     slot = c->by_expert[expert];
     if (slot >= 0) {
-        c->hits++;
+        /* the prefetch that filled this slot already counted it, as a hit if it
+         * was resident and as a miss if it had to read */
+        if (c->slot[slot].counted) c->slot[slot].counted = 0;
+        else c->hits++;
         c->slot[slot].used = ++c->tick;
         slot_mats(c, slot, gate, up, down);
         return 1;
@@ -208,11 +231,96 @@ int qw4_ecache_get(qw4_ecache *c, int expert, qw4_mat *gate, qw4_mat *up, qw4_ma
         return 0;
     }
     c->misses++;
+    c->slot[victim].counted = 0;
     c->slot[victim].expert = expert;
     c->slot[victim].used = ++c->tick;
     c->by_expert[expert] = victim;
     slot_mats(c, victim, gate, up, down);
     return 1;
+}
+
+struct ec_load {
+    qw4_ecache *c;
+    const int  *expert;
+    const int  *slot;
+    int        *ok;
+};
+
+static void ec_load_worker(void *ctx, int i)
+{
+    struct ec_load *w = (struct ec_load *)ctx;
+    w->ok[i] = load_expert(w->c, w->expert[i], w->slot[i]);
+}
+
+/* Load the experts a token routes to with one parallel burst.
+ *
+ * The slabs are independent reads, and qw4_ecache_get issues them one after
+ * another on the caller's thread: eight 2.5 MB chains at queue depth one, while
+ * the worker pool that just finished the previous matvec sits idle. Reserving
+ * the slots first and handing the reads to the pool lets the drive work in
+ * parallel, which is most of a token's wall time on a model that does not fit
+ * in RAM. Reservation steals the slot before the read starts, so pick_victim
+ * can never hand the same slot to two experts of the same batch.
+ *
+ * Counting happens here, not in qw4_ecache_get: a slab this function had to
+ * read from disk is a miss even though it is resident by the time the layer
+ * asks for it, and treating it as a hit made the hit rate meaningless (every
+ * prefetched expert scored as a hit). Each slot therefore carries a `counted`
+ * flag that get() consumes instead of tallying the same expert twice. */
+int qw4_ecache_prefetch(qw4_ecache *c, int n, const int *experts)
+{
+    int ent[32], sl[32], ok[32], taken[32];
+    struct ec_load w;
+    int i, miss = 0, ntaken = 0;
+
+    if (!c || !experts || n <= 0) return 0;
+    if (n > 32) n = 32;
+
+    for (i = 0; i < n; i++) {
+        int e = experts[i], slot;
+        ok[i] = 1;
+        if (e < 0 || e >= c->n_expert) continue;
+        slot = c->by_expert[e];
+        if (slot >= 0) {
+            /* here before it was asked for: a real hit */
+            c->hits++;
+            c->slot[slot].counted = 1;
+            c->slot[slot].used = ++c->tick;
+            continue;
+        }
+        slot = pick_victim_ex(c, taken, ntaken);
+        if (slot < 0) continue;   /* batch already holds every slot: normal path reads it */
+        taken[ntaken++] = slot;
+        if (c->slot[slot].expert >= 0) c->by_expert[c->slot[slot].expert] = -1;
+        c->slot[slot].expert = e;
+        c->slot[slot].used = ++c->tick;
+        c->by_expert[e] = slot;
+        ent[miss] = e;
+        sl[miss] = slot;
+        miss++;
+    }
+    if (miss <= 0) return 0;
+
+    w.c = c;
+    w.expert = ent;
+    w.slot = sl;
+    w.ok = ok;
+    qw4_parallel_for(miss, ec_load_worker, &w);
+
+    for (i = 0; i < miss; i++) {
+        if (!ok[i]) {
+            /* a failed read must not leave a slot claiming data it never got */
+            c->by_expert[ent[i]] = -1;
+            c->slot[sl[i]].expert = -1;
+            c->slot[sl[i]].counted = 0;
+            continue;
+        }
+        /* read from disk just now, so this is a miss whatever get() sees later;
+         * load_expert has already added the bytes */
+        c->misses++;
+        c->slot[sl[i]].counted = 1;
+    }
+    return miss;
 }
 
 void qw4_ecache_stats(const qw4_ecache *c, uint64_t *hits, uint64_t *misses,
