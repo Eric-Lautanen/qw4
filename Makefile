@@ -77,9 +77,6 @@ TARGETS  := $(TARGET) $(BUILD)/qw4-mkfixture$(EXE)
 ifneq ($(wildcard tools/gguf2qw4.c),)
   TARGETS += $(BUILD)/qw4-gguf2qw4$(EXE)
 endif
-ifneq ($(wildcard tools/gguf2qw4.c),)
-  TARGETS += $(BUILD)/qw4-gguf2qw4$(EXE)
-endif
 
 .PHONY: all clean check bench install
 
@@ -90,10 +87,6 @@ $(TARGET): $(CORE_OBJ) $(ASM_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LINK_LIBS)
 
 $(BUILD)/qw4-mkfixture$(EXE): $(BUILD)/tools_mkfixture.o $(CORE_OBJ_NO_MAIN) $(ASM_OBJ)
-	@$(MKDIR) $(dir $@)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LINK_LIBS)
-
-$(BUILD)/qw4-gguf2qw4$(EXE): $(BUILD)/tools_gguf2qw4.o $(CORE_OBJ_NO_MAIN) $(ASM_OBJ)
 	@$(MKDIR) $(dir $@)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LINK_LIBS)
 

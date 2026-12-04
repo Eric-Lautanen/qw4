@@ -25,7 +25,7 @@ model in [`docs/qwen4exp-arch.md`](docs/qwen4exp-arch.md).
 
 That distinction matters, because a converter that merely renames tensors would
 produce a file that loads, runs, and is quietly wrong. The real architecture has
-four things this engine does not implement yet:
+five things this engine does not implement yet:
 
 | Missing | Why it matters |
 |---|---|
@@ -33,6 +33,7 @@ four things this engine does not implement yet:
 | **PLE branch** | A 14 GB per-layer embedding table on block 1 (3-gram, 8 of 16 heads). |
 | **Sigmoid MoE gate** | The router is sigmoid with a separate shared-expert gate. This engine softmaxes. |
 | **GGUF dtypes** | Real weights are Q4_K / Q6_K / Q5_0 / BF16. This engine's kernels are F32 / Q8_0 / Q4_0 / F16. |
+| **Final norm** | There is no `output_norm` tensor in the checkpoint. The final norm is `output_hc_norm`, 8192 wide. |
 
 So: the plumbing is real and tested, the maths is not yet the right maths. See
 [Limitations](#limitations).
@@ -308,11 +309,19 @@ ngram_layer ngram_rows gr_branches gr_rank rms_eps ctx_max eos bos`.
 In rough order of how much they matter:
 
 1. **No converter.** Nothing here turns a Qwen4 checkpoint into `.qw4`. This is
-   the blocking gap.
+   the blocking gap. `tools/gguf2qw4` can audit a GGUF without converting it: on
+   `Qwen4-35B-A3B-Q4_K_M` it reports **442 of 882 tensors mapping 1:1, 80 needing
+   a split or concatenation, and 360 refused by name** — 14.8 GB, 41% of the
+   file, sits behind architecture the forward pass does not have. Only the 2.4 GB
+   of dense weights map cleanly today. That refusal is deliberate: writing 36 GB
+   into a container the engine cannot load is waste, and a container that loads
+   and computes the wrong function is worse than one that fails.
 2. **Architecture mismatch.** Hyper-connections, the PLE branch, the sigmoid MoE
    gate and attention compression are unimplemented — see
-   [`docs/qwen4exp-arch.md`](docs/qwen4exp-arch.md). A converter alone would
-   produce a file that runs and is wrong.
+   [`docs/qwen4exp-arch.md`](docs/qwen4exp-arch.md). There is also no
+   `output_norm` tensor in the checkpoint at all: the final norm is
+   `output_hc_norm`, 8192 wide, so the loader's `output_norm.weight` cannot be
+   satisfied by renaming anything.
 3. **No GGUF dtypes.** Q4_K, Q6_K, Q5_0 and BF16 are not readable.
 4. **ARM path unproven.** Compiles; has not run.
 5. **Long context is RAM-bound.** At 1M tokens the KV cache for the 10 sparse

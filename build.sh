@@ -99,7 +99,7 @@ CORE_NO_MAIN=""
 for f in $CORE; do CORE_NO_MAIN="$CORE_NO_MAIN $BUILD/$(basename "$f" .c).o"; done
 CORE_NO_MAIN="$CORE_NO_MAIN $OPT_OBJS"
 
-for tool in mkfixture convert gguf2qw4; do
+for tool in mkfixture gguf2qw4; do
     if [ ! -f "tools/$tool.c" ]; then
         echo "  --  tools/$tool.c not present: skipping qw4-$tool"
         continue

@@ -254,6 +254,12 @@ correct.
   these numbers by up to 1.7x. Numbers taken while someone else was compiling are
   not measurements. Use `BUILD=<yourdir> ./build.sh` — never `rm -rf build`,
   which is shared scratch and will delete another agent's fixture mid-run.
+- **A within-run spread check cannot detect machine-wide contention.** Comparing
+  min against median catches the one batch the OS stole, but not a 2.75 GB
+  download or another agent's build that lasts the whole run. Two consecutive
+  runs of the same binary reported f32 at 48.4 and 28.3 GB/s with no warning
+  fired. **Compare against a recorded quiet baseline, or you are comparing
+  machines, not code.**
 - **Determinism is a feature.** Two runs at `--temp 0` on the same fixture must
   produce identical output. Verify it, but **exclude the timing lines** — `run`
   prints tok/s, so `md5sum` over raw stdout always differs:
