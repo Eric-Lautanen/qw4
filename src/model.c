@@ -1,6 +1,7 @@
 /* Qwen4 forward pass: Gated DeltaNet + sparse attention + MoE, one token at a time. */
 #define QW4_MATH_IMPL 1
 #include "qw4.h"
+#include "gpu_accel.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -32,6 +33,9 @@ typedef struct {
 
 typedef struct { float score; int idx; } cand;
 
+/* (conv_kernel-1)*dilation + 1 PLE conv frames, the widest reach of the kernel */
+#define PLE_HIST 10
+
 struct qw4_state {
     const qw4_model *m;
     int n_ctx, pos, n_threads, use_ngram;
@@ -41,14 +45,22 @@ struct qw4_state {
     int *hist;
 
     float *x, *xn, *mix, *proj;
+    float *res, *hc_scratch, *inject;   /* wide residual: hc streams of n_embd */
+    int    hc, hc_dim;
     float *gqk, *gv, *gz, *gout, *comb, *ga, *gb;
     float *sq, *skv, *so, *sidx_q, *sidx_k;
+    float *idx_pool;                      /* one mean-pooled indexer block key */
+    const float **idx_qnorm, **idx_knorm; /* per-layer indexer norms, or NULL */
+    float *sqg, *sgate;                 /* fused [q|gate] output when cfg.qq_gate */
     float *gate, *up, *moe_out, *logits, *router;
     float *scores, *bscores, *inv_freq;
     int   *sel, *selblk;
     cand  *heap;
     float *grtmp;
     float *ngbuf;
+    /* PLE: hashed n-gram embedding gathered per token, then gated into every
+     * stream. ple_hist is a ring of the last PLE_HIST normalised frames. */
+    float *ple_emb, *ple_k, *ple_n, *ple_q, *ple_v, *ple_g, *ple_hist;
 
     qw4_ecache **ec;   /* one per layer, or NULL */
     int n_ec;
@@ -72,6 +84,12 @@ qw4_state *qw4_state_new(const qw4_model *m, int n_threads, int n_ctx, char *err
     int skv_dim = 2 * c->n_kv_heads * c->head_dim;
     int idx_q_dim = c->idx_heads * c->idx_head_dim;
 
+    /* The oom path checks err[0] to avoid overwriting a better message, so the
+     * buffer has to start known-zero rather than whatever the caller had. */
+    if (err && errlen) err[0] = 0;
+
+    /* GPU matvec: follows the hardware probe unless QW4_GPU overrides it. */
+    qw4_gpu_accel_init();
     s = (qw4_state *)xalloc(1, sizeof(*s), err, errlen);
     if (!s) return NULL;
     s->m = m;
@@ -102,15 +120,45 @@ qw4_state *qw4_state_new(const qw4_model *m, int n_threads, int n_ctx, char *err
     s->ga = (float *)xalloc((size_t)c->n_gdn_v_heads, 4, err, errlen);
     s->gb = (float *)xalloc((size_t)c->n_gdn_v_heads, 4, err, errlen);
     s->sq = (float *)xalloc((size_t)sq_dim, 4, err, errlen);
+    if (c->qq_gate) {
+        s->sqg = (float *)xalloc((size_t)sq_dim * 2, 4, err, errlen);
+        s->sgate = (float *)xalloc((size_t)sq_dim, 4, err, errlen);
+        if (!s->sqg || !s->sgate) goto oom;
+    }
     s->skv = (float *)xalloc((size_t)skv_dim, 4, err, errlen);
     s->so = (float *)xalloc((size_t)sq_dim, 4, err, errlen);
     s->sidx_q = (float *)xalloc((size_t)idx_q_dim, 4, err, errlen);
     s->sidx_k = (float *)xalloc((size_t)c->idx_head_dim, 4, err, errlen);
+    s->idx_pool = (float *)xalloc((size_t)c->idx_head_dim, 4, err, errlen);
+    s->idx_qnorm = (const float **)xalloc((size_t)c->n_layer, sizeof(const float *), err, errlen);
+    s->idx_knorm = (const float **)xalloc((size_t)c->n_layer, sizeof(const float *), err, errlen);
+    if (!s->idx_pool || !s->idx_qnorm || !s->idx_knorm) goto oom;
+    {
+        int l;
+        char nm[QW4_NAME_MAX];
+        const qw4_tensor_hdr *t;
+        for (l = 0; l < c->n_layer; l++) {
+            snprintf(nm, sizeof(nm), "blk.%d.sa.idx_q_norm.weight", l);
+            if ((t = qw4_tensor_find(m, nm))) s->idx_qnorm[l] = (const float *)(m->map + t->offset);
+            snprintf(nm, sizeof(nm), "blk.%d.sa.idx_k_norm.weight", l);
+            if ((t = qw4_tensor_find(m, nm))) s->idx_knorm[l] = (const float *)(m->map + t->offset);
+        }
+    }
     s->grtmp = (float *)xalloc((size_t)(c->gr_rank > c->n_embd ? c->gr_rank : c->n_embd), 4, err, errlen);
     if (!s->x || !s->xn || !s->mix || !s->proj || !s->moe_out || !s->logits || !s->router ||
         !s->gate || !s->up || !s->gqk || !s->gv || !s->gz || !s->gout || !s->comb ||
         !s->ga || !s->gb || !s->sq || !s->skv || !s->so || !s->sidx_q || !s->sidx_k || !s->grtmp)
         goto oom;
+
+    if (c->hc > 0) {
+        s->hc = c->hc;
+        s->hc_dim = c->hc * c->n_embd;
+        s->res = (float *)xalloc((size_t)s->hc_dim, 4, err, errlen);
+        s->inject = (float *)xalloc((size_t)c->hc, 4, err, errlen);
+        s->hc_scratch = (float *)xalloc(qw4_hc_scratch_floats(c->n_embd, c->hc, c->hc_rank),
+                                       4, err, errlen);
+        if (!s->res || !s->inject || !s->hc_scratch) goto oom;
+    }
 
     {
         int nsel = (c->sparse_budget > 0 ? c->sparse_budget : 2048) + c->sparse_block;
@@ -120,8 +168,12 @@ qw4_state *qw4_state_new(const qw4_model *m, int n_threads, int n_ctx, char *err
                                   sizeof(int), err, errlen);
         s->heap = (cand *)xalloc((size_t)(nsel / (c->sparse_block ? c->sparse_block : 1) + 4),
                                  sizeof(cand), err, errlen);
-        s->bscores = (float *)xalloc((size_t)(n_ctx / (c->sparse_block ? c->sparse_block : 1) + 2),
-                                     4, err, errlen);
+        {
+            int sb = c->sparse_block > 0 ? c->sparse_block : 4;
+            int pl = c->idx_kpool > 0 ? c->idx_kpool : sb;
+            int bs = sb < pl ? sb : pl;
+            s->bscores = (float *)xalloc((size_t)(n_ctx / bs + 2), 4, err, errlen);
+        }
         if (!s->scores || !s->sel || !s->selblk || !s->heap || !s->bscores) goto oom;
     }
 
@@ -139,9 +191,30 @@ qw4_state *qw4_state_new(const qw4_model *m, int n_threads, int n_ctx, char *err
         }
     }
 
-    s->ngbuf = (float *)xalloc((size_t)(m->ngram.rows > 0 && m->ngram.cols == c->n_embd ? c->n_embd : 1),
-                               4, err, errlen);
+    /* ngram_add dequantises m->ngram.cols floats into this buffer, so it has to
+     * hold whichever of ngram.cols / n_embd is larger -- sizing it from a
+     * condition the writer does not share overflowed for cols != n_embd. */
+    {
+        size_t ngw = (size_t)c->n_embd;
+        if (m->ngram.rows > 0 && (size_t)m->ngram.cols > ngw) ngw = (size_t)m->ngram.cols;
+        s->ngbuf = (float *)xalloc(ngw, 4, err, errlen);
+    }
     if (!s->ngbuf) goto oom;
+
+    if (c->ple_layer >= 0 && m->ple_table.p && s->hc > 0) {
+        size_t ew = (size_t)c->ple_heads * (size_t)c->ple_head_dim;
+        size_t hd = (size_t)s->hc_dim;
+        s->ple_emb = (float *)xalloc(ew, 4, err, errlen);
+        s->ple_k = (float *)xalloc(hd, 4, err, errlen);
+        s->ple_n = (float *)xalloc(hd, 4, err, errlen);
+        s->ple_q = (float *)xalloc(hd, 4, err, errlen);
+        s->ple_v = (float *)xalloc((size_t)c->n_embd, 4, err, errlen);
+        s->ple_g = (float *)xalloc(hd, 4, err, errlen);
+        s->ple_hist = (float *)xalloc(hd * PLE_HIST, 4, err, errlen);
+        if (!s->ple_emb || !s->ple_k || !s->ple_n || !s->ple_q || !s->ple_v || !s->ple_g ||
+            !s->ple_hist)
+            goto oom;
+    }
 
     for (l = 0; l < c->n_layer; l++) {
         if (m->layers[l].is_linear) {
@@ -188,11 +261,14 @@ void qw4_state_free(qw4_state *s)
         s->n_ec = 0;
     }
     free(s->gdn); free(s->sa); free(s->hist);
+    free(s->res); free(s->hc_scratch); free(s->inject);
     free(s->x); free(s->xn); free(s->mix); free(s->proj); free(s->moe_out);
     free(s->logits); free(s->router); free(s->gate); free(s->up);
     free(s->gqk); free(s->gv); free(s->gz); free(s->gout); free(s->comb);
-    free(s->ga); free(s->gb); free(s->sq); free(s->skv); free(s->so);
+    free(s->ga); free(s->gb);     free(s->sq); free(s->skv); free(s->so); free(s->sqg); free(s->sgate);
     free(s->sidx_q); free(s->sidx_k); free(s->grtmp); free(s->scores);
+    free(s->ple_emb); free(s->ple_k); free(s->ple_n); free(s->ple_q);
+    free(s->ple_v); free(s->ple_g); free(s->ple_hist);
     free(s->sel); free(s->selblk); free(s->heap); free(s->bscores);
     free(s->inv_freq); free(s->ngbuf);
     free(s);
@@ -208,7 +284,9 @@ double qw4_kv_bytes(const qw4_state *s)
     int l;
     for (l = 0; l < c->n_layer; l++) {
         if (s->m->layers[l].is_linear) continue;
-        per_tok += 4.0 * c->n_kv_heads * c->head_dim;
+        /* k *and* v, plus the indexer key: the state allocates all three, and
+         * counting only one of them under-reported the cache by 1.8x. */
+        per_tok += 2.0 * c->n_kv_heads * c->head_dim * 4.0;
         per_tok += 4.0 * c->idx_head_dim;
     }
     return per_tok * s->n_ctx;
@@ -329,6 +407,52 @@ static void rope_apply(qw4_state *s, float *v, int n_heads, int hd, int pos)
 }
 
 /* ---------------- gated delta net ---------------- */
+typedef struct { qw4_state *s; int l; } gdn_task;
+
+/* One value head of the delta rule. `head` is the pool share when this runs as a
+ * task, a head index when it runs inline. */
+static void gdn_head_worker(void *ctx, int head)
+{
+    gdn_task *gt = (gdn_task *)ctx;
+    qw4_state *s = gt->s;
+    const qw4_layer *L = &s->m->layers[gt->l];
+    gdn_cache *gc = &s->gdn[gt->l];
+    int dk = s->m->cfg.gdn_head_dim;
+    int nqk = s->m->cfg.n_gdn_qk_heads;
+    int nv = s->m->cfg.n_gdn_v_heads;
+    int h = head, i, t;
+
+    if (h < 0 || h >= nv) return;
+    {
+        int qh = nqk > 0 ? h % nqk : 0;
+        const float *q = s->gqk + (size_t)qh * dk;
+        const float *k = s->gqk + (size_t)(nqk * dk) + (size_t)qh * dk;
+        const float *v = s->gv + (size_t)h * dk;
+        float *S = gc->S + (size_t)h * dk * dk;
+        float *out = s->gout + (size_t)h * dk;
+        float decay, beta, a_in;
+
+        a_in = s->ga[h];
+        if (L->dt_bias) a_in += L->dt_bias[h];
+        {
+            /* the checkpoint stores ssm_a already as -exp(A_log), which is the
+             * negative decay rate itself: exponentiating it again inverts every
+             * head, turning a fast decay into none at all */
+            float a_neg = L->alog ? L->alog[h] : 0.0f;
+            decay = qw4_expf(a_neg * softplus(a_in));
+        }
+        beta = sigmoid(s->gb[h]);
+
+        g_kern.vec_scale(S, decay, dk * dk);
+        for (i = 0; i < dk; i++) {
+            float kv = g_kern.dot_f32(S + (size_t)i * dk, k, dk);
+            float delta = (v[i] - kv) * beta;
+            for (t = 0; t < dk; t++) S[(size_t)i * dk + t] += delta * k[t];
+            out[i] = g_kern.dot_f32(S + (size_t)i * dk, q, dk);
+        }
+    }
+}
+
 static void gdn_forward(qw4_state *s, int l)
 {
     const qw4_model *m = s->m;
@@ -339,7 +463,6 @@ static void gdn_forward(qw4_state *s, int l)
     int qk_dim = 2 * c->n_gdn_qk_heads * dk;
     int v_dim = c->n_gdn_v_heads * dk;
     int ch = qk_dim + v_dim;
-    int per_qk = c->n_gdn_v_heads / (c->n_gdn_qk_heads ? c->n_gdn_qk_heads : 1);
     int clen = c->gdn_conv;
     int h, i, t;
 
@@ -350,50 +473,81 @@ static void gdn_forward(qw4_state *s, int l)
 
     memcpy(s->comb, s->gqk, (size_t)qk_dim * 4);
     memcpy(s->comb + qk_dim, s->gv, (size_t)v_dim * 4);
-    memcpy(s->gqk, s->comb, (size_t)qk_dim * 4);
 
-    /* depthwise causal conv over the concatenated q|k|v stream */
+    /* Depthwise causal conv over the concatenated q|k|v stream. The history
+     * must hold the RAW projections, newest first, and it has to be filled
+     * before the conv runs - storing the post-conv activation here instead
+     * fed the filter its own output, which starts at zero and stays there.
+     * The file lays tap 0 out as the oldest sample, so taps read back to front. */
+    memmove(gc->conv + ch, gc->conv, (size_t)(clen - 1) * ch * sizeof(float));
+    memcpy(gc->conv, s->comb, (size_t)ch * sizeof(float));
     for (t = 0; t < ch; t++) {
         float acc = 0.0f;
         const float *w = L->conv_w + (size_t)t * clen;
-        for (i = 0; i < clen; i++) acc += w[i] * gc->conv[(size_t)i * ch + t];
+        for (i = 0; i < clen; i++)
+            acc += w[i] * gc->conv[(size_t)(clen - 1 - i) * ch + t];
         s->comb[t] = silu(acc);
     }
-    memmove(gc->conv + ch, gc->conv, (size_t)(clen - 1) * ch * sizeof(float));
-    memcpy(gc->conv, s->comb, (size_t)ch * sizeof(float));
     memcpy(s->gqk, s->comb, (size_t)qk_dim * 4);
     memcpy(s->gv, s->comb + qk_dim, (size_t)v_dim * 4);
 
-    for (h = 0; h < c->n_gdn_v_heads; h++) {
-        int qh = per_qk > 0 ? h / per_qk : 0;
-        const float *q = s->gqk + (size_t)qh * dk;
-        const float *k = s->gqk + qk_dim / 2 + (size_t)qh * dk;
-        const float *v = s->gv + (size_t)h * dk;
-        float *S = gc->S + (size_t)h * dk * dk;
-        float *out = s->gout + (size_t)h * dk;
-        float decay, beta, a_in;
-
-        a_in = s->ga[h];
-        if (L->dt_bias) a_in += L->dt_bias[h];
-        {
-            float alog = L->alog ? L->alog[h] : 0.0f;
-            decay = qw4_expf(-qw4_expf(alog) * softplus(a_in));
-        }
-        beta = sigmoid(s->gb[h]);
-
-        g_kern.vec_scale(S, decay, dk * dk);
-        /* kv = S @ k   (dk x dk) */
-        for (i = 0; i < dk; i++) {
-            float kv = g_kern.dot_f32(S + (size_t)i * dk, k, dk);
-            float delta = (v[i] - kv) * beta;
-            /* rank-1 update S[i][:] += delta * k[:] */
-            for (t = 0; t < dk; t++) S[(size_t)i * dk + t] += delta * k[t];
-            out[i] = g_kern.dot_f32(S + (size_t)i * dk, q, dk);
+    /* qwen4exp L2-normalises q and k per head after the conv (no learned
+     * gamma). Skipping it leaves the delta rule integrating an unnormalised
+     * key, which drifts with the residual magnitude instead of rotating. */
+    /* delta-net scales q by 1/sqrt(dk) after the L2 norm; without it every
+     * linear-attention layer writes sqrt(128) times too much into the residual,
+     * which swamps the signal and flattens the logits */
+    {
+        const float qscale = 1.0f / qw4_sqrtf((float)dk);
+        for (h = 0; h < c->n_gdn_qk_heads; h++) {
+            float *qv = s->gqk + (size_t)h * dk;
+            float *kv = s->gqk + qk_dim / 2 + (size_t)h * dk;
+            float nq = g_kern.dot_f32(qv, qv, dk);
+            float nk = g_kern.dot_f32(kv, kv, dk);
+            float iq = qscale / qw4_sqrtf(nq + c->rms_eps);
+            float ik = 1.0f / qw4_sqrtf(nk + c->rms_eps);
+            for (i = 0; i < dk; i++) { qv[i] *= iq; kv[i] *= ik; }
         }
     }
 
+    /* the reference broadcasts k onto the 32 value heads with ggml_repeat, which
+     * tiles the head axis, so value head h reads key head h % n_qk. Pairing them
+     * h / 2 instead (the HF repeat_interleave idiom) gives the wrong key to 15 of
+     * 16 heads and turns the output into prompt echo - it was the last bug. */
+    /* Heads are independent, and each one is dk*dk of state with two passes
+     * over it: at 32 heads this was the largest single-threaded stretch left in
+     * the token. Shares are static so no thread waits inside the delta rule. */
+    {
+        gdn_task gt;
+        gt.s = s;
+        gt.l = l;
+        if (c->n_gdn_v_heads > 1 && qw4_pool_threads() > 1)
+            qw4_parallel_for(c->n_gdn_v_heads, gdn_head_worker, &gt);
+        else
+            for (h = 0; h < c->n_gdn_v_heads; h++) gdn_head_worker(&gt, h);
+        /* one task per head: the pool's share assignment is the partition, so no
+         * head can be skipped or done twice whatever the thread count */
+    }
+
     qw4_matvec(s->gz, &L->z, s->xn);
-    for (i = 0; i < v_dim; i++) s->gout[i] *= silu(s->gz[i]);
+    if (L->gdn_norm) {
+        /* qwen4exp: per-head rms norm, then a SIGMOID output gate. Qwen3.5 used
+         * silu here; using it on this model is a different function, not a
+         * numeric difference. */
+        for (h = 0; h < c->n_gdn_v_heads; h++) {
+            float *o = s->gout + (size_t)h * dk;
+            const float *z = s->gz + (size_t)h * dk;
+            float ss = 0.0f;
+            for (i = 0; i < dk; i++) ss += o[i] * o[i];
+            {
+                float inv = 1.0f / qw4_sqrtf(ss / (float)dk + c->rms_eps);
+                for (i = 0; i < dk; i++)
+                    o[i] = o[i] * inv * L->gdn_norm[i] * sigmoid(z[i]);
+            }
+        }
+    } else {
+        for (i = 0; i < v_dim; i++) s->gout[i] *= silu(s->gz[i]);
+    }
     qw4_matvec(s->proj, &L->out, s->gout);
 }
 
@@ -440,11 +594,13 @@ static void sa_forward(qw4_state *s, int l)
     const qw4_layer *L = &m->layers[l];
     sa_cache *sc = &s->sa[l];
     int hd = c->head_dim;
+    int idim = c->idx_head_dim;
     int kvd = c->n_kv_heads * hd;
-    int q_dim = c->n_q_heads * hd;
     int pos = s->pos;
     int n_tok = pos + 1;
-    int block = c->sparse_block > 0 ? c->sparse_block : 4;
+    /* the indexer pools raw keys over exactly the sparse token block */
+    int kpool = c->idx_kpool > 0 ? c->idx_kpool : 0;
+    int block = kpool > 0 ? kpool : (c->sparse_block > 0 ? c->sparse_block : 4);
     int nb = (n_tok + block - 1) / block;
     int budget_blocks = c->sparse_budget / block;
     int nsel = 0, i, h, t;
@@ -452,10 +608,39 @@ static void sa_forward(qw4_state *s, int l)
     float scale;
     int nblk_sel = 0;
 
-    qw4_matvec(s->sq, &L->wq, s->xn);
+    if (c->qq_gate) {
+        /* wq emits [q | gate] per head, interleaved: head h owns rows
+         * h*2*hd .. h*2*hd+2*hd. The gate is not part of the query. */
+        int rows = 2 * hd;
+        qw4_matvec(s->sqg, &L->wq, s->xn);
+        for (h = 0; h < c->n_q_heads; h++) {
+            memcpy(s->sq + (size_t)h * hd, s->sqg + (size_t)h * rows, (size_t)hd * 4);
+            memcpy(s->sgate + (size_t)h * hd, s->sqg + (size_t)h * rows + hd, (size_t)hd * 4);
+        }
+    } else {
+        qw4_matvec(s->sq, &L->wq, s->xn);
+    }
     qw4_matvec(s->skv, &L->wkv, s->xn);
     qw4_matvec(s->sidx_q, &L->wq_idx, s->xn);
     qw4_matvec(s->sidx_k, &L->wk_idx, s->xn);
+
+    /* indexer queries get their own norm and rope, like the SA heads */
+    if (s->idx_qnorm[l])
+        for (h = 0; h < c->idx_heads; h++)
+            g_kern.rmsnorm(s->sidx_q + (size_t)h * idim, s->sidx_q + (size_t)h * idim,
+                           s->idx_qnorm[l], idim, c->rms_eps);
+    if (c->rope_dim > 0)
+        rope_apply(s, s->sidx_q, c->idx_heads, idim, pos);
+
+    /* per-head rms norms before rope, as the reference does */
+    if (L->sa_qnorm)
+        for (h = 0; h < c->n_q_heads; h++)
+            g_kern.rmsnorm(s->sq + (size_t)h * hd, s->sq + (size_t)h * hd,
+                           L->sa_qnorm, hd, c->rms_eps);
+    if (L->sa_knorm)
+        for (h = 0; h < c->n_kv_heads; h++)
+            g_kern.rmsnorm(s->skv + (size_t)h * hd, s->skv + (size_t)h * hd,
+                           L->sa_knorm, hd, c->rms_eps);
 
     if (c->rope_dim > 0) {
         rope_apply(s, s->sq, c->n_q_heads, hd, pos);
@@ -467,7 +652,11 @@ static void sa_forward(qw4_state *s, int l)
     memcpy(sc->idxk + (size_t)pos * c->idx_head_dim, s->sidx_k,
            (size_t)c->idx_head_dim * 4);
 
-    /* --- indexer: score blocks, keep the top `budget_blocks` --- */
+    /* --- indexer: score blocks, keep the top `budget_blocks` ---
+     * With idx_kpool the reference mean-pools the raw keys of each block,
+     * norms and ropes the pooled key at the block's first position, then sums
+     * q.k over all indexer heads with equal weight. A softmax over blocks is
+     * implied but cannot change the ranking, so only the ranking is kept. */
     if (nb <= budget_blocks) {
         for (i = 0; i < nb; i++) s->selblk[nblk_sel++] = i;
     } else {
@@ -478,15 +667,32 @@ static void sa_forward(qw4_state *s, int l)
             float best = -1e30f;
             int t0 = i * block, t1 = t0 + block;
             if (t1 > n_tok) t1 = n_tok;
-            for (t = t0; t < t1; t++) {
-                const float *ik = sc->idxk + (size_t)t * c->idx_head_dim;
-                int qh;
-                for (qh = 0; qh < c->idx_heads; qh++) {
-                    float v = g_kern.dot_f32(s->sidx_q + (size_t)qh * c->idx_head_dim, ik,
-                                             c->idx_head_dim);
-                    if (v > best) best = v;
+            if (kpool > 0) {
+                int j, qh;
+                float inv = 1.0f / (float)(t1 - t0);
+                memset(s->idx_pool, 0, (size_t)idim * 4);
+                for (t = t0; t < t1; t++) {
+                    const float *ik = sc->idxk + (size_t)t * idim;
+                    for (j = 0; j < idim; j++) s->idx_pool[j] += ik[j];
+                }
+                for (j = 0; j < idim; j++) s->idx_pool[j] *= inv;
+                if (s->idx_knorm[l])
+                    g_kern.rmsnorm(s->idx_pool, s->idx_pool, s->idx_knorm[l], idim, c->rms_eps);
+                if (c->rope_dim > 0) rope_apply(s, s->idx_pool, 1, idim, t0);
+                for (qh = 0; qh < c->idx_heads; qh++)
+                    best += g_kern.dot_f32(s->sidx_q + (size_t)qh * idim, s->idx_pool, idim);
+                best /= qw4_sqrtf((float)idim);
+            } else {
+                for (t = t0; t < t1; t++) {
+                    const float *ik = sc->idxk + (size_t)t * idim;
+                    int qh;
+                    for (qh = 0; qh < c->idx_heads; qh++) {
+                        float v = g_kern.dot_f32(s->sidx_q + (size_t)qh * idim, ik, idim);
+                        if (v > best) best = v;
+                    }
                 }
             }
+            s->bscores[i] = best;
             heap_push(s->heap, hn, cap, best, i);
         }
         for (i = 0; i < *hn; i++) s->selblk[i] = s->heap[i].idx;
@@ -536,6 +742,8 @@ static void sa_forward(qw4_state *s, int l)
             int j;
             for (j = 0; j < hd; j++) out[j] += w * vv[j];
         }
+        if (s->sgate)
+            for (i = 0; i < hd; i++) out[i] *= sigmoid(s->sgate[(size_t)h * hd + i]);
     }
 
     qw4_matvec(s->proj, &L->wo, s->so);
@@ -586,28 +794,43 @@ static void moe_forward(qw4_state *s, int l)
     qw4_matvec(s->up, &L->sh_up, s->xn);
     for (j = 0; j < ff; j++) s->gate[j] = silu(s->gate[j]) * s->up[j];
     qw4_matvec(s->proj, &L->sh_down, s->gate);
+    /* the shared expert has its own sigmoided gate: one scalar per token from a
+     * [n_embd] vector, applied to the whole shared-expert output. Without it the
+     * shared branch is always fully on, which is a different function. */
+    if (L->sh_gate_inp) {
+        float g = 0.0f;
+        for (j = 0; j < c->n_embd; j++) g += s->xn[j] * L->sh_gate_inp[j];
+        g = sigmoid(g);
+        for (j = 0; j < c->n_embd; j++) s->proj[j] *= g;
+    }
     g_kern.vec_add(s->moe_out, s->proj, c->n_embd);
 
-    /* routed experts */
+    /* Routed experts. Start every slab the token needs at once: on a model that
+     * does not fit in RAM these reads are most of the wall time, and issuing
+     * them serially used one drive queue while the pool idled. This is I/O
+     * scheduling, not arithmetic, so it stays in C (R2 puts I/O outside the
+     * hot-path mandate). */
     if (s->ec && s->ec[l]) {
-        /* Pull every routed expert in before computing any of them: the three
-         * slabs per expert are small enough that issuing all of the I/O at once
-         * keeps the drive busy instead of stalling between experts. */
-        qw4_mat dg, du, dd;
-        for (i = 0; i < k; i++) qw4_ecache_get(s->ec[l], top[i].e, &dg, &du, &dd);
+        int ids[32];
+        for (i = 0; i < k; i++) ids[i] = top[i].e;
+        qw4_ecache_prefetch(s->ec[l], k, ids);
     }
+
     for (i = 0; i < k; i++) {
         const qw4_mat *mg = &L->e_gate, *mu = &L->e_up, *md = &L->e_down;
         int col = 0, dcol = 0, nrow = ff, dnrow = c->n_embd;
         qw4_mat cg, cu, cd;
+        /* Clamp before the id is used: col/dcol below are computed from e, so a
+         * guard placed after them would leave the offsets pointing outside the
+         * tensor while the clamp looked reassuring. */
         e = top[i].e;
+        if (e < 0 || e >= ne) e = top[i].e = 0;
         if (s->ec && s->ec[l] && qw4_ecache_get(s->ec[l], e, &cg, &cu, &cd)) {
             mg = &cg; mu = &cu; md = &cd;
         } else {
             col = e * ff;
             dcol = e * c->n_embd;
         }
-        if (e < 0 || e >= ne) e = top[i].e = 0;   /* never index outside the experts */
         qw4_matvec_ex(s->gate, mg, s->xn, col, col + nrow);
         qw4_matvec_ex(s->up, mu, s->xn, col, col + nrow);
         for (j = 0; j < ff; j++) s->gate[j] = silu(s->gate[j]) * s->up[j];
@@ -682,12 +905,216 @@ static void ngram_add(qw4_state *s)
     }
 }
 
+/* ---------------- full forward, wide residual ---------------- */
+/* qwen4exp keeps hc streams of the hidden state and replaces every layer norm
+ * with a hyper-connection mixer. Two mixers per block: one feeds the token
+ * mixer, one feeds the MoE; the block output goes back into every stream with
+ * its own weight. The final mixer is the output norm. */
+/* Per-layer embedding. Each token hashes 8 bigram and 8 trigram ids into a 14 GB
+ * row table; those rows form one 2048-float embedding, which is projected to one
+ * shared value vector and one key per stream. The normalised stream gates the
+ * value (sigmoid of sign(sqrt(|s|))), and a dilated depthwise conv of the gated
+ * value is added on top, so the result is gated_value + conv(gated_value). */
+static void ple_apply(qw4_state *s, int l)
+{
+    const qw4_model *m = s->m;
+    const qw4_config *c = &m->cfg;
+    const qw4_layer *L = &m->layers[l];
+    int n_embd = c->n_embd, hc = s->hc, hd = s->hc_dim;
+    int ngram = c->ple_ngram > 1 ? c->ple_ngram : 3;
+    int per = c->ple_heads / (ngram - 1);
+    int t = s->pos, n, j, h, st, i, prev_eos = -1;
+
+    if (!m->ple_table.p || !L->ple_key.p || per <= 0 || hc <= 0) return;
+
+    /* an n-gram window never reaches past an eos: those positions read eos */
+    for (i = 0; i < t; i++) if ((uint32_t)s->hist[i] == m->token_eos) prev_eos = i;
+
+    memset(s->ple_emb, 0, (size_t)c->ple_heads * (size_t)c->ple_head_dim * 4);
+    for (n = 2; n <= ngram; n++) {
+        int64_t mixed = 0;
+        for (j = 0; j < n; j++) {
+            int src = t - j;
+            uint32_t tok = (src < 0 || (j > 0 && src <= prev_eos)) ? m->token_eos
+                                                                   : (uint32_t)s->hist[src];
+            uint64_t h64 = (uint64_t)tok * m->ple_mult[j];
+            if (j == 0) mixed = (int64_t)h64;
+            else mixed ^= (int64_t)h64;
+        }
+        for (h = 0; h < per; h++) {
+            int hi = (n - 2) * per + h;
+            uint64_t sz = m->ple_size[hi];
+            int64_t r, row;
+            if (!sz) continue;
+            r = mixed % (int64_t)sz;
+            if (r < 0) r += (int64_t)sz;      /* torch.remainder floors */
+            row = (int64_t)m->ple_off[hi] + r;
+            if (row < 0 || row >= m->ple_table.rows) continue;
+            qw4_dequant_row(s->ple_emb + (size_t)hi * c->ple_head_dim, &m->ple_table, (int)row);
+        }
+    }
+
+    qw4_matvec(s->ple_k, &L->ple_key, s->ple_emb);
+    qw4_matvec(s->ple_v, &L->ple_value, s->ple_emb);
+
+    for (st = 0; st < hc; st++) {
+        size_t off = (size_t)st * n_embd;
+        float dot, g, mag;
+        g_kern.rmsnorm(s->ple_n + off, s->ple_k + off, L->ple_norm_key + off, n_embd, c->rms_eps);
+        g_kern.rmsnorm(s->ple_q + off, s->res + off, L->ple_norm_query + off, n_embd, c->rms_eps);
+        dot = g_kern.dot_f32(s->ple_n + off, s->ple_q + off, n_embd) / qw4_sqrtf((float)n_embd);
+        mag = dot < 0 ? -dot : dot;
+        if (mag < 1e-6f) mag = 1e-6f;
+        g = qw4_sqrtf(mag);
+        g = sigmoid(dot < 0 ? -g : g);
+        for (i = 0; i < n_embd; i++) s->ple_g[off + i] = g * s->ple_v[i];
+    }
+    for (st = 0; st < hc; st++) {
+        size_t off = (size_t)st * n_embd;
+        g_kern.rmsnorm(s->ple_n + off, s->ple_g + off, L->ple_norm_conv + off, n_embd, c->rms_eps);
+    }
+    memmove(s->ple_hist + hd, s->ple_hist, (size_t)(PLE_HIST - 1) * hd * 4);
+    memcpy(s->ple_hist, s->ple_n, (size_t)hd * 4);
+
+    /* causal depthwise conv, zero-padded before the first frame: out[t] sees
+     * frames t, t-ngram, t-2*ngram, t-3*ngram, oldest tap last */
+    for (i = 0; i < hd; i++) {
+        float acc = 0.0f;
+        for (j = 0; j < 4; j++)
+            acc += L->ple_conv1d[(size_t)i * 4 + (size_t)(3 - j)] *
+                   s->ple_hist[(size_t)(j * ngram) * hd + i];
+        /* only the conv output reaches the residual: the gated value is the
+         * conv's input, and adding it here as well would inject an
+         * unnormalised copy the reference does not have */
+        s->res[i] += silu(acc);
+    }
+}
+
+/* Bytes behind a weight matrix. */
+static size_t mat_bytes_(const qw4_mat *m)
+{
+    if (!m || !m->p || m->rows <= 0 || m->cols <= 0) return 0;
+    switch (m->dtype) {
+    case QT_F32: return (size_t)m->rows * (size_t)m->cols * 4u;
+    case QT_F16: return (size_t)m->rows * (size_t)m->cols * 2u;
+    case QT_Q8:  return (size_t)m->rows * (size_t)(m->cols / QT_Q8_BLOCK) * QT_Q8_BYTES;
+    case QT_Q4:  return (size_t)m->rows * (size_t)(m->cols / QT_Q4_BLOCK) * QT_Q4_BYTES;
+    default:     return 0;
+    }
+}
+
+/* Copy one weight matrix out of the file mapping into RAM, once.
+ *
+ * This is the answer to "we have 15.6 GB and read 1.7 GB per token". About 1 GB
+ * of the model — every attention/GDN projection, the shared expert, the router
+ * and the LM head — is read in full on *every* token, while 760 MB of freshly
+ * routed expert slabs arrive between layers and push those same pages out of the
+ * page cache. The mixer then pulls them back in at file speed, which the profile
+ * shows as 89 ms of attention plus 22 ms of head for 954 MB, about 8 GB/s, when
+ * the same bytes in DRAM should cost a quarter of that.
+ *
+ * Copying costs 1 GB of RAM and one memcpy at load; after that those tensors are
+ * never faulted again, and the page cache is left to the expert stream that
+ * actually needs it. The PLE table (14 GB, 16 rows a token) and the 24 GB of
+ * expert slabs are deliberately not pinned — they do not fit and do not repeat. */
+static size_t pin_mat(qw4_mat *m)
+{
+    size_t n = mat_bytes_(m);
+    void *d;
+    if (n == 0) return 0;
+    d = malloc(n);
+    if (!d) return 0;
+    memcpy(d, m->p, n);
+    m->p = (const uint8_t *)d;
+    return n;
+}
+
+/* mode 0: nothing, 1: the LM head only (the default), 2: every non-expert
+ * weight. The three were measured against each other, and the answer was not
+ * what the mechanism suggested:
+ *
+ *   head only   4.30-4.63 tok/s   head 22 ms -> 3.7 ms, MoE unchanged
+ *   everything  1.63-1.76 tok/s   head 3.7 ms, but MoE 163 ms -> 509 ms
+ *   nothing     4.30-4.63 tok/s   head 22 ms
+ *
+ * Copying the head pays because 254 MB is read in full every token and it is
+ * small enough not to disturb anything. Copying the other 714 MB does not: those
+ * pages were already being served from the page cache, and taking a gigabyte
+ * away from it costs the expert stream three times more than the copy saves.
+ * RAM is already doing useful work; the head was the one tensor it did badly. */
+int qw4_model_pin_hot(qw4_model *m)
+{
+    size_t total = 0;
+    int l, mode = 0;
+    const char *e = getenv("QW4_PIN");
+    if (e) mode = atoi(e);
+    if (!m || m->cfg.n_layer <= 0 || mode <= 0) return 0;
+
+    total += pin_mat(&m->lm_head);
+    if (mode < 2) return (int)(total >> 20);
+
+    for (l = 0; l < m->cfg.n_layer; l++) {
+        qw4_layer *L = &m->layers[l];
+        total += pin_mat(&L->qk);      total += pin_mat(&L->v);
+        total += pin_mat(&L->a);       total += pin_mat(&L->b);
+        total += pin_mat(&L->z);       total += pin_mat(&L->out);
+        total += pin_mat(&L->wq);      total += pin_mat(&L->wkv);
+        total += pin_mat(&L->wo);      total += pin_mat(&L->wq_idx);
+        total += pin_mat(&L->wk_idx);  total += pin_mat(&L->router);
+        total += pin_mat(&L->sh_gate); total += pin_mat(&L->sh_up);
+        total += pin_mat(&L->sh_down); total += pin_mat(&L->ple_key);
+        total += pin_mat(&L->ple_value);
+    }
+    return (int)(total >> 20);
+}
+
+static int forward_hc(qw4_state *s, int token, float **logits)
+{
+    const qw4_model *m = s->m;
+    const qw4_config *c = &m->cfg;
+    int l, s_i;
+    int n_embd = c->n_embd, hc = s->hc;
+
+    if (s->pos >= s->n_ctx) return -1;
+    s->hist[s->pos] = token;
+    if (token < 0 || token >= m->tok_embd.rows) return -2;
+
+    qw4_dequant_row(s->x, &m->tok_embd, token);
+    for (s_i = 0; s_i < hc; s_i++)
+        memcpy(s->res + (size_t)s_i * n_embd, s->x, (size_t)n_embd * 4);
+
+    for (l = 0; l < c->n_layer; l++) {
+        const qw4_layer *L = &m->layers[l];
+
+        if (l == c->ple_layer) ple_apply(s, l);
+
+        qw4_hc_mix(s->xn, s->inject, s->res, &L->hc_attn, n_embd, hc, c->rms_eps,
+                   s->hc_scratch);
+        if (L->is_linear) gdn_forward(s, l);
+        else sa_forward(s, l);
+        qw4_hc_combine(s->res, s->proj, s->inject, n_embd, hc);
+
+        qw4_hc_mix(s->xn, s->inject, s->res, &L->hc_ffn, n_embd, hc, c->rms_eps,
+                   s->hc_scratch);
+        moe_forward(s, l);
+        qw4_hc_combine(s->res, s->moe_out, s->inject, n_embd, hc);
+    }
+
+    qw4_hc_mix(s->xn, NULL, s->res, &m->hc_head, n_embd, hc, c->rms_eps, s->hc_scratch);
+    qw4_matvec(s->logits, &m->lm_head, s->xn);
+    s->pos++;
+    if (logits) *logits = s->logits;
+    return 0;
+}
+
 /* ---------------- full forward ---------------- */
 int qw4_forward(qw4_state *s, int token, float **logits)
 {
     const qw4_model *m = s->m;
     const qw4_config *c = &m->cfg;
     int l;
+
+    if (c->hc > 0) return forward_hc(s, token, logits);
 
     if (s->pos >= s->n_ctx) return -1;
     s->hist[s->pos] = token;
