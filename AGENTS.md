@@ -243,6 +243,12 @@ correct.
   both, before and after.
 - **Measure sustained, not burst.** `bench` times 100 ms blocks and reports the
   median of three. A best-of-three *single* matvec runs at boost clock.
+- **Interleave A/B comparisons; never run one variant to completion then the
+  other.** On Zen 4 a 512-bit instruction leaves the core clock reduced for a
+  while, so whichever tier runs *first* looks faster. This produced a confident,
+  wrong "AVX-512 is a wash" conclusion that two of us repeated. Three separate
+  runs flipped their ordering depending on which went first. Time A,B,A,B inside
+  one window and compare the totals.
 - **Measure on a quiet machine, and say if you could not.** The working set is
   small enough to sit in L3 (see below), so a build running on another core moves
   these numbers by up to 1.7x. Numbers taken while someone else was compiling are
@@ -269,8 +275,10 @@ Consequence: **do not tune residency decisions against `bench`**, and do not
 conclude that a kernel change which moves `bench` will move tokens/second. A
 benchmark worth gating real performance on needs a working set larger than L3.
 
-Baseline on this machine — Ryzen 7 8840HS (Zen 4), 8 threads, `avx2+fma`,
-win32/mingw, measured with nothing else running:
+Baseline on this machine — Ryzen 7 8840HS (Zen 4), 8 threads, win32/mingw,
+measured with nothing else running, **on the AVX2+FMA path**. A default build
+here now selects AVX-512 by measurement and is faster; these are a reference
+point, not a ceiling:
 
 ```
 bench  q4  0.28 ms   ~37.5 G elements/s
@@ -319,7 +327,7 @@ Found by reading the tree and running it, not by guessing. Status as of
 | G4 | `dispatch.c` | no SSE2 tier. SSE2 is guaranteed on x86-64, so this tier alone removes the scalar cliff for every x86-64 machine. | open |
 | G5 | `hw.c` | `hw_disk_mbps` timed a read of the *model file* and reported the file's size as disk speed (74 MB/s on a 753 KB fixture), feeding `plan.c`'s residency decision. | **fixed** — returns "unknown" when the file is smaller than the probe window |
 | G6 | `plan.c` | two no-op tuning branches (`threads = threads`, `mmap_weights = 1` when already 1). | **fixed** |
-| G7 | `dispatch.c` | AVX-512 kernels exist but are never auto-selected. **Measured on this Zen 4 part: a wash at 8 threads and slower at 1**, so do not "fix" this by enabling it — decide deliberately, from a startup micro-benchmark or a known-good uarch list. | open, needs a decision not a switch |
+| G7 | `dispatch.c` | AVX-512 kernels existed but were never auto-selected. **Resolved by measurement, not by a switch**: dispatch times AVX-512 against AVX2+FMA interleaved over a 32 MB stream past L3 and keeps AVX-512 only if it wins by >5%. On this Zen 4 part it wins ~20% at 8 threads, because the q4 kernel is load-bound and 512-bit halves the memory ops. | **fixed** |
 | G8 | `build.sh` | a missing `tools/convert.c` was skipped silently, so it looked like a successful build. | **fixed** |
 | G9 | `src/` | No FTZ/DAZ, no huge pages, no affinity, no `O_DIRECT`. See R5. | open |
 | G10 | repo | No git repository — nothing can be reverted. | open |

@@ -63,7 +63,8 @@ No build system required — a C compiler and an assembler are enough:
 `CC=clang ./build.sh` also works. A `Makefile` is provided for convenience and
 compiles the same source list.
 
-Produces `build/qw4` and `build/qw4-mkfixture`.
+Produces `build/qw4`, `build/qw4-mkfixture` and, when `tools/gguf2qw4.c` is
+present, `build/qw4-gguf2qw4`.
 
 The build is portable by construction:
 
@@ -86,6 +87,21 @@ The build is portable by construction:
 ./build/qw4 tokenize build/toy.qw4 "hello there"
 ./build/qw4 bench
 ```
+
+Reading a released checkpoint starts with the GGUF auditor, which parses the
+header and tensor table without loading the 36 GB of weights:
+
+```sh
+./build/qw4-gguf2qw4 --list  Qwen4-35B-A3B-Q4_K_M.gguf   # inventory + destination
+./build/qw4-gguf2qw4 --check Qwen4-35B-A3B-Q4_K_M.gguf   # exit 1 unless every tensor maps
+```
+
+On `ggml-org/Qwen4-35B-A3B-Q4_K_M.gguf` it reports 882 tensors: 442 map 1:1,
+80 need splitting or concatenation (fused `attn_qkv_gate`, `ssm_beta_alpha`,
+`attn_k`+`attn_v`), and 360 (14.78 GB) are refused by name because the engine
+has no hyper-connection, PLE, per-head-norm or shared-gate path yet. The writer
+is deliberately absent until those land: a container built from a model it
+cannot load is 36 GB of waste.
 
 `run` options: `--tokens --ctx --threads --temp --top-k --top-p --seed
 --expert-cache <mb> --expert-slots <n>`.
@@ -213,10 +229,12 @@ has not run on hardware. Treat it as unproven until `selftest` passes there.
 ## Benchmarks
 
 `qw4 bench`, Ryzen 7 8840HS (Zen 4, 8 physical cores, 16 MB L3), 8 threads,
-`avx2+fma`, nothing else running. Median of three 100 ms batches:
+nothing else running. Median of three 100 ms batches. **Measured on the AVX2+FMA
+path** — a default build on this machine selects AVX-512 instead and is faster;
+these are here as a reference point, not as a ceiling:
 
 ```
-matvec 5120x2048
+matvec 5120x2048   (avx2+fma)
   q4   0.28 ms   ~37.5 G elements/s
   q8   0.27 ms   ~38.8 G elements/s
   f32  1.08 ms   ~9.7  G elements/s
@@ -229,8 +247,22 @@ are cache-resident; only f32 (40 MB) reaches DRAM. Real inference streams an
 the one the expert cache exists for. A benchmark that gates real performance
 needs a working set larger than L3.
 
-AVX-512 was measured on this part and is a wash at 8 threads, slower at 1, so it
-is not selected by default.
+AVX-512 is **not** selected by CPUID. At startup, `dispatch.c` times the
+AVX-512 and AVX2+FMA paths interleaved over a 32 MB weight stream — past L3,
+activation L1-resident, the shape of the real workload — and keeps AVX-512 only
+if it wins by more than 5%. On this 8840HS it does, by roughly 20% at 8 threads.
+
+Two things worth knowing before you benchmark this yourself:
+
+- **Sequential A/B is order-biased.** A 512-bit instruction leaves the core clock
+  reduced for a while on Zen 4, so whichever tier runs *first* looks faster. Three
+  separate runs flipped their ordering depending on which went first. Interleave
+  the two at repetition granularity inside one time window, or you are measuring
+  the order you ran them in.
+- **Zen 4 double-pumps 512-bit arithmetic, and it still wins here**, because the
+  q4 kernel is load-bound rather than arithmetic-bound: AVX2 pulls 8 bytes per
+  memory op (`vmovq` + `vpmovzxbd`), AVX-512 pulls 16. Half the loads for the same
+  bytes beats half the throughput per instruction.
 
 ---
 
@@ -249,6 +281,7 @@ src/model.c             GDN, sparse attention, MoE, gated residual, forward pass
 src/sample.c            sampler
 src/main.c              CLI
 tools/mkfixture.c       generates architecture-identical toy models
+tools/gguf2qw4.c        GGUF header reader: tensor inventory, mapping, refusal
 docs/qwen4exp-arch.md   confirmed architecture of the real checkpoint
 AGENTS.md               engineering rules for working in this repo
 ```
