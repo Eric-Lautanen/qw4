@@ -9,8 +9,8 @@ and degrades by measured ISA tier from AVX-512 down to scalar C.
 | | |
 |---|---|
 | Model | Qwen4-35B-A3B, 40 layers (30 Gated DeltaNet + 10 attention), 256 experts top-8 |
-| Weights | 34.7 GB `.qw4` from a 34 GB GGUF; 964 tensors — 47.1 GB if you keep the
-reference conversion |
+| Weights | 34.5 GB `.qw4` from a 34 GB GGUF; 964 tensors — 34.7 GB without
+`--head-q4`, 47.1 GB with the reference conversion |
 | Throughput | **~5 tok/s** decode, 8 threads, hot page cache — 2.2–2.8 tok/s when the
 mapping has thrashed, and 26% faster than the 47 GB build in that state |
 | Source | 12.9k lines, 14% of it assembly; `cc` is the whole build system |
@@ -18,7 +18,7 @@ mapping has thrashed, and 26% faster than the 47 GB build in that state |
 
 ```sh
 ./build.sh                                            # ~20 s, no dependencies
-./build/qw4-gguf2qw4 Qwen4-35B-A3B-Q4_K_M.gguf model.qw4 --ple --ple-q4 --down-q4
+./build/qw4-gguf2qw4 Qwen4-35B-A3B-Q4_K_M.gguf model.qw4 --ple --ple-q4 --down-q4 --head-q4
 ./build/qw4 run model.qw4 --prompt "The capital of France is" --tokens 16 -t 8
 ./build/qw4 serve model.qw4 --port 8080               # OpenAI-compatible API
 ```
@@ -64,21 +64,38 @@ sizes context for the prompt, not for the cache it might free.
 
 ### What the container costs
 
-The reference conversion keeps the PLE table and the expert down projections at
-q8. Both are read on every token and both came from a coarser source, so
-`--ple-q4 --down-q4` stores them at q4 instead:
+Every variant below is a conversion of the same 36 GB GGUF, measured at ctx 256,
+8 threads, `--temp 0`, two rounds of `The capital of France is`, each round
+warming its own file first so a new file's first touch is not part of the number:
 
-| build | file | decode tok/s (thrashed) | answer |
-|---|---:|---:|---|
-| reference (`--ple`) | 47.1 GB | 2.15, 2.17 | `Paris.` |
-| `--ple --ple-q4 --down-q4` | **34.7 GB** | **2.70, 2.75** | `Paris.` |
+| variant | flags | file | decode tok/s (thrashed) | answer |
+|---|---|---:|---|---|
+| reference | `--ple` | 47.1 GB | 2.15, 2.17 | `Paris.` |
+| slim | `--ple --ple-q4 --down-q4` | 34.7 GB | **2.70, 2.75** | `Paris.` |
+| head-q4 | the above plus `--head-q4` | 34.5 GB | 1.22, 2.38 (slim 1.06, 2.12) | `Paris.` |
 
-Each round warms its own model, then measures 16 tokens at ctx 256, `--temp 0`,
-8 threads; two rounds, `The capital of France is`. The file is 26% smaller and
-per-token expert traffic drops from 760 to 600 MiB, which bought 26% more
-throughput in the state where bytes are the limit; warm, both builds measure
-5.1–5.3 tok/s and the container stops mattering. The spot check is not an
-accuracy evaluation: q4 is lossy, and a task suite has not been run on it.
+- **PLE and the expert down projections at q4 carry the whole win**: 26% smaller
+  file, 26% more throughput where bytes are the limit, and no change once the
+  model is warm (5.1–5.3 tok/s either way). Per-token expert traffic falls from
+  760 to 600 MiB.
+- **The output head at q4** is 545 → 303 MB that every token reads, worth +12–15%
+  in the thrashed state for 0.7% less file.
+- **What is left is small.** The slim container is 32.6 GB of q4, 400 MB of q8
+  (`gdn.qk/v/z` and a few others) and 1.46 GB of f32. Taking all of that to q4
+  would move ~0.9 GB — 2.5% — so the container is at its floor for the types it
+  has. Going lower means a **3-bit slab type**, which is a new kernel in four ISA
+  tiers plus its scalar twin (R2), not a converter flag.
+- **f16 is a trap.** The container carries `QT_F16`, but `qw4_row_dot` has no asm
+  kernel for it and falls back to a scalar per-element loop, so halving the bytes
+  makes those tensors slower.
+- **`--gdn-q4` is offered but unmeasured.** It matched the GGUF source name
+  (`attn_qkv_gate`) instead of the destination (`gdn.qk`), so it was a no-op in the
+  34.5 GB build; the converter now matches the name it emits, and the flag still
+  needs a conversion and an accuracy check before anyone trusts it. The GDN
+  matrices are the recurrence, not a projection you can misquantise quietly.
+
+The spot checks are not accuracy evaluations: q4 is lossy, and no task suite has
+been run on any of these variants.
 
 ### Prefill: what batching the experts buys
 

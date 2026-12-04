@@ -764,14 +764,21 @@ static int find_tensor(const char *name)
     return -1;
 }
 
-/* --ple-q4 / --down-q4 trade accuracy for bytes; both are off by default so the
- * reference conversion stays byte-for-byte what it always was. */
+/* --ple-q4 / --down-q4 / --head-q4 / --gdn-q4 trade accuracy for bytes; all are
+ * off by default so the reference conversion stays byte-for-byte what it always
+ * was. The last two target tensors read on every token, so they move decode
+ * rather than file size: output.weight is 545 MB of q8 and the 30 GDN layers add
+ * 276 MB of qk/v/z. */
 static int g_ple_q4;
 static int g_down_q4;
+static int g_head_q4;
+static int g_gdn_q4;
 
 static int dst_dtype(uint32_t src, int ple_table, const char *name)
 {
     int is_down = name && strstr(name, "ffn_down_exps") != NULL;
+    int is_head = name && strstr(name, "output.weight") != NULL;
+    int is_gdn  = name && strstr(name, ".gdn.") != NULL;
     switch (src) {
     case GT_Q4_K: case GT_Q5_K: case GT_Q4_0: case GT_IQ4_NL:
         return QT_Q4;
@@ -779,11 +786,18 @@ static int dst_dtype(uint32_t src, int ple_table, const char *name)
         /* The source is ~6.5 bits; q8 (8.5) grows it, q4 (4.5) shrinks it. The
          * expert sets are 8 of 256 per layer, so this is the tensor group that
          * decides how many bytes a token has to move. */
-        return (is_down && g_down_q4) ? QT_Q4 : QT_Q8;
+        if (is_down && g_down_q4) return QT_Q4;
+        if (is_head && g_head_q4) return QT_Q4;
+        if (is_gdn && g_gdn_q4) return QT_Q4;
+        return QT_Q8;
     default:
         /* The PLE table is BF16 and read a few rows per token: f32 would add
          * 28 GB to the file, q8 is 1.125 bytes per value, q4 is 0.625. */
         if (ple_table) return g_ple_q4 ? QT_Q4 : QT_Q8;
+        if (is_head && g_head_q4) return QT_Q4;
+        /* Not f16: the container carries it, but qw4_row_dot has no asm kernel
+         * for it and falls back to a scalar per-element loop, which is slower
+         * than reading twice as many bytes of q4 or f32. */
         return QT_F32;
     }
 }
@@ -854,10 +868,10 @@ static int plan(int ple, int verbose)
                 if (!a) {
                     char nm[80];
                     snprintf(nm, sizeof(nm), "blk.%d.gdn.a.weight", atoi(t->name + 4));
-                    a = add_out(nm, dst_dtype(t->type, 0, t->name), cols);
+                    a = add_out(nm, dst_dtype(t->type, 0, nm), cols);
                     add_seg(a, i, 0, half);
                     snprintf(nm, sizeof(nm), "blk.%d.gdn.b.weight", atoi(t->name + 4));
-                    { otensor *b2 = add_out(nm, dst_dtype(t->type, 0, t->name), cols); add_seg(b2, i, half, half); }
+                    { otensor *b2 = add_out(nm, dst_dtype(t->type, 0, nm), cols); add_seg(b2, i, half, half); }
                 }
             } else {
                 int layer = atoi(t->name + 4);
@@ -865,11 +879,11 @@ static int plan(int ple, int verbose)
                 char nm[80];
                 otensor *o;
                 snprintf(nm, sizeof(nm), "blk.%d.gdn.qk.weight", layer);
-                o = add_out(nm, dst_dtype(t->type, 0, t->name), cols); add_seg(o, i, 0, per);
+                o = add_out(nm, dst_dtype(t->type, 0, nm), cols); add_seg(o, i, 0, per);
                 snprintf(nm, sizeof(nm), "blk.%d.gdn.v.weight", layer);
-                o = add_out(nm, dst_dtype(t->type, 0, t->name), cols); add_seg(o, i, per, per);
+                o = add_out(nm, dst_dtype(t->type, 0, nm), cols); add_seg(o, i, per, per);
                 snprintf(nm, sizeof(nm), "blk.%d.gdn.z.weight", layer);
-                o = add_out(nm, dst_dtype(t->type, 0, t->name), cols); add_seg(o, i, 2 * per, per);
+                o = add_out(nm, dst_dtype(t->type, 0, nm), cols); add_seg(o, i, 2 * per, per);
             }
         } else if (st == M_CONCAT) {
             otensor *o = find_out(dst);
@@ -1183,16 +1197,21 @@ int main(int argc, char **argv)
     if (argc < 2) {
         printf("usage: qw4-gguf2qw4 --list|--check <file.gguf>\n"
                "       qw4-gguf2qw4 <in.gguf> <out.qw4> [--ple] [--ple-q4] [--down-q4]\n"
+               "                                    [--head-q4] [--gdn-q4]\n"
                "\n"
                "  --ple       carry the PLE table (without it the model runs, minus the branch)\n"
                "  --ple-q4    PLE table at q4 (0.625 B/value) instead of q8 (1.125)\n"
-               "  --down-q4   expert down projections at q4 instead of q8 (~25%% fewer bytes per token)\n");
+               "  --down-q4   expert down projections at q4 instead of q8 (~25%% fewer expert bytes)\n"
+               "  --head-q4   output projection at q4 (545 MB -> 273 MB, read every token)\n"
+               "  --gdn-q4    GDN qk/v/z at q4 (276 MB -> 138 MB, read every token)\n");
         return 2;
     }
     for (i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--ple")) ple = 1;
         else if (!strcmp(argv[i], "--ple-q4")) g_ple_q4 = 1;
         else if (!strcmp(argv[i], "--down-q4")) g_down_q4 = 1;
+        else if (!strcmp(argv[i], "--head-q4")) g_head_q4 = 1;
+        else if (!strcmp(argv[i], "--gdn-q4")) g_gdn_q4 = 1;
     }
 
     if (!strcmp(argv[1], "--list")) list = 1;
