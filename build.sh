@@ -3,6 +3,15 @@
 set -e
 CC="${CC:-cc}"
 BUILD="${BUILD:-build}"
+# Only build/ (or a directory inside it) may hold generated files, so refuse a
+# BUILD that escapes the tree or names a directory nobody should be writing
+# objects into. `BUILD=/ ./build.sh` would otherwise litter the filesystem root,
+# and `BUILD=..` would put objects next to the sources, which R1 forbids.
+case "$BUILD" in
+    ""|.|/|/*|..|../*|*/../*)
+        echo "build.sh: refusing BUILD='$BUILD' (use build/ or build/<name>)" >&2
+        exit 2 ;;
+esac
 mkdir -p "$BUILD"
 
 # ARCH can be overridden for cross-compilation. `uname -m` reports the host, so

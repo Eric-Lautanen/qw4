@@ -41,7 +41,9 @@ BUILD=build/mine ./build.sh && ./build/mine/qw4 selftest
 ```
 
 Delete only `build/<yourdir>`. A clean-build gate is not worth someone else's
-re-run.
+re-run. Neither build path removes the directory: `make clean` deletes the
+objects and binaries it built and never `rm -rf $(BUILD)`, and `build.sh` refuses
+a `BUILD` naming `/`, `.`, `..` or anything outside `build/`.
 
 Before you report a task complete, run this and expect no output:
 
@@ -360,8 +362,8 @@ Found by reading the tree and running it, not by guessing. Status as of
 | G7 | `dispatch.c` | AVX-512 kernels existed but were never auto-selected. **Resolved by measurement, not by a switch**: dispatch times AVX-512 against AVX2+FMA interleaved over a 32 MB stream past L3 and keeps AVX-512 only if it wins by >5%. On this Zen 4 part it wins ~20% at 8 threads, because the q4 kernel is load-bound and 512-bit halves the memory ops. | **fixed** |
 | G8 | `build.sh` | a missing `tools/convert.c` was skipped silently, so it looked like a successful build. | **fixed** |
 | G9 | `src/` | No FTZ/DAZ, no huge pages, no affinity, no `O_DIRECT`. See R5. | open |
-| G10 | repo | No git repository — nothing can be reverted. | open |
-| G11 | `dispatch.c`, `main.c` | ISA symbols referenced unconditionally, so scalar-only and ARM builds do not link (9 undefined symbols). The build now defines `QW4_HAVE_ASM_X86`/`_ARM`; the C side still has to use it. | **build half fixed** |
+| G10 | repo | No git repository — nothing can be reverted. | **fixed** — 31 commits on `main`, pushed to `origin` |
+| G11 | `dispatch.c`, `main.c` | ISA symbols referenced unconditionally, so scalar-only and ARM builds do not link (9 undefined symbols). The build now defines `QW4_HAVE_ASM_X86`/`_ARM`, and the C guards every reference with it. | **fixed** — `ARCH=riscv64 ./build.sh` links with no assembly, runs, reports the `scalar` tier and passes `selftest` |
 | G12 | `main.c` `bench` | Working set (6.25/11.25/40 MB) fits in L3, so the benchmark measures the compute path, not the DRAM/SSD streaming that dominates real inference. | open |
 | G13 | `sys.c` | `qw4_parallel_for` **deadlocked**: a worker that woke late and found no tasks never counted in, so the caller's completion wait spun forever. Latent in the generation path. | **fixed** — replaced with static-share assignment (caller is slot 0, worker *i* takes *i, i+n, …*, and a worker only advances after counting in) |
 | G14 | `hw.c` | Cache sizes were **always 0 on every machine**: CPUID leaf 4 had type and level swapped, and leaf 4 is empty on this AMD part (it reports at `0x8000001D`). Because `plan.c` keys prefetch distance off `l2_kb`/`l3_kb`, prefetch had been pinned to its floor of 2 rows since it was written. Now L1 32K / L2 1024K / L3 16M and prefetch 8. | **fixed** |
@@ -381,8 +383,15 @@ That catches G15. It does **not** catch G16 — nothing but reading the ABI does
 The ARM path is assemble-verified and hand-reviewed, **not executed**; it needs a
 real machine or qemu before anyone claims it works.
 
-G11 is the urgent one: it is the difference between "portable" and "portable on
-my machine".
+G11 was the difference between "portable" and "portable on my machine". It is
+closed, and the proof is one command anyone can repeat:
+
+```sh
+ARCH=riscv64 BUILD=build/audit ./build.sh && ./build/audit/qw4 selftest
+```
+
+That build has no assembly in the link at all, selects the `scalar` tier and
+passes. Keep it working: it is the only routine check of the bottom rung.
 
 ---
 

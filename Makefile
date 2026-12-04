@@ -133,8 +133,18 @@ check: $(TARGETS)
 bench: $(TARGET)
 	$(TARGET) bench
 
+# `clean` removes what this Makefile built, never the directory.
+#
+# BUILD is shared scratch: on a working machine it holds 30+ GB of weight files
+# that take half an hour to regenerate, and another person's run may be using
+# it right now. AGENTS R1 forbids destroying it, and `rm -rf $(BUILD)` also
+# turns `make BUILD=.. clean` into a tree-wide delete. Delete artefacts only.
 clean:
-	$(RM) $(BUILD)
+	@test -n "$(strip $(BUILD))" || { echo "clean: BUILD is empty, refusing"; exit 1; }
+	@case "$(BUILD)" in /|.|..|*/..) echo "clean: refusing BUILD='$(BUILD)'"; exit 1;; esac
+	$(RM) $(CORE_OBJ) $(SERVE_OBJ) $(ASM_OBJ)
+	$(RM) $(BUILD)/tools_mkfixture.o $(BUILD)/tools_gguf2qw4.o
+	$(RM) $(TARGETS)
 
 install: $(TARGET)
 	install -d $(DESTDIR)$(PREFIX)/bin
