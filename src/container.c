@@ -79,6 +79,63 @@ static float meta_get_float(const char *meta, size_t len, const char *key, float
     return def;
 }
 
+/* "name = off:size,off:size,..." -- the PLE head ranges are per-head pairs,
+ * which would be a 16-element array in the container metadata. A packed line
+ * keeps the metadata human readable and the loader a few lines long. */
+static int meta_line(const char *meta, size_t len, const char *key,
+                     const char **val_out, const char **end_out)
+{
+    const char *p = meta;
+    size_t klen = strlen(key);
+    while (p && (size_t)(p - meta) < len) {
+        const char *eol = (const char *)memchr(p, '\n', len - (size_t)(p - meta));
+        if (!eol) eol = meta + len;
+        if ((size_t)(eol - p) > klen && !strncmp(p, key, klen)) {
+            const char *c = p + klen;
+            while (c < eol && (*c == ' ' || *c == '=' || *c == '\t')) c++;
+            *val_out = c;
+            *end_out = eol;
+            return 1;
+        }
+        p = eol + 1;
+    }
+    return 0;
+}
+
+static void meta_get_ple(const char *meta, size_t len, const char *key,
+                         uint64_t *off, uint64_t *size, int n)
+{
+    const char *c, *eol;
+    int i;
+    if (!meta_line(meta, len, key, &c, &eol)) return;
+    for (i = 0; i < n && c < eol; i++) {
+        char *end = NULL;
+        off[i] = (uint64_t)strtoull(c, &end, 10);
+        if (!end || end == c) return;
+        c = end;
+        while (c < eol && (*c == ':' || *c == ' ')) c++;
+        size[i] = (uint64_t)strtoull(c, &end, 10);
+        if (!end || end == c) return;
+        c = end;
+        while (c < eol && (*c == ',' || *c == ' ')) c++;
+    }
+}
+
+static void meta_get_u64_list(const char *meta, size_t len, const char *key,
+                              uint64_t *out, int n)
+{
+    const char *c, *eol;
+    int i;
+    if (!meta_line(meta, len, key, &c, &eol)) return;
+    for (i = 0; i < n && c < eol; i++) {
+        char *end = NULL;
+        out[i] = (uint64_t)strtoull(c, &end, 10);
+        if (!end || end == c) return;
+        c = end;
+        while (c < eol && (*c == ',' || *c == ' ')) c++;
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* dequantisation                                                      */
 /* ------------------------------------------------------------------ */
@@ -207,9 +264,12 @@ void qw4_matvec(float *out, const qw4_mat *mat, const float *x)
     qw4_matvec_ex(out, mat, x, 0, mat->rows);
 }
 
+qw4_accel_mv_fn qw4_accel_mv = NULL;
+
 void qw4_matvec_ex(float *out, const qw4_mat *mat, const float *x, int row0, int row1)
 {
     int rows = row1 - row0, nt = qw4_pool_threads();
+    if (qw4_accel_mv && qw4_accel_mv(out, mat, x, row0, row1)) return;
     long long work = (long long)rows * mat->cols;
     mv_task mv;
     if (rows <= 0) return;
@@ -241,12 +301,37 @@ static int load_layers(qw4_model *m, char *err, size_t errlen)
         const qw4_tensor_hdr *t;
         char nm[QW4_NAME_MAX];
 
-        snprintf(nm, sizeof(nm), "blk.%d.attn_norm.weight", l);
-        if (!(t = need(m, nm, err, errlen))) return -1;
-        L->attn_norm = as_vec(m, t);
-        snprintf(nm, sizeof(nm), "blk.%d.ffn_norm.weight", l);
-        if (!(t = need(m, nm, err, errlen))) return -1;
-        L->ffn_norm = as_vec(m, t);
+        if (c->hc > 0) {
+            /* qwen4exp: the grouped hyper-connection norm replaces both layer
+             * norms, and the mixer is mandatory -- there is nothing to fall
+             * back to, so its absence is a load error rather than a NULL. */
+            snprintf(nm, sizeof(nm), "blk.%d.hc_attn_norm.weight", l);
+            if (!(t = need(m, nm, err, errlen))) return -1;
+            L->hc_attn.norm = as_vec(m, t);
+            snprintf(nm, sizeof(nm), "blk.%d.hc_attn_up.weight", l);
+            if (!(t = need(m, nm, err, errlen))) return -1;
+            as_mat(&L->hc_attn.up, m, t);
+            snprintf(nm, sizeof(nm), "blk.%d.hc_attn_down_inject.weight", l);
+            if (!(t = need(m, nm, err, errlen))) return -1;
+            as_mat(&L->hc_attn.down_inject, m, t);
+
+            snprintf(nm, sizeof(nm), "blk.%d.hc_ffn_norm.weight", l);
+            if (!(t = need(m, nm, err, errlen))) return -1;
+            L->hc_ffn.norm = as_vec(m, t);
+            snprintf(nm, sizeof(nm), "blk.%d.hc_ffn_up.weight", l);
+            if (!(t = need(m, nm, err, errlen))) return -1;
+            as_mat(&L->hc_ffn.up, m, t);
+            snprintf(nm, sizeof(nm), "blk.%d.hc_ffn_down_inject.weight", l);
+            if (!(t = need(m, nm, err, errlen))) return -1;
+            as_mat(&L->hc_ffn.down_inject, m, t);
+        } else {
+            snprintf(nm, sizeof(nm), "blk.%d.attn_norm.weight", l);
+            if (!(t = need(m, nm, err, errlen))) return -1;
+            L->attn_norm = as_vec(m, t);
+            snprintf(nm, sizeof(nm), "blk.%d.ffn_norm.weight", l);
+            if (!(t = need(m, nm, err, errlen))) return -1;
+            L->ffn_norm = as_vec(m, t);
+        }
 
         L->is_linear = ((l % 4) != 3);
 
@@ -277,12 +362,18 @@ static int load_layers(qw4_model *m, char *err, size_t errlen)
             if ((t = qw4_tensor_find(m, nm))) L->dt_bias = as_vec(m, t);
             snprintf(nm, sizeof(nm), "blk.%d.gdn.a_log", l);
             if ((t = qw4_tensor_find(m, nm))) L->alog = as_vec(m, t);
+            snprintf(nm, sizeof(nm), "blk.%d.gdn.norm.weight", l);
+            if ((t = qw4_tensor_find(m, nm))) L->gdn_norm = as_vec(m, t);
         } else {
             REQ(L->wq, "blk.%d.sa.%s.weight", "q");
             REQ(L->wkv, "blk.%d.sa.%s.weight", "kv");
             REQ(L->wo, "blk.%d.sa.%s.weight", "o");
             REQ(L->wq_idx, "blk.%d.sa.idx.%s.weight", "q");
             REQ(L->wk_idx, "blk.%d.sa.idx.%s.weight", "k");
+            snprintf(nm, sizeof(nm), "blk.%d.sa.q_norm.weight", l);
+            if ((t = qw4_tensor_find(m, nm))) L->sa_qnorm = as_vec(m, t);
+            snprintf(nm, sizeof(nm), "blk.%d.sa.k_norm.weight", l);
+            if ((t = qw4_tensor_find(m, nm))) L->sa_knorm = as_vec(m, t);
         }
 
         REQ(L->router, "blk.%d.moe.%s.weight", "router");
@@ -296,6 +387,31 @@ static int load_layers(qw4_model *m, char *err, size_t errlen)
         OPT(L->gr_u, "blk.%d.gr.%s", "u");
         OPT(L->gr_v, "blk.%d.gr.%s", "v");
         OPT(L->gr_g, "blk.%d.gr.%s", "g");
+
+        /* optional in the toy fixture, mandatory for the released model */
+        snprintf(nm, sizeof(nm), "blk.%d.moe.shexp_gate.weight", l);
+        L->sh_gate_inp = (t = qw4_tensor_find(m, nm)) ? as_vec(m, t) : NULL;
+
+        if (c->ple_layer == l) {
+            snprintf(nm, sizeof(nm), "blk.%d.ple.key.weight", l);
+            if (!(t = need(m, nm, err, errlen))) return -1;
+            as_mat(&L->ple_key, m, t);
+            snprintf(nm, sizeof(nm), "blk.%d.ple.value.weight", l);
+            if (!(t = need(m, nm, err, errlen))) return -1;
+            as_mat(&L->ple_value, m, t);
+            snprintf(nm, sizeof(nm), "blk.%d.ple.norm_key.weight", l);
+            if (!(t = need(m, nm, err, errlen))) return -1;
+            L->ple_norm_key = as_vec(m, t);
+            snprintf(nm, sizeof(nm), "blk.%d.ple.norm_query.weight", l);
+            if (!(t = need(m, nm, err, errlen))) return -1;
+            L->ple_norm_query = as_vec(m, t);
+            snprintf(nm, sizeof(nm), "blk.%d.ple.norm_conv.weight", l);
+            if (!(t = need(m, nm, err, errlen))) return -1;
+            L->ple_norm_conv = as_vec(m, t);
+            snprintf(nm, sizeof(nm), "blk.%d.ple.conv1d.weight", l);
+            if (!(t = need(m, nm, err, errlen))) return -1;
+            L->ple_conv1d = as_vec(m, t);
+        }
 #undef OPT
 #undef REQ
     }
@@ -332,8 +448,17 @@ int qw4_model_load(const char *path, qw4_model *m, char *err, size_t errlen)
         qw4_tensor_hdr *t = &m->tensors[i];
         t->name[QW4_NAME_MAX - 1] = 0;
         if (t->offset + t->nbytes > m->map_size) { set_err(err, errlen, "tensor out of range"); goto fail; }
-        if (t->dtype == QT_Q8 && (t->shape[0] % 32) != 0) { set_err(err, errlen, "q8 width not a multiple of 32"); goto fail; }
-        if (t->dtype == QT_Q4 && (t->shape[0] % 32) != 0) { set_err(err, errlen, "q4 width not a multiple of 32"); goto fail; }
+        /* The q4/q8 kernels shift the block count (n >> 5), so a ragged width
+         * would drop a remainder and return a wrong dot instead of failing.
+         * Refuse it here, and name the tensor: a 1000-tensor file otherwise
+         * gives no clue which one is broken. */
+        if ((t->dtype == QT_Q8 || t->dtype == QT_Q4) && (t->shape[0] % 32) != 0) {
+            if (err && errlen)
+                snprintf(err, errlen, "tensor '%.*s': %s width %llu is not a multiple of 32",
+                         QW4_NAME_MAX - 1, t->name, t->dtype == QT_Q8 ? "q8" : "q4",
+                         (unsigned long long)t->shape[0]);
+            goto fail;
+        }
     }
 
     m->meta = (char *)(m->map + h->meta_off);
@@ -368,6 +493,14 @@ int qw4_model_load(const char *path, qw4_model *m, char *err, size_t errlen)
         c->gr_rank        = meta_get_int(m->meta, m->meta_len, "gr_rank", 256);
         c->rms_eps        = meta_get_float(m->meta, m->meta_len, "rms_eps", 1e-6f);
         c->ctx_max        = meta_get_int(m->meta, m->meta_len, "ctx_max", 1048576);
+        c->hc             = meta_get_int(m->meta, m->meta_len, "hc", 0);
+        c->hc_rank        = meta_get_int(m->meta, m->meta_len, "hc_rank", 256);
+        c->ple_layer      = meta_get_int(m->meta, m->meta_len, "ple_layer", -1);
+        c->ple_ngram      = meta_get_int(m->meta, m->meta_len, "ple_ngram", 3);
+        c->ple_heads      = meta_get_int(m->meta, m->meta_len, "ple_heads", 0);
+        c->ple_head_dim   = meta_get_int(m->meta, m->meta_len, "ple_head_dim", 128);
+        c->qq_gate        = meta_get_int(m->meta, m->meta_len, "qq_gate", 0);
+        c->idx_kpool      = meta_get_int(m->meta, m->meta_len, "idx_kpool", 0);
         m->token_eos      = (uint32_t)meta_get_int(m->meta, m->meta_len, "eos", 0);
         m->token_bos      = (uint32_t)meta_get_int(m->meta, m->meta_len, "bos", 1);
         m->token_im_start = (uint32_t)meta_get_int(m->meta, m->meta_len, "im_start", 0);
@@ -382,9 +515,24 @@ int qw4_model_load(const char *path, qw4_model *m, char *err, size_t errlen)
 
         m->cfg.vocab = m->tok_embd.rows;
 
-        t = need(m, "output_norm.weight", err, errlen);
-        if (!t) goto fail;
-        as_mat(&m->out_norm, m, t);
+        if (m->cfg.hc > 0) {
+            /* there is no output norm in this architecture: the final
+             * hyper-connection mixer is the norm, and it ends at n_embd. */
+            m->out_norm.p = NULL;
+            t = need(m, "hc_head_norm.weight", err, errlen);
+            if (!t) goto fail;
+            m->hc_head.norm = as_vec(m, t);
+            t = need(m, "hc_head_up.weight", err, errlen);
+            if (!t) goto fail;
+            as_mat(&m->hc_head.up, m, t);
+            t = need(m, "hc_head_down.weight", err, errlen);
+            if (!t) goto fail;
+            as_mat(&m->hc_head.down_inject, m, t);
+        } else {
+            t = need(m, "output_norm.weight", err, errlen);
+            if (!t) goto fail;
+            as_mat(&m->out_norm, m, t);
+        }
 
         t = qw4_tensor_find(m, "output.weight");
         if (!t) t = qw4_tensor_find(m, "token_embd.weight"); /* tied embeddings */
@@ -400,6 +548,28 @@ int qw4_model_load(const char *path, qw4_model *m, char *err, size_t errlen)
             m->ngram.rows = 0;
         }
 
+        if (m->cfg.ple_heads > 0) {
+            int h;
+            t = need(m, "per_layer_token_embd.weight", err, errlen);
+            if (!t) goto fail;
+            as_mat(&m->ple_table, m, t);
+            m->ple_n_heads = m->cfg.ple_heads;
+            m->ple_off = (uint64_t *)calloc((size_t)m->ple_n_heads, sizeof(uint64_t));
+            m->ple_size = (uint64_t *)calloc((size_t)m->ple_n_heads, sizeof(uint64_t));
+            if (!m->ple_off || !m->ple_size) { set_err(err, errlen, "out of memory"); goto fail; }
+            meta_get_ple(m->meta, m->meta_len, "ple_head_ranges", m->ple_off, m->ple_size,
+                         m->ple_n_heads);
+            meta_get_u64_list(m->meta, m->meta_len, "ple_layer_multipliers", m->ple_mult, 8);
+            for (h = 0; h < m->ple_n_heads; h++)
+                if (!m->ple_size[h]) {
+                    /* a file converted without the ranges is still runnable: PLE
+                     * is an injection, so switching it off costs quality, not
+                     * usability */
+                    m->cfg.ple_layer = -1;
+                    break;
+                }
+        }
+
         t = qw4_tensor_find(m, "__vocab");
         if (t) { m->vocab_blob = m->map + t->offset; m->vocab_blob_len = (size_t)t->nbytes; }
         t = qw4_tensor_find(m, "__merges");
@@ -407,6 +577,15 @@ int qw4_model_load(const char *path, qw4_model *m, char *err, size_t errlen)
     }
 
     if (load_layers(m, err, errlen) != 0) goto fail;
+
+    /* Put the weights every token reads into RAM once, so the expert stream
+     * cannot evict them. QW4_PIN=0 turns it off for comparison. */
+    {
+        {   /* mode 0/1/2 is decided inside qw4_model_pin_hot */
+            int mb = qw4_model_pin_hot(m);
+            if (mb > 0) m->pinned_mb = mb;
+        }
+    }
     return 0;
 
 fail:
@@ -421,6 +600,10 @@ void qw4_model_free(qw4_model *m)
     m->layers = NULL;
     free(m->tensors);
     m->tensors = NULL;
+    free(m->ple_off);
+    m->ple_off = NULL;
+    free(m->ple_size);
+    m->ple_size = NULL;
     if (m->map) qw4_unmap_file(m->map, m->map_size, m->owns_map);
     m->map = NULL;
 }
