@@ -78,8 +78,8 @@ Current measured state, so nobody has to guess:
 Measured with `wc -l` on the tree at 12,726 lines total. So: **the math is 100%
 assembly; the program is 14% assembly by line count** — the fallback rung alone
 is 780 lines, because four ISA tiers each have to be spelled out.
-Do not describe it as "assembly-only" — that is false today and the README
-already says so honestly at "Where the assembly is". Keep it that way.
+Do not describe it as "assembly-only" — that is false today. The README states
+the measured split in its summary table; keep it that way.
 
 **The rule that makes 100% reachable:** no change may *increase* the C line
 count **in the per-token path**. Every change there moves it down or leaves it
