@@ -1,6 +1,9 @@
 /* Planner: turn a hardware probe into concrete runtime parameters.
  * This is the "auto adjust" brain: threads, context, quantisation preference,
- * whether the n-gram table is resident, prefetch distance, KV precision. */
+ * whether the n-gram table is resident, KV precision. Prefetch distance is not
+ * a plan knob: the kernels own it as a fixed 384-512 B lead (see the PRECONDITION
+ * note in kernels_x86_64.S), because a per-call argument buys nothing measurable.
+ */
 #include "qw4.h"
 #include <string.h>
 #include <stdlib.h>
@@ -60,10 +63,16 @@ void qw4_plan_make(const qw4_hw *hw, const qw4_model *m, uint64_t file_bytes, qw
                     "device (~%llu MB/s)", weights_mb / 1024.0,
                  (unsigned long long)hw->disk_read_mbps);
         } else if (hw->disk_read_mbps) {
+            /* The arena is off by default because it measured slower than the
+             * page cache on this machine's SSD. At this speed the trade is
+             * different, but a switch here would be a guess: recommend a size
+             * from RAM instead, and say what it is for. */
+            uint64_t rec = avail_mb / 4;
+            if (rec > 8192) rec = 8192;
             note(p, "model (%.1f GB) exceeds free RAM and storage is slow (~%llu MB/s): "
-                    "expect a stall per token; an expert cache is sized below to keep "
-                    "the hot set resident", weights_mb / 1024.0,
-                 (unsigned long long)hw->disk_read_mbps);
+                    "expect a stall per token; try --expert-cache %llu to hold the hot "
+                    "set in an arena instead of the page cache", weights_mb / 1024.0,
+                 (unsigned long long)hw->disk_read_mbps, (unsigned long long)rec);
         } else {
             note(p, "model (%.1f GB) exceeds free RAM; storage speed unknown (probe file "
                     "too small to measure) so residency cannot be predicted",
@@ -122,34 +131,48 @@ void qw4_plan_make(const qw4_hw *hw, const qw4_model *m, uint64_t file_bytes, qw
         }
     }
 
-    /* --- prefetch / cache tuning from measured cache + bandwidth --- */
-    p->prefetch_rows = 2;
-    if (hw->l2_kb >= 1024) p->prefetch_rows = 4;
-    if (hw->l3_kb >= 16384) p->prefetch_rows = 8;
-    if (hw->ram_total_mb >= 32768 && p->threads >= 8) p->prefetch_rows = 12;
+    /* Prefetch distance lives in the kernel, not here. It was computed from
+     * l2_kb/l3_kb into prefetch_rows for a year and read by nothing - a fake
+     * decision (R4), so it is gone. The kernels carry a fixed 384 B (q4) / 512 B
+     * (q8) lead, measured on the real model at +3.6% decode. */
 
+    /* Expert arena: off by default, and that is a measurement, not a guess.
+     * On a 15.6 GB machine with a 49 GB model, eight rounds interleaved (16
+     * tokens, ctx 128, 8 threads, same prompt) gave 3.81-3.98 tok/s with the
+     * weights mapped by the OS and 2.93-3.04 tok/s with a 2 GB arena filled by
+     * pread - a 25% loss. pread copies the slab (drive -> page cache -> arena)
+     * and the arena's gigabytes are taken away from the page cache that was
+     * mapping the same pages for free, and about half the routed slabs still
+     * have to be read (52.9% hit, counted honestly: a prefetched slab is a
+     * miss, not a hit).
+     *
+     * Keep it reachable: --expert-cache <mb> exists for machines where the page
+     * cache is the problem (cold file, hostile reclaim policy), where the arena
+     * turns a 0.67 tok/s first run into 2.7. */
     p->expert_cache_mb = 0;
-    if (m->cfg.n_expert > 8 && file_bytes > 0) {
-        uint64_t model_mb = file_bytes >> 20;
-        uint64_t free_mb = hw->ram_avail_mb;
-        if (model_mb > free_mb && free_mb > 1024) {
-            /* The model does not fit. Mapping it and letting the page cache
-             * decide is the worst policy available: every token routes to a
-             * fresh random set of experts, pages are evicted before reuse and
-             * the faults happen one at a time. Hold a fixed working set of
-             * expert slabs in a private arena instead and fill it by pread. */
-            uint64_t budget = (free_mb * 55) / 100;
-            if (budget > 4096) budget = 4096;
-            p->expert_cache_mb = (int)budget;
-            note(p, "model needs %llu MB, only %llu MB ram free: %d MB expert cache",
-                 (unsigned long long)model_mb, (unsigned long long)free_mb, p->expert_cache_mb);
-        }
-    }
 
+    /* --- GPU: decide, and say which way ---
+     * The offload exists (gpu_accel.c over gpu_opencl.c) and is safe to leave
+     * available: it uploads lazily and falls back to the CPU per matrix when the
+     * driver refuses. What it is not is measured on any machine in this tree, so
+     * the planner decides from one hardware fact it can check -- whether the
+     * device has memory of its own -- and prints the reason either way. */
+    p->use_gpu = 0;
     if (hw->gpu_present) {
-        note(p, "gpu detected (%s); this build has CPU kernels only, so weights stay in "
-                "host memory and the planner only uses the gpu name for reporting",
-             hw->gpu_name[0] ? hw->gpu_name : "accelerator");
+        const char *name = hw->gpu_name[0] ? hw->gpu_name : "accelerator";
+        if (!hw->gpu_vram_mb) {
+            note(p, "gpu %s: device memory unknown, so the offload stays off "
+                    "(QW4_GPU=1 forces it)", name);
+        } else if (qw4_hw_gpu_useful(hw)) {
+            p->use_gpu = 1;
+            note(p, "gpu %s with %llu MB of its own memory: dense matvecs offloaded "
+                    "(QW4_GPU=0 stays on the CPU); unmeasured path, so compare before "
+                    "trusting it", name, (unsigned long long)hw->gpu_vram_mb);
+        } else {
+            note(p, "gpu %s has %llu MB of device memory: integrated-class, which the "
+                    "backend notes is slower than AVX2, so compute stays on the CPU",
+                 name, (unsigned long long)hw->gpu_vram_mb);
+        }
     }
     /* report what the dispatcher actually selected, not what the cpu could do */
     note(p, "kernels: %s", g_kern.isa);
@@ -165,7 +188,7 @@ void qw4_plan_print(const qw4_plan *p, FILE *f)
                                          p->prefer_dtype == QT_Q8 ? "q8" : "f32");
     fprintf(f, "  ngram table  : %s\n", p->use_ngram ? "on" : "off");
     fprintf(f, "  expert cache : %d MB\n", p->expert_cache_mb);
-    fprintf(f, "  prefetch     : %d rows\n", p->prefetch_rows);
+    fprintf(f, "  gpu offload  : %s\n", p->use_gpu ? "on (auto)" : "off");
     if (p->notes[0]) fprintf(f, "  decisions:\n    %s", p->notes);
 }
 
@@ -195,6 +218,16 @@ int qw4_plan_assume(qw4_hw *hw, const char *spec, char *err, size_t errlen)
             if (!v || v > 1048576UL) goto bad;
             hw->ram_total_mb = (uint64_t)v;
             hw->ram_avail_mb = (uint64_t)v - (uint64_t)v / 4;
+        } else if (!strcmp(key, "gpu")) {
+            if (!strcmp(val, "none")) {
+                hw->gpu_present = 0;
+                hw->gpu_vram_mb = 0;
+            } else {
+                int v = atoi(val);
+                if (v < 0 || v > 1048576) goto bad;
+                hw->gpu_present = 1;
+                hw->gpu_vram_mb = (uint64_t)v;
+            }
         } else if (!strcmp(key, "cores")) {
             int v = atoi(val);
             if (v < 1 || v > 256) goto bad;

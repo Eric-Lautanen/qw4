@@ -223,8 +223,9 @@ static void hw_topo_ram(qw4_hw *hw)
 
 static void hw_gpu(qw4_hw *hw)
 {
-    /* Detect an accelerator so the planner can report it and size caches.
-     * QW4 ships CPU kernels only; the planner is honest about that. */
+    /* Detect an accelerator so the planner can decide whether the offload
+     * (gpu_accel.c) is worth offering. Detection alone is not a decision: the
+     * useful signal is how much memory the device has of its own. */
 #ifdef _WIN32
     {
         /* Vulkan / D3D12 runtime presence is a decent signal of a real GPU. */
@@ -239,6 +240,31 @@ static void hw_gpu(qw4_hw *hw)
         dd.cb = sizeof(dd);
         if (EnumDisplayDevicesA(NULL, 0, &dd, 0) && (dd.StateFlags & DISPLAY_DEVICE_ACTIVE)) {
             snprintf(hw->gpu_name, sizeof(hw->gpu_name), "%s", dd.DeviceString);
+        }
+        /* Device memory: Win32 has no plain query (DXGI and WMI both need COM,
+         * and the probe runs before anything else), so read the display
+         * driver's own 64-bit size from its device-class key. An integrated
+         * part reports its small carve-out there -- 512 MB for the Radeon 780M
+         * this was written on -- which is exactly the signal the planner needs
+         * to tell an APU from a discrete card. Failure leaves 0 = unknown,
+         * never "fits". */
+        {
+            HKEY k;
+            if (RegOpenKeyExA(HKEY_LOCAL_MACHINE,
+                    "SYSTEM\\CurrentControlSet\\Control\\Class\\"
+                    "{4d36e968-e325-11ce-bfc1-08002be10318}\\0000",
+                    0, KEY_QUERY_VALUE, &k) == ERROR_SUCCESS) {
+                BYTE buf[8];
+                DWORD type = 0, len = sizeof(buf);
+                if (RegQueryValueExA(k, "HardwareInformation.qwMemorySize", NULL,
+                                     &type, buf, &len) == ERROR_SUCCESS &&
+                    type == REG_QWORD && len == 8) {
+                    uint64_t v;
+                    memcpy(&v, buf, sizeof(v));
+                    hw->gpu_vram_mb = v / (1024u * 1024u);
+                }
+                RegCloseKey(k);
+            }
         }
     }
 #elif defined(__APPLE__)
@@ -281,6 +307,21 @@ static void hw_gpu(qw4_hw *hw)
         }
     }
 #endif
+}
+
+/* Is the GPU offload worth offering here?
+ *
+ * The backend (gpu_accel.c) uploads one dense matrix at a time and computes its
+ * matvec on the device, falling back to the CPU when an upload or the driver
+ * fails. That only pays on a device with memory of its own: the largest matrix
+ * in this model is the 545 MB output head, and a device reporting a few hundred
+ * MB is an integrated part sharing host RAM -- which the backend's header notes
+ * is slower than AVX2. The 8 GB floor is a device-class line, not a measurement:
+ * nothing in this tree has run on a discrete GPU. So it decides what to offer,
+ * never what to claim. Override either way with QW4_GPU=1 / QW4_GPU=0. */
+int qw4_hw_gpu_useful(const qw4_hw *hw)
+{
+    return hw->gpu_present && hw->gpu_vram_mb >= 8192 ? 1 : 0;
 }
 
 static uint64_t hw_disk_mbps(const char *path)
@@ -359,6 +400,13 @@ void qw4_hw_print(const qw4_hw *hw, FILE *f)
             (unsigned long long)hw->ram_total_mb, (unsigned long long)hw->ram_avail_mb);
     if (hw->disk_read_mbps)
         fprintf(f, "  storage      : ~%llu MB/s sequential\n", (unsigned long long)hw->disk_read_mbps);
-    fprintf(f, "  gpu          : %s%s%s\n", hw->gpu_present ? "yes" : "none",
+    fprintf(f, "  gpu          : %s%s%s", hw->gpu_present ? "yes" : "none",
             hw->gpu_name[0] ? " - " : "", hw->gpu_name);
+    if (hw->gpu_present)
+        fprintf(f, " (%s%llu MB device memory%s)",
+                hw->gpu_vram_mb ? "" : "unknown, ",
+                (unsigned long long)hw->gpu_vram_mb,
+                !hw->gpu_vram_mb ? ", class unknown" :
+                qw4_hw_gpu_useful(hw) ? ", discrete-class" : ", integrated");
+    fprintf(f, "\n");
 }

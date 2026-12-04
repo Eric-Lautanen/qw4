@@ -1,9 +1,11 @@
 /* Routes large full-matrix matvecs through the optional OpenCL backend.
  *
- * This is deliberately opt-in (QW4_GPU=1). On a small integrated GPU sharing
- * host RAM it is slower than AVX2; on a discrete GPU it can be much faster.
- * Defaulting it on would silently regress the common case, and changing the
- * reduction order would change generated tokens without telling anyone.
+ * Selection follows the hardware probe: on by default only when the device has
+ * memory of its own (qw4_hw_gpu_useful), because on a small integrated GPU
+ * sharing host RAM this is slower than AVX2. QW4_GPU=1 forces an attempt and
+ * QW4_GPU=0 forces the CPU path. Leaving it on for a discrete device is still a
+ * judgement, not a measurement: nothing in this tree has run on one, and the
+ * reduction order can change generated tokens.
  *
  * Uploads are lazy and keyed by the tensor's row-0 pointer plus shape, so the
  * model loader and container need no changes. Expert slices and small matrices
@@ -26,6 +28,9 @@ typedef struct {
 static qw4_gpu *g_gpu;
 static gpu_entry *g_tab;
 static int g_n, g_cap, g_tried;
+static int g_auto;   /* 0 undecided, 1 offered, -1 declined -- set from the probe */
+
+void qw4_gpu_accel_auto(int on) { g_auto = on ? 1 : -1; }
 
 static gpu_entry *gpu_cached(const qw4_mat *m)
 {
@@ -79,7 +84,20 @@ void qw4_gpu_accel_init(void)
     if (g_tried) return;
     g_tried = 1;
     want = getenv("QW4_GPU");
-    if (!want || !*want || !strcmp(want, "0")) return;
+    if (want && !strcmp(want, "0")) return;          /* explicit off always wins */
+    if (!want || !*want) {
+        /* No instruction either way. The caller may already have decided from the
+         * hardware probe it took (main.c passes the same rule `qw4 plan` prints,
+         * so the two cannot disagree); otherwise -- a `serve` load, say -- ask
+         * here rather than guessing. */
+        if (g_auto) {
+            if (g_auto < 0) return;
+        } else {
+            qw4_hw hw;
+            qw4_hw_probe(&hw, NULL);
+            if (!qw4_hw_gpu_useful(&hw)) return;
+        }
+    }
     if (qw4_gpu_open(&g_gpu, err, sizeof(err)) != 0) { g_gpu = NULL; return; }
     qw4_accel_mv = gpu_mv;
     fprintf(stderr, "qw4: gpu matvec enabled on %s (%d CUs)\n",

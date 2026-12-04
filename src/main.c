@@ -29,7 +29,7 @@ static void usage(void)
 "      --prompt <text>         prompt (default: \"hello\")\n"
 "      --tokens <n>            tokens to generate (default: 32)\n"
 "      --ctx <n>               context size (default: from the plan)\n"
-"      --threads <n>           worker threads (default: from the plan)\n"
+"      --threads <n>, -t <n>   worker threads (default: from the plan)\n"
 "      --temp <f>              temperature (default: 0.7)\n"
 "      --top-k <n>             default 20\n"
 "      --top-p <f>             default 0.80\n"
@@ -44,7 +44,7 @@ static void usage(void)
 "      --port <n>              listen port (default 8080)\n"
 "      --host <addr>           bind address (default 127.0.0.1)\n"
 "      --ctx <n>               context size (default: from the plan)\n"
-"      --threads <n>           worker threads (default: from the plan)\n"
+"      --threads <n>, -t <n>   worker threads (default: from the plan)\n"
 "      --api-key <key>         require Authorization: Bearer <key>\n"
 "      (omit the model to start empty and load it over the API)\n");
 }
@@ -190,13 +190,22 @@ static int cmd_run(int argc, char **argv)
     uint8_t *recent;
     double t0, t1, t2;
 
+    qw4_hw_probe(&hw, path);
+    /* Decided before the load, because loading is what initialises the offload.
+     * Same rule the plan prints below, from the same probe, so a run and its
+     * plan cannot disagree about the GPU. */
+    qw4_gpu_accel_auto(qw4_hw_gpu_useful(&hw));
     if (qw4_model_load(path, &m, err, sizeof(err)) != 0) {
         fprintf(stderr, "qw4: %s\n", err);
         return 1;
     }
-    qw4_hw_probe(&hw, path);
     qw4_plan_make(&hw, &m, (uint64_t)m.map_size, &plan);
-    nthreads = arg_int(argc, argv, "--threads", plan.threads);
+    /* `-t` is the alias everyone reaches for; it used to be ignored silently,
+     * which quietly invalidated any measurement taken with it */
+    {
+        const char *tv = arg_val(argc, argv, "-t", NULL);
+        nthreads = arg_int(argc, argv, "--threads", tv ? atoi(tv) : plan.threads);
+    }
     nctx = arg_int(argc, argv, "--ctx", plan.n_ctx);
     if (nctx > m.cfg.ctx_max) nctx = m.cfg.ctx_max;
 
