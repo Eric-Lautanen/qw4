@@ -1214,12 +1214,18 @@ static int forward_hc(qw4_state *s, int token, float **logits, int head)
         qw4_hc_combine(s->res, s->proj, s->inject, n_embd, hc);
         qw4_hc_mix(s->xn, s->inject, s->res, &L->hc_ffn, n_embd, hc, c->rms_eps,
                    s->hc_scratch);
-        qw4_hc_combine(s->res, s->moe_out, s->inject, n_embd, hc);
         ph_close(s, PH_MIX, t);
 
+        /* moe_forward fills s->moe_out, and the combine below consumes it:
+         * the two must stay in this order (71c7136 grouped the combines
+         * together and silently dropped the MoE result on the floor). */
         t = ph_t0(s);
         moe_forward(s, l);
         ph_close(s, PH_MOE, t);
+
+        t = ph_t0(s);
+        qw4_hc_combine(s->res, s->moe_out, s->inject, n_embd, hc);
+        ph_close(s, PH_MIX, t);
     }
 
     qw4_hc_mix(s->xn, NULL, s->res, &m->hc_head, n_embd, hc, c->rms_eps, s->hc_scratch);
