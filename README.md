@@ -11,9 +11,9 @@ and degrades by measured ISA tier from AVX-512 down to scalar C.
 | Model | Qwen4-35B-A3B, 40 layers (30 Gated DeltaNet + 10 attention), 256 experts top-8 |
 | Weights | 34.5 GB `.qw4` from a 34 GB GGUF; 964 tensors — 34.7 GB without
 `--head-q4`, 47.1 GB with the reference conversion |
-| Throughput | **~7.7 tok/s** decode, 8 threads, hot page cache — 2.8 tok/s with the
-mapping evicted (blocked row partitioning; the previous strided assignment
-measured 5.5 warm and 1.5 cold on the same prompt) |
+| Throughput | **~8.2 tok/s** decode, 8 threads, hot page cache — 2.8 tok/s with the
+mapping evicted (blocked row partitioning + gate/up fusion; the previous
+strided, unfused assignment measured 5.5 warm and 1.5 cold on the same prompt) |
 | Source | 12.9k lines, 14% of it assembly; `cc` is the whole build system |
 | Verified | every ISA tier checked against a scalar oracle; byte-identical output at 1…8 threads |
 
@@ -49,17 +49,17 @@ median of three passes. This run measured the **saturated** state: Windows had
 | measurement | threads | decode tok/s |
 |---|---:|---:|
 | thread scaling, 16 tokens, slim, ctx 128 | 1 | 2.61 |
-| | 2 | 4.16 |
-| | 4 | 6.55 |
-| | 8 | **7.66** |
+| | 2 | 4.15 |
+| | 4 | 6.90 |
+| | 8 | **8.15** |
 
 Warm runs (second of two consecutive, same prompt), blocked row partitioning
-(now the default; the strided assignment it replaced measured 5.07 tok/s
-at 8 threads in an earlier session, 5.50 in this one). Scaling now
-saturates after 4 threads — blocked streams reach the DRAM rate there.
-The gap between 7.66 and the saturated table above is not the engine
-changing — it is 3.4 GB of weights per token against 15.6 GB of RAM.
-A machine that holds the hot set sees the upper row.
+and gate/up fusion (both now default; the strided, unfused assignment
+measured 5.50 tok/s at 8 threads in the same session). Scaling saturates
+after 4 threads — blocked streams reach the DRAM rate there. The gap
+between 8.15 and the saturated table above is not the engine changing —
+it is 3.4 GB of weights per token against 15.6 GB of RAM. A machine that
+holds the hot set sees the upper row.
 
 Context size is not a throughput knob here: at ctx 28,672 the KV cache is
 1.26 GB, and warm it measured 5.16 tok/s against 5.29 at ctx 256 — the planner
@@ -87,9 +87,10 @@ warming its own file first so a new file's first touch is not part of the number
   they are still f32 by default**: 1.31 GB read every token, 39% of the
   3.37 GB a token moves (see `QW4_PHASE=1` below). `--hc-q8` requantises
   them to 0.37 GB/token (file 34.7 → 33.8 GB): the mix phase drops
-  40 → 24 ms/token warm and a 138-token prefill drops 35.8 → 30.6 s (−15%,
-  interleaved, identical input tokens), while warm decode on a short prompt
-  is unchanged within noise (5.48 vs 5.54 tok/s — MoE page-fault variance
+  35 → 16 ms/token warm (both with blocked partitioning) and a 138-token
+  prefill dropped 35.8 → 30.6 s (−15%, interleaved, identical input tokens,
+  strided partitioning at the time), while warm decode on a short prompt
+  was unchanged within noise (5.48 vs 5.54 tok/s — MoE page-fault variance
   masks it). `--hc-q4` (0.20 GB/token) is implemented but unconverted and
   unmeasured. Spot checks only: identical output on `2+2=`, divergence
   after a few tokens on counting and code prompts.
@@ -151,18 +152,18 @@ It is off unless the variable is set, and the off path is one predictable branch
 per phase, so it never sits inside a measured run.
 
 Ryzen 7 8840HS, 8 threads, head-q4 container, ctx 128, 16 tokens, `--temp 0`,
-warm (one warm-up run first), blocked row partitioning (default): 131.8 ms/token
-wall = 7.59 tok/s. Bytes are counted from `qw4 inspect` over all 964 tensors,
-not estimated:
+warm (one warm-up run first), blocked row partitioning + gate/up fusion
+(both default): 123.4 ms/token wall = 8.10 tok/s. Bytes are counted from
+`qw4 inspect` over all 964 tensors, not estimated:
 
 | phase | ms/token | share | bytes/token | GB/s |
 |---|---:|---:|---:|---:|
-| mix (hyper-connections) | 35.1 | 26.8% | 1306 MB | 37.2 |
-| attn (GDN + SA projections) | 34.1 | 26.0% | 1000 MB | 29.3 |
-| moe (experts, shared, router) | 52.6 | 40.1% | 765 MB | 14.5 |
-| head | 8.9 | 6.8% | 303 MB | 34.0 |
+| mix (hyper-connections) | 34.3 | 27.8% | 1306 MB | 38.1 |
+| attn (GDN + SA projections) | 33.9 | 27.5% | 1000 MB | 29.5 |
+| moe (experts, shared, router) | 45.0 | 36.5% | 765 MB | 17.0 |
+| head | 9.1 | 7.4% | 303 MB | 33.3 |
 | ple | 0.6 | 0.4% | ~0 | — |
-| **total** | **131.8** | | **3374 MB** | **25.6** |
+| **total** | **123.4** | | **3374 MB** | **27.3** |
 
 Two things this says that the prose figures above do not. A token moves 3.37 GB,
 not the 1.6 GB that dense-plus-MoE-plus-head accounting gives, because the
@@ -173,8 +174,9 @@ mix 45.0, moe 81.5 ms at 9.4 GB/s — because eight threads interleaved on the
 same pages and each core's address stream jumped ~9 KB between rows. Blocked
 assignment (one contiguous run per thread) lifts every phase, moe most of all,
 and in an evicted-cache pair it halves MoE fault time (545 → 269 ms/token).
-MoE remains the lowest-bandwidth phase. `QW4_PART=strided` restores the old
-assignment for A/B.
+Gate+up fusion (one dispatch per expert instead of two) then takes moe from
+52.6 to 45.0 ms warm. MoE remains the lowest-bandwidth phase.
+`QW4_PART=strided` and `QW4_FUSEGU=0` restore the old forms for A/B.
 
 ### Kernels
 

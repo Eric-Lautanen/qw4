@@ -845,6 +845,53 @@ static int moe_route(qw4_state *s, int l, const float *xn, route *top)
     return k;
 }
 
+/* Gate+up fusion, on by default (QW4_FUSEGU=0 restores the two-dispatch
+ * form for A/B). One dispatch computes both rows per output row instead of
+ * two matvec dispatches: 960 expert dispatches per token become 640, and
+ * the activation read for the up row is still in L1 from the gate row.
+ * Same dots, same order per row -- scheduling only, no arithmetic change.
+ * Measured (slim, France, warm): moe 51 -> 44 ms/token, decode
+ * 7.7 -> 8.15 tok/s; cold-evicted pair: moe 268 -> 259 ms. */
+static int fuse_gu_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("QW4_FUSEGU");
+        v = !(e && *e == '0');
+    }
+    return v;
+}
+
+typedef struct {
+    const qw4_mat *mg, *mu;
+    const float *x;
+    float *gate, *up;
+    int col, rows, nt;
+} gu_task;
+
+static void gu_worker(void *ctx, int t)
+{
+    gu_task *g = (gu_task *)ctx;
+    int chunk = (g->rows + g->nt - 1) / g->nt;
+    int r0 = t * chunk, r1 = r0 + chunk, r;
+    if (r1 > g->rows) r1 = g->rows;
+    for (r = r0; r < r1; r++) {
+        g->gate[r] = qw4_row_dot(g->x, g->mg, g->col + r);
+        g->up[r] = qw4_row_dot(g->x, g->mu, g->col + r);
+    }
+}
+
+static void matvec_gateup(float *gate, float *up, const qw4_mat *mg,
+                          const qw4_mat *mu, const float *x, int col, int rows)
+{
+    gu_task g;
+    int nt = qw4_pool_threads();
+    g.mg = mg; g.mu = mu; g.x = x; g.gate = gate; g.up = up;
+    g.col = col; g.rows = rows; g.nt = nt > 0 ? nt : 1;
+    if (nt > 1) qw4_parallel_for(nt, gu_worker, &g);
+    else gu_worker(&g, 0);
+}
+
 /* The shared expert, added into `out`: two matvecs, the silu product, the down
  * projection, then the one scalar gate the branch needs. */
 static void moe_shared(qw4_state *s, int l, const float *xn, float *out)
@@ -853,8 +900,12 @@ static void moe_shared(qw4_state *s, int l, const float *xn, float *out)
     const qw4_layer *L = &s->m->layers[l];
     int ff = c->moe_ff, j;
 
-    qw4_matvec(s->gate, &L->sh_gate, xn);
-    qw4_matvec(s->up, &L->sh_up, xn);
+    if (fuse_gu_on())
+        matvec_gateup(s->gate, s->up, &L->sh_gate, &L->sh_up, xn, 0, ff);
+    else {
+        qw4_matvec(s->gate, &L->sh_gate, xn);
+        qw4_matvec(s->up, &L->sh_up, xn);
+    }
     for (j = 0; j < ff; j++) s->gate[j] = silu(s->gate[j]) * s->up[j];
     qw4_matvec(s->proj, &L->sh_down, s->gate);
     /* the shared expert has its own sigmoided gate: one scalar per token from a
@@ -888,8 +939,12 @@ static void moe_expert(qw4_state *s, int l, const float *xn, int e, float w, flo
         col = e * ff;
         dcol = e * c->n_embd;
     }
-    qw4_matvec_ex(s->gate, mg, xn, col, col + ff);
-    qw4_matvec_ex(s->up, mu, xn, col, col + ff);
+    if (fuse_gu_on())
+        matvec_gateup(s->gate, s->up, mg, mu, xn, col, ff);
+    else {
+        qw4_matvec_ex(s->gate, mg, xn, col, col + ff);
+        qw4_matvec_ex(s->up, mu, xn, col, col + ff);
+    }
     for (j = 0; j < ff; j++) s->gate[j] = silu(s->gate[j]) * s->up[j];
     qw4_matvec_ex(s->proj, md, s->gate, dcol, dcol + c->n_embd);
     for (j = 0; j < c->n_embd; j++) out[j] += w * s->proj[j];
