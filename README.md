@@ -124,6 +124,39 @@ slots and share almost nothing. The 102-token row runs as two chunks and its
 second chunk starts with a cold cache, which is why it gains less than the
 38-token row. Nothing here changes decode.
 
+### Where a token goes: `QW4_PHASE=1`
+
+`QW4_PHASE=1 ./build/qw4 run ...` keeps a clock on each phase of the token path
+and prints it to stderr when the state is freed: `ple`, `mix` (the
+hyper-connection mix and combine), `attn` (GDN or sparse attention), `moe`,
+`head` and `rest`, with ms/token, each phase's share of the phases, calls/token,
+the wall clock the same tokens took and an `other` line for everything the hooks
+did not cover. One run, one cache state, so the rows add up — the phase figures
+scattered through the source were taken in different states and do not.
+
+It is off unless the variable is set, and the off path is one predictable branch
+per phase, so it never sits inside a measured run.
+
+Ryzen 7 8840HS, 8 threads, head-q4 container, ctx 128, 16 tokens, `--temp 0`,
+warm (one warm-up run first): 186.0 ms/token = 5.38 tok/s. Bytes are counted
+from `qw4 inspect` over all 964 tensors, not estimated:
+
+| phase | ms/token | share | bytes/token | GB/s |
+|---|---:|---:|---:|---:|
+| mix (hyper-connections) | 45.0 | 24.2% | 1306 MB | 29.0 |
+| attn (GDN + SA projections) | 46.7 | 25.1% | 1000 MB | 21.4 |
+| moe (experts, shared, router) | 81.5 | 43.8% | 765 MB | 9.4 |
+| head | 12.1 | 6.5% | 303 MB | 25.0 |
+| ple | 0.7 | 0.4% | ~0 | — |
+| **total** | **186.0** | | **3374 MB** | **18.1** |
+
+Two things this says that the prose figures above do not. A token moves 3.37 GB,
+not the 1.6 GB that dense-plus-MoE-plus-head accounting gives, because the
+hyper-connection matrices are stored f32 and are 1.31 GB of the total. And every
+phase except MoE runs at 21–29 GB/s — the memory system's rate — while MoE runs
+at 9.4 GB/s in 320 matvecs of ~2.4 MB each. Aggregate bandwidth by width, same
+window: 9.2 GB/s at 1 thread, 12.2 at 4, 18.1 at 8.
+
 ### Kernels
 
 `./build/qw4 bench --threads N` — a 5120×2048 matvec, L3-resident, which

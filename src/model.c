@@ -36,6 +36,23 @@ typedef struct { float score; int idx; } cand;
 /* (conv_kernel-1)*dilation + 1 PLE conv frames, the widest reach of the kernel */
 #define PLE_HIST 10
 
+/* Per-phase decode clock. QW4_PHASE=1 turns it on; unset, every hook is one
+ * predictable branch and nothing else.
+ *
+ * It exists because the phase numbers scattered through this tree were taken in
+ * different page-cache states and cannot be added up: the pin comment below
+ * records a 22 ms head, 163 ms of MoE and 89 ms of attention, which is 274 ms
+ * against a 198 ms warm token. A budget has to come out of one run, and the
+ * question it has to answer is not "where does a token go" but "which phase
+ * stops scaling" - that is what the same prompt at 1, 4 and 8 threads shows,
+ * and it decides between a kernel fix, a dispatch fix and a bytes fix.
+ *
+ * Two qw4_time_ms() pairs per phase per layer is ~480 calls a token, ~10 us at
+ * clock_gettime's cost, and only when the variable is set. The default path
+ * keeps R5's rule: no clock inside a per-token loop. */
+enum { PH_PLE, PH_MIX, PH_ATTN, PH_MOE, PH_HEAD, PH_REST, PH_N };
+static const char *const ph_name[PH_N] = { "ple", "mix", "attn", "moe", "head", "rest" };
+
 struct qw4_state {
     const qw4_model *m;
     int n_ctx, pos, n_threads, use_ngram;
@@ -64,7 +81,42 @@ struct qw4_state {
 
     qw4_ecache **ec;   /* one per layer, or NULL */
     int n_ec;
+
+    int    phase_on;              /* QW4_PHASE=1: fill the arrays below */
+    long   ph_tokens;
+    double ph_wall_ms;            /* whole forward, for the "other" line */
+    double ph_ms[PH_N];
+    long   ph_calls[PH_N];
 };
+
+static double ph_t0(const qw4_state *s) { return s->phase_on ? qw4_time_ms() : 0.0; }
+
+static void ph_close(qw4_state *s, int k, double t0)
+{
+    if (!s->phase_on) return;
+    s->ph_ms[k] += qw4_time_ms() - t0;
+    s->ph_calls[k]++;
+}
+
+/* ms/token per phase, its share of the summed phases, and the wall clock the
+ * same tokens actually took. "other" is wall minus the phases rather than a
+ * residual folded into the nearest one, so work outside these hooks (token
+ * dequant, history, sampling handoff) is visible instead of hidden. */
+static void ph_report(const qw4_state *s)
+{
+    double tok = (double)s->ph_tokens, sum = 0.0;
+    int k;
+    for (k = 0; k < PH_N; k++) sum += s->ph_ms[k];
+    fprintf(stderr, "phase    ms/tok   share   calls/tok\n");
+    for (k = 0; k < PH_N; k++)
+        fprintf(stderr, "  %-6s %7.2f %6.1f%% %10.1f\n", ph_name[k],
+                s->ph_ms[k] / tok, sum > 0 ? 100.0 * s->ph_ms[k] / sum : 0.0,
+                (double)s->ph_calls[k] / tok);
+    fprintf(stderr, "  %-6s %7.2f\n", "sum", sum / tok);
+    fprintf(stderr, "  %-6s %7.2f   %.2f tok/s wall\n", "wall",
+            s->ph_wall_ms / tok, tok * 1000.0 / (s->ph_wall_ms > 0 ? s->ph_wall_ms : 1));
+    fprintf(stderr, "  %-6s %7.2f\n", "other", (s->ph_wall_ms - sum) / tok);
+}
 
 static void *xalloc(size_t n, size_t sz, char *err, size_t errlen)
 {
@@ -231,6 +283,10 @@ qw4_state *qw4_state_new(const qw4_model *m, int n_threads, int n_ctx, char *err
             if (!s->sa[l].k || !s->sa[l].v || !s->sa[l].idxk) goto oom;
         }
     }
+    {
+        const char *pe = getenv("QW4_PHASE");
+        s->phase_on = (pe && *pe && *pe != '0') ? 1 : 0;
+    }
     return s;
 
 oom:
@@ -245,6 +301,7 @@ void qw4_state_free(qw4_state *s)
     int l;
     if (!s) return;
     m = s->m;
+    if (s->phase_on && s->ph_tokens > 0) ph_report(s);
     if (m) {
         for (l = 0; l < m->cfg.n_layer; l++) {
             free(s->gdn[l].S);
@@ -1126,6 +1183,7 @@ static int forward_hc(qw4_state *s, int token, float **logits, int head)
     const qw4_config *c = &m->cfg;
     int l, s_i;
     int n_embd = c->n_embd, hc = s->hc;
+    double tw = ph_t0(s), t;
 
     if (s->pos >= s->n_ctx) return -1;
     s->hist[s->pos] = token;
@@ -1138,22 +1196,37 @@ static int forward_hc(qw4_state *s, int token, float **logits, int head)
     for (l = 0; l < c->n_layer; l++) {
         const qw4_layer *L = &m->layers[l];
 
+        t = ph_t0(s);
         if (l == c->ple_layer) ple_apply(s, l);
+        ph_close(s, PH_PLE, t);
 
+        t = ph_t0(s);
         qw4_hc_mix(s->xn, s->inject, s->res, &L->hc_attn, n_embd, hc, c->rms_eps,
                    s->hc_scratch);
+        ph_close(s, PH_MIX, t);
+
+        t = ph_t0(s);
         if (L->is_linear) gdn_forward(s, l);
         else sa_forward(s, l);
-        qw4_hc_combine(s->res, s->proj, s->inject, n_embd, hc);
+        ph_close(s, PH_ATTN, t);
 
+        t = ph_t0(s);
+        qw4_hc_combine(s->res, s->proj, s->inject, n_embd, hc);
         qw4_hc_mix(s->xn, s->inject, s->res, &L->hc_ffn, n_embd, hc, c->rms_eps,
                    s->hc_scratch);
-        moe_forward(s, l);
         qw4_hc_combine(s->res, s->moe_out, s->inject, n_embd, hc);
+        ph_close(s, PH_MIX, t);
+
+        t = ph_t0(s);
+        moe_forward(s, l);
+        ph_close(s, PH_MOE, t);
     }
 
     qw4_hc_mix(s->xn, NULL, s->res, &m->hc_head, n_embd, hc, c->rms_eps, s->hc_scratch);
+    t = ph_t0(s);
     if (head) qw4_matvec(s->logits, &m->lm_head, s->xn);
+    ph_close(s, PH_HEAD, t);
+    if (s->phase_on) { s->ph_wall_ms += qw4_time_ms() - tw; s->ph_tokens++; }
     s->pos++;
     if (logits) *logits = head ? s->logits : NULL;
     return 0;
@@ -1168,8 +1241,10 @@ static int qw4_forward_opts(qw4_state *s, int token, float **logits, int head)
     const qw4_model *m = s->m;
     const qw4_config *c = &m->cfg;
     int l;
+    double tw, t;
 
     if (c->hc > 0) return forward_hc(s, token, logits, head);
+    tw = ph_t0(s);
 
     if (s->pos >= s->n_ctx) return -1;
     s->hist[s->pos] = token;
@@ -1179,23 +1254,38 @@ static int qw4_forward_opts(qw4_state *s, int token, float **logits, int head)
 
     for (l = 0; l < c->n_layer; l++) {
         const qw4_layer *L = &m->layers[l];
+        t = ph_t0(s);
         norm_to(s->xn, s->x, L->attn_norm, c->n_embd, c->rms_eps);
+        ph_close(s, PH_REST, t);
 
+        t = ph_t0(s);
         if (L->is_linear) gdn_forward(s, l);
         else sa_forward(s, l);
+        ph_close(s, PH_ATTN, t);
+
+        t = ph_t0(s);
         g_kern.vec_add(s->x, s->proj, c->n_embd);
-
         if (c->ngram_layer >= 0 && l == c->ngram_layer) ngram_add(s);
-
         norm_to(s->xn, s->x, L->ffn_norm, c->n_embd, c->rms_eps);
-        moe_forward(s, l);
-        g_kern.vec_add(s->x, s->moe_out, c->n_embd);
+        ph_close(s, PH_REST, t);
 
+        t = ph_t0(s);
+        moe_forward(s, l);
+        ph_close(s, PH_MOE, t);
+
+        t = ph_t0(s);
+        g_kern.vec_add(s->x, s->moe_out, c->n_embd);
         gated_residual(s, l);
+        ph_close(s, PH_REST, t);
     }
 
+    t = ph_t0(s);
     norm_to(s->xn, s->x, (const float *)m->out_norm.p, c->n_embd, c->rms_eps);
+    ph_close(s, PH_REST, t);
+    t = ph_t0(s);
     if (head) qw4_matvec(s->logits, &m->lm_head, s->xn);
+    ph_close(s, PH_HEAD, t);
+    if (s->phase_on) { s->ph_wall_ms += qw4_time_ms() - tw; s->ph_tokens++; }
     s->pos++;
     if (logits) *logits = head ? s->logits : NULL;
     return 0;
