@@ -126,3 +126,20 @@ that decision is correct and now measured, not assumed.
    and no instruction set fixes that.
 4. A real accuracy suite, because every quantisation claim in this repo is
    currently a single-prompt spot check.
+
+## Rejected: row-ahead prefetch in the dense matvec driver
+
+`mv_worker` gives each thread every *nt*-th row, so the next address a thread will
+touch is `nt` rows away. Prefetching it one row early (`qw4_prefetch_rows(m, r+nt,
+r+nt+1)` inside `mv_worker`) was measured twice, interleaved, on the head-q4
+container, 16 tokens, `--temp 0`, ctx 128, 8 threads, Ryzen 7 8840HS:
+
+| round | without | with |
+|---|---:|---:|
+| warm | 3.27 s | 9.47 s |
+| warm | 3.17 s | 9.03 s |
+
+A q4 row at 2048 columns is 1152 B = 18 cache lines, so the hint pulls a whole
+row into L1 that the thread will not read for another `nt` iterations, and it
+evicts the row being computed. Three times slower, reverted. The kernel's own
+384-512 B prefetch stays: that one is inside the row being read.
