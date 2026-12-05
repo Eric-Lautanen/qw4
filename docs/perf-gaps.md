@@ -149,3 +149,29 @@ idea is live and only the helper was wrong. Nothing was reverted in the engine
 for this reason: the driver still calls `qw4_row_dot` directly.
 
 The kernel's own 384-512 B prefetch stays: that one is inside the row being read.
+
+## Measured: the dense phase's gap is not dispatch, and not the kernel
+
+`bench` times through `qw4_matvec`, i.e. the real pooled driver, so every
+published number already contains pool dispatch and the row loop. Sweeping the
+row count at 8 threads, q4, `./build/qw4 bench --rows N --threads 8`:
+
+| rows | adapters | q4 |
+|---:|---|---|
+| 512 | 0.02 ms | 34.2 GB/s, 109.6 GFLOP/s |
+| 1024 | 0.04 ms | 33.6 GB/s, 107.5 |
+| 2048 | 0.08 ms | 34.3 GB/s, 109.6 |
+| 4096 | 0.16 ms | 33.7 GB/s, 108.0 |
+| 8192 | 0.34 ms | 30.9 GB/s, 99.0 |
+
+Flat within 2% from 512 to 4096 rows. A full dispatch at the *smallest* of those
+shapes costs 0.02 ms, so a 2048-row matvec — the model's shape — pays nothing
+measurable for being one call rather than part of a bigger one. Fusing a layer's
+dense projections into one dispatch therefore has nothing to win: the prototype
+was not built.
+
+At bench's rate, 714 MB/token of dense weights is 21 ms. The profile says that
+phase takes 89 ms. So ~68 ms, 76% of it, is work that is not a dot product at
+all — which lines up with tinsel-a's audit of ~1.13M out-of-line `qw4_expf`
+calls per token in serial silu/sigmoid loops. The next target is that elementwise
+serial work, not the matvec.
