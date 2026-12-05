@@ -59,7 +59,7 @@ consecutive runs have warmed the expert union. It does not survive ordinary disk
 activity. Anyone quoting it as "the" speed is quoting a lab condition; the
 steady-state experience on this machine is 1–2 tok/s.
 
-## 3. Three hypotheses I killed, so nobody re-runs them
+## 3. Three structural hypotheses I killed, so nobody re-runs them
 
 Each of these was mine, each looked plausible, each is false.
 
@@ -80,51 +80,98 @@ warm against 39.3 GB/s for the same bytes contiguous**, a 0.92x penalty, i.e.
 none. Scatter is free on this machine. That removes layout and expert-major
 reordering as decode levers.
 
-## 4. What is left
+## 4. There is no serial third — the kernels themselves only scale 4.4x
 
-The engine moves 8.1 GB/s where the kernels do 26 and memory does 48, and none of
-the three structural explanations survive. What remains is the serial fraction:
+This section originally claimed a ~1/3 serial fraction, inferred from decode
+scaling 4.6x from 8 threads. That inference was wrong, and the correction is
+worth recording because it changes the target.
 
-Thread scaling on the real model is 1.10 / 1.50 / 2.99 / 5.07 tok/s at
-1 / 2 / 4 / 8 threads — **4.6x from 8x**. Amdahl puts the serial fraction near a
-third, and a third of 198 ms is ~66 ms/token spent outside parallel work. Single
-thread moves 1.76 GB/s against a ~3.4 GB/s single-thread kernel rate, so the gap
-exists at 1 thread too and widens with width.
+Measured thread scaling, same binary, same box, q4:
 
-I could not localise it from outside the engine, and localising it needs a timer
-inside `model.c` — which is not my file. The candidates worth timing, in
-descending order of suspicion:
+| working set | 1T | 2T | 4T | 8T | scaling |
+|---|---:|---:|---:|---:|---:|
+| L3-resident, 6.5 MB | 27.2 | 45.3 | 89.3 | 120.9 GFLOP/s | **4.44x** |
+| DRAM, 42 MB | 26.9 | 34.6 | 50.4 | 92.6 GFLOP/s | **3.44x** |
+| decode | 1.10 | 1.50 | 2.99 | 5.07 tok/s | **4.61x** |
 
-1. the 254 MB output head (buffy's 22 ms is suspiciously close to the
-   *single-threaded* time for 254 MB, which would make it serial);
-2. sampling over 248320 logits (top-k sort + softmax, once per token);
-3. the per-layer residual/mix/silu elementwise work, 40 layers of it.
+Decode scales *better* than the kernels it is made of. There is no parallel-work
+deficit to find; 4.6x is what these kernels do on this CPU (4× Zen 4 + 4× Zen4c
+sharing one 16 MB L3). Amdahl applied across the decode and memory curves was
+comparing regimes that are not comparable, which is exactly the error kepler
+called out.
 
-## 5. What this changes about the plan
+Note what this does *not* say. Decode is at 31% of the kernel rate at 8 threads
+and 21% at 1 thread, so the ~3x gap from §2 is real and is paid at every width.
+It is simply not a *scaling* deficit — it is a constant cost per token, and
+naming it needs the per-phase timer, not a scaling argument. The two readings are
+consistent: same efficiency at 1T and 8T, therefore nothing to gain from
+parallelism, therefore look at the work between kernels.
+
+The output head is also exonerated, since it was the leading suspect: `bench
+--rows 248320` gives 12.37 ms for 318 MB q4 = 25.7 GB/s, and the real 545 MB Q8
+head at 22 ms is 24.8 GB/s against a 34.8 GB/s q8 bench, i.e. 71%. One big
+contiguous matvec is efficient. Nothing to recover there.
+
+## 5. The kernel is issue-bound on dequantisation, not on latency or memory
+
+`qw4_dot_q4_avx512` (`kernels_x86_64.S:544-586`) spends **15 vector ops per 32
+elements and only two of them are FMA**: broadcast scale, `vpmovzxbd`, two masks
+and a shift to split nibbles, two bias subs, two int→float converts, two scale
+multiplies, two loads of `x`, two `vfmadd231ps`. **Eleven of the fifteen are
+pure dequantisation.** At ~3.5 vector ops/cycle that is ~6.5 cycles per 32
+elements, which is exactly the measured 32.5 GFLOP/s — 8.2 FLOP/cycle against a
+~64 FLOP/cycle peak.
+
+My hypothesis was that this was latency: both FMAs accumulate into one `zmm0`, so
+with a 4-cycle FMA latency the loop should have an 8-cycle chain, and a
+4-accumulator unroll should fix it. Built it and measured: **one accumulator
+32.5 GFLOP/s, four accumulators 33.4, a 1.03x gain.** Not latency-bound.
+Throughput-bound on instruction count, which an unroll cannot help.
+
+(That probe first reported 0.38x for four accumulators because I wrote
+`__m512 acc[4]` and the compiler spilled the array. Rewritten with explicit
+registers it is 1.03x. A 0.38x result would have been a confident, wrong
+conclusion.)
+
+This is the measured case for VNNI, and it is stronger than the published one:
+`vpdpbusd` collapses the ~11 dequant ops to one or two instructions per block,
+and 11/15 of the loop is the thing being removed. It requires int8 activations
+(the per-block `q8_K` quantisation), which costs one pass over `x` per matvec,
+amortised over all rows.
+
+The scope has to stay honest, though. This is a **compute**-path win. At 8 threads
+warm decode is memory-shaped (8.1 GB/s against a 26 GB/s kernel), so VNNI still
+does not move warm decode. It moves prefill and it moves 1-thread decode — and
+1-thread decode is exactly the speculation-verify case.
+
+## 6. What this changes about the plan
 
 `docs/perf-gaps.md` ranks VNNI first and predicts "the 2–3x should land on warm
-decode as well as prefill." On this evidence it will not. Warm decode runs at 31%
-of the *existing* kernel rate, so the kernel is not the binding constraint; VNNI
-raises a ceiling we are not touching. VNNI remains right for **prefill**, which is
-compute-bound and batched.
+decode as well as prefill." On this evidence it will not: warm decode runs at 31%
+of the *existing* kernel rate, so the kernel is not the binding constraint there.
+But the same evidence raises VNNI's value on the two paths where the kernel *is*
+the constraint — prefill and 1-thread verify — and gives it a measured mechanism
+(§5) instead of a citation.
 
 Ranked by what the ceilings say is reachable:
 
-1. **Find and remove the serial third.** ~66 ms/token, needs only a timer and
-   whoever owns `model.c`. No new kernels, no format change. This is the cheapest
-   large win and it is currently invisible.
+1. **VNNI int8 dots, for prefill and 1-thread verify.** 11 of 15 ops in the q4
+   loop are dequantisation that `vpdpbusd` removes. Needs int8 activations and a
+   repacked layout, plus the scalar twin R2 requires.
 2. **Bytes per token, for the cold case.** Cold decode is disk-bound at
-   0.57–1.1 GB/s and nothing in the instruction set touches it. Only a smaller
-   slab (3-bit experts) or a faster disk moves that number. This is the difference
-   between 0.85 tok/s and something usable when the model does not fit.
-3. **VNNI + tiled GEMM, for prefill.** Compute-bound, batched, and the published
-   1.7–3.2x is on prompt processing. Keep it, rank it third.
+   1.38 GB/s of achievable read and nothing in the instruction set touches it.
+   Only a smaller slab (3-bit experts ≈ 2.3 tok/s, 2-bit ≈ 3.4) moves that number.
+3. **Per-phase scaling, to find which phase scales below 4.4x.** Not a "serial
+   third" — that claim is withdrawn (§4) — but any phase that scales worse than
+   the kernels do is still a real target, and only a timer inside `model.c` can
+   say which. kepler owns that measurement.
 
-The integrated GPU stays where it is: `perf-gaps.md` measured it as a 6x loss and
-the reason (APU shares DRAM, and the model is disk-bound when it spills) is not
-something a better kernel fixes.
+Explicitly *not* worth doing, each measured: pinning the dense set (loses),
+a bigger expert arena (loses), row-ahead prefetch in the dense driver (3x loss),
+large buffered reads for cold data (2.3x worse than the existing prefetch), and
+the integrated GPU (6x loss, and the APU shares the same DRAM).
 
-## 6. The cold path is already at the disk's limit
+## 7. The cold path is already at the disk's limit
 
 Two more of my hypotheses died here, and the result is that there is nothing to
 win on the I/O side.
@@ -163,7 +210,7 @@ populated the same region, so the "cold" read was a cache hit. Recording it
 because it is the exact failure this document exists to prevent — a number is
 only a measurement if the state it was taken in is the state you claim.
 
-## 7. What that leaves for the cold path
+## 8. What that leaves for the cold path
 
 Cold decode cannot exceed ~1.8 tok/s with 4-bit experts on this drive, whatever
 the CPU does. Moving that number requires fewer bytes per token:
