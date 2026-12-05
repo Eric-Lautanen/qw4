@@ -196,3 +196,18 @@ context on the caller thread whether the pages are resident or not. The earlier
 all-at-once variant measured the same sign (5.27 → 4.22 tok/s). Only revisit if
 a cheaper issue path exists (e.g. one call per layer for all eight slabs is
 still 24 ranges — the per-page walk is the cost, not the call count).
+
+## Measured spike: naive VNNI (per-block reduction) is slower than dequant+FMA
+
+Item 1 above needs the repacked layout, and a scratch probe (intrinsics,
+single thread, 2048×2048 q8, this 8840HS) shows why the naive form is not a
+shortcut: a per-32-block `vpdpbusd` with a horizontal reduction per block ran
+12.3–13.3 Gelem/s against `qw4_dot_q8_avx512`'s 14.2–15.7 Gelem/s, in both
+GEMV and 64-token GEMM shapes (first attempt measured 1.3× by accident — a
+128-bit load processed half of each block; corrected numbers above). The
+reduction and scale handling per 32 values eat the instruction's advantage.
+llama's published gains come from the 16×4 repacked windows that avoid the
+reduction entirely, and their decode measurement is neutral — consistent with
+warm decode here now running at the memory rate (25.6 GB/s aggregate). VNNI
+remains a prefill-GEMM project (repack + tiling + activation quantisation,
+with the quality gate that implies), not a decode kernel swap.
