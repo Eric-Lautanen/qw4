@@ -764,21 +764,33 @@ static int find_tensor(const char *name)
     return -1;
 }
 
-/* --ple-q4 / --down-q4 / --head-q4 / --gdn-q4 trade accuracy for bytes; all are
- * off by default so the reference conversion stays byte-for-byte what it always
- * was. The last two target tensors read on every token, so they move decode
- * rather than file size: output.weight is 545 MB of q8 and the 30 GDN layers add
- * 276 MB of qk/v/z. */
+/* --ple-q4 / --down-q4 / --head-q4 / --gdn-q4 / --hc-q8 / --hc-q4 trade
+ * accuracy for bytes; all are off by default so the reference conversion
+ * stays byte-for-byte what it always was. The last three target tensors
+ * read on every token, so they move decode rather than file size:
+ * output.weight is 545 MB of q8, the 30 GDN layers add 276 MB of qk/v/z,
+ * and the hyper-connection matrices are 1.31 GB of f32 per token (measured
+ * with QW4_PHASE=1: 39% of all bytes a token moves). */
 static int g_ple_q4;
 static int g_down_q4;
 static int g_head_q4;
 static int g_gdn_q4;
+static int g_hc_q8;
+static int g_hc_q4;
 
 static int dst_dtype(uint32_t src, int ple_table, const char *name)
 {
     int is_down = name && strstr(name, "ffn_down_exps") != NULL;
     int is_head = name && strstr(name, "output.weight") != NULL;
     int is_gdn  = name && strstr(name, ".gdn.") != NULL;
+    /* hyper-connection projections only: the *_norm vectors beside them are
+     * read back as float* by the engine and must stay f32 */
+    int is_hc   = name && (strstr(name, "hc_attn_up") != NULL ||
+                           strstr(name, "hc_attn_down_inject") != NULL ||
+                           strstr(name, "hc_ffn_up") != NULL ||
+                           strstr(name, "hc_ffn_down_inject") != NULL ||
+                           strstr(name, "output_hc_up") != NULL ||
+                           strstr(name, "output_hc_down") != NULL);
     switch (src) {
     case GT_Q4_K: case GT_Q5_K: case GT_Q4_0: case GT_IQ4_NL:
         return QT_Q4;
@@ -795,6 +807,8 @@ static int dst_dtype(uint32_t src, int ple_table, const char *name)
          * 28 GB to the file, q8 is 1.125 bytes per value, q4 is 0.625. */
         if (ple_table) return g_ple_q4 ? QT_Q4 : QT_Q8;
         if (is_head && g_head_q4) return QT_Q4;
+        if (is_hc && g_hc_q4) return QT_Q4;
+        if (is_hc && g_hc_q8) return QT_Q8;
         /* Not f16: the container carries it, but qw4_row_dot has no asm kernel
          * for it and falls back to a scalar per-element loop, which is slower
          * than reading twice as many bytes of q4 or f32. */
@@ -1197,13 +1211,15 @@ int main(int argc, char **argv)
     if (argc < 2) {
         printf("usage: qw4-gguf2qw4 --list|--check <file.gguf>\n"
                "       qw4-gguf2qw4 <in.gguf> <out.qw4> [--ple] [--ple-q4] [--down-q4]\n"
-               "                                    [--head-q4] [--gdn-q4]\n"
+               "                                    [--head-q4] [--gdn-q4] [--hc-q8|--hc-q4]\n"
                "\n"
                "  --ple       carry the PLE table (without it the model runs, minus the branch)\n"
                "  --ple-q4    PLE table at q4 (0.625 B/value) instead of q8 (1.125)\n"
                "  --down-q4   expert down projections at q4 instead of q8 (~25%% fewer expert bytes)\n"
                "  --head-q4   output projection at q4 (545 MB -> 273 MB, read every token)\n"
-               "  --gdn-q4    GDN qk/v/z at q4 (276 MB -> 138 MB, read every token)\n");
+               "  --gdn-q4    GDN qk/v/z at q4 (276 MB -> 138 MB, read every token)\n"
+               "  --hc-q8     hyper-connection matrices at q8 (1.31 GB -> 0.37 GB read per token)\n"
+               "  --hc-q4     hyper-connection matrices at q4 (1.31 GB -> 0.20 GB read per token)\n");
         return 2;
     }
     for (i = 2; i < argc; i++) {
@@ -1212,6 +1228,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--down-q4")) g_down_q4 = 1;
         else if (!strcmp(argv[i], "--head-q4")) g_head_q4 = 1;
         else if (!strcmp(argv[i], "--gdn-q4")) g_gdn_q4 = 1;
+        else if (!strcmp(argv[i], "--hc-q8")) g_hc_q8 = 1;
+        else if (!strcmp(argv[i], "--hc-q4")) g_hc_q4 = 1;
     }
 
     if (!strcmp(argv[1], "--list")) list = 1;

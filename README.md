@@ -80,11 +80,21 @@ warming its own file first so a new file's first touch is not part of the number
   760 to 600 MiB.
 - **The output head at q4** is 545 → 303 MB that every token reads, worth +12–15%
   in the thrashed state for 0.7% less file.
-- **What is left is small.** The slim container is 32.6 GB of q4, 400 MB of q8
-  (`gdn.qk/v/z` and a few others) and 1.46 GB of f32. Taking all of that to q4
-  would move ~0.9 GB — 2.5% — so the container is at its floor for the types it
-  has. Going lower means a **3-bit slab type**, which is a new kernel in four ISA
-  tiers plus its scalar twin (R2), not a converter flag.
+- **The hyper-connection matrices are the largest single traffic item, and
+  they are still f32 by default**: 1.31 GB read every token, 39% of the
+  3.37 GB a token moves (see `QW4_PHASE=1` below). `--hc-q8` requantises
+  them to 0.37 GB/token (file 34.7 → 33.8 GB): the mix phase drops
+  40 → 24 ms/token warm and a 138-token prefill drops 35.8 → 30.6 s (−15%,
+  interleaved, identical input tokens), while warm decode on a short prompt
+  is unchanged within noise (5.48 vs 5.54 tok/s — MoE page-fault variance
+  masks it). `--hc-q4` (0.20 GB/token) is implemented but unconverted and
+  unmeasured. Spot checks only: identical output on `2+2=`, divergence
+  after a few tokens on counting and code prompts.
+- **After that, what is left is small.** The slim container is 32.6 GB of q4,
+  400 MB of q8 (`gdn.qk/v/z` and a few others) and 1.46 GB of f32, of which
+  the hyper-connections are 1.31 GB. Going below the slab types it has means
+  a **3-bit slab type**, which is a new kernel in four ISA tiers plus its
+  scalar twin (R2), not a converter flag.
 - **f16 is a trap.** The container carries `QT_F16`, but `qw4_row_dot` has no asm
   kernel for it and falls back to a scalar per-element loop, so halving the bytes
   makes those tensors slower.
