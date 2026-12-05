@@ -124,6 +124,62 @@ The integrated GPU stays where it is: `perf-gaps.md` measured it as a 6x loss an
 the reason (APU shares DRAM, and the model is disk-bound when it spills) is not
 something a better kernel fixes.
 
+## 6. The cold path is already at the disk's limit
+
+Two more of my hypotheses died here, and the result is that there is nothing to
+win on the I/O side.
+
+**"The expert arena lost because `qw4_fd_open` is buffered, so the arena and the
+page cache hold two copies."** Plausible — `src/sys.c:299` opens with
+`FILE_FLAG_OVERLAPPED` and no `FILE_FLAG_NO_BUFFERING`, so every slab read does
+populate the pages the mapping uses. But opening a second handle with
+`FILE_FLAG_NO_BUFFERING` did **not** keep the region out of the cache: the mapped
+read after an unbuffered 512 MB read still ran at 41.6 GB/s. Windows keeps the
+file's pages resident for the active mapped view regardless. The arena's loss has
+to be explained another way, and `NO_BUFFERING` is not the fix.
+
+**"Large buffered reads beat page faults for warming cold data."** False, and it
+was my best idea. Verified cold first (an untouched region read at 0.90 GB/s, so
+the comparison was real), 512 MB each, end to end:
+
+| method | warming call | read after | total | effective |
+|---|---:|---:|---:|---:|
+| page faults (mapped read, no warming) | — | 595 ms | **595 ms** | 0.90 GB/s |
+| `PrefetchVirtualMemory` (current path) | 348 ms | 41 ms | **389 ms** | 1.38 GB/s |
+| one buffered `ReadFile` into scratch | 852 ms | 43 ms | 895 ms | 0.60 GB/s |
+
+`qw4_prefetch_mem` is already the right mechanism and 1.5x better than letting
+the fault handler do it. A large buffered read is **2.3x worse** — it pays a full
+copy to user memory and still has to populate the same pages. Nothing to change.
+
+The number that matters is the 1.38 GB/s ceiling. At 777 MB of cold expert reads
+per token that is 563 ms/token, i.e. **1.8 tok/s**, and measured cold decode is
+0.85–1.8. The cold path is at 80–100% of what the drive can deliver. There is no
+headroom left in I/O.
+
+An earlier version of this probe reported a buffered read of 3.01 GB/s and I
+nearly wrote it up as a 4.3x win. It was wrong: the baseline read had already
+populated the same region, so the "cold" read was a cache hit. Recording it
+because it is the exact failure this document exists to prevent — a number is
+only a measurement if the state it was taken in is the state you claim.
+
+## 7. What that leaves for the cold path
+
+Cold decode cannot exceed ~1.8 tok/s with 4-bit experts on this drive, whatever
+the CPU does. Moving that number requires fewer bytes per token:
+
+| expert width | per-token expert bytes | cold ceiling |
+|---|---:|---:|
+| 4-bit (now) | 777 MB | 1.8 tok/s |
+| 3-bit | ~600 MB | 2.3 tok/s |
+| 2-bit | ~400 MB | 3.4 tok/s |
+
+And the warm number needs residency, which needs the model to fit, which it
+cannot: the streaming set is 21.2 GB of experts plus a 21.5 GB PLE table against
+15.6 GB of RAM. So the honest framing of the headline is: **5 tok/s is a
+short-burst number on a warm cache; the sustained number on this machine is
+1–2 tok/s, and no kernel change moves it.**
+
 ## Reproducing the probe
 
 The scatter/mapping probe was a ~90-line C file in `build/scratch/`, linked
