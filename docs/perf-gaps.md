@@ -175,3 +175,24 @@ phase takes 89 ms. So ~68 ms, 76% of it, is work that is not a dot product at
 all — which lines up with tinsel-a's audit of ~1.13M out-of-line `qw4_expf`
 calls per token in serial silu/sigmoid loops. The next target is that elementwise
 serial work, not the matvec.
+
+## Rejected: rolling slab prefetch in the decode MoE path
+
+Prefetching expert i+1's three slabs (`qw4_prefetch_rows`, i.e.
+`PrefetchVirtualMemory`) while computing expert i, so slab fault latency
+overlaps the previous expert's compute. Env-gated experiment, reverted after
+measurement. Slim container, France prompt, 16 tokens, ctx 128, 8 threads,
+blocked partitioning + gate/up fusion on both sides, moe phase by
+`QW4_PHASE=1`:
+
+| regime | off | rolling (1 ahead) |
+|---|---:|---:|
+| warm moe ms/token | 44.0, 44.1 | 82.8, 82.9 |
+| cold-evicted moe ms/token | 268.5 | 227.0 |
+
+Cold it helps (−12%: faults overlap compute), warm it nearly doubles the moe
+phase: ~960 `PrefetchVirtualMemory` calls per token walk ~190k pages in kernel
+context on the caller thread whether the pages are resident or not. The earlier
+all-at-once variant measured the same sign (5.27 → 4.22 tok/s). Only revisit if
+a cheaper issue path exists (e.g. one call per layer for all eight slabs is
+still 24 ranges — the per-page walk is the cost, not the call count).
