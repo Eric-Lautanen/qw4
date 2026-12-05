@@ -244,6 +244,37 @@ float qw4_row_dot(const float *x, const qw4_mat *m, int row)
 /* ------------------------------------------------------------------ */
 /* parallel matvec                                                     */
 /* ------------------------------------------------------------------ */
+/* Row partitioning: blocked by default, QW4_PART=strided keeps the old
+ * assignment for A/B. Strided gives every thread every nt-th row, so on a
+ * cold expert slab all eight threads touch the same pages interleaved and
+ * each core's address stream jumps by nt rows (~9 KB at 2048 cols) between
+ * rows. Blocked gives each thread one contiguous run: sequential addresses
+ * a hardware streamer can lock onto, and disjoint pages per thread. Rows
+ * cost the same, so contiguous blocks balance as well as striding does.
+ * Measured (slim, France prompt): bench --rows 65536 q4 29.4 -> 37.3 GB/s,
+ * warm decode 5.50 -> 7.7 tok/s with every phase faster (moe 83 -> 51 ms),
+ * cold-evicted decode 1.54 -> 2.75 tok/s. Scheduling only -- the same row
+ * dots in a different assignment, no arithmetic changes. */
+static int part_blocked(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("QW4_PART");
+        v = !(e && !strcmp(e, "strided"));
+    }
+    return v;
+}
+
+static void blocked_range(int row0, int rows, int nt, int t, int *r0, int *r1)
+{
+    int chunk = nt > 0 ? (rows + nt - 1) / nt : rows;
+    int a = row0 + t * chunk;
+    int b = a + chunk < row0 + rows ? a + chunk : row0 + rows;
+    if (a > row0 + rows) a = row0 + rows;
+    *r0 = a;
+    *r1 = b > a ? b : a;
+}
+
 typedef struct {
     float *out;
     const qw4_mat *m;
@@ -254,8 +285,15 @@ typedef struct {
 static void mv_worker(void *ctx, int t)
 {
     mv_task *mv = (mv_task *)ctx;
-    int r;
-    for (r = mv->row0 + t; r < mv->row0 + mv->rows; r += qw4_pool_threads())
+    int r, nt = qw4_pool_threads();
+    if (part_blocked()) {
+        int r0, r1;
+        blocked_range(mv->row0, mv->rows, nt, t, &r0, &r1);
+        for (r = r0; r < r1; r++)
+            mv->out[r - mv->row0] = qw4_row_dot(mv->x, mv->m, r);
+        return;
+    }
+    for (r = mv->row0 + t; r < mv->row0 + mv->rows; r += nt)
         mv->out[r - mv->row0] = qw4_row_dot(mv->x, mv->m, r);
 }
 
@@ -310,6 +348,15 @@ static void mmv_worker(void *ctx, int t)
 {
     mmv_task *mv = (mmv_task *)ctx;
     int r, i, nt = qw4_pool_threads();
+    if (part_blocked()) {
+        int r0, r1;
+        blocked_range(mv->row0, mv->rows, nt, t, &r0, &r1);
+        for (r = r0; r < r1; r++)
+            for (i = 0; i < mv->n; i++)
+                mv->out[(size_t)i * mv->out_stride + (size_t)(r - mv->row0)] =
+                    qw4_row_dot(mv->x + (size_t)i * mv->x_stride, mv->m, r);
+        return;
+    }
     for (r = mv->row0 + t; r < mv->row0 + mv->rows; r += nt)
         for (i = 0; i < mv->n; i++)
             mv->out[(size_t)i * mv->out_stride + (size_t)(r - mv->row0)] =
