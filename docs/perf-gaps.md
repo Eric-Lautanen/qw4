@@ -139,7 +139,13 @@ container, 16 tokens, `--temp 0`, ctx 128, 8 threads, Ryzen 7 8840HS:
 | warm | 3.27 s | 9.47 s |
 | warm | 3.17 s | 9.03 s |
 
-A q4 row at 2048 columns is 1152 B = 18 cache lines, so the hint pulls a whole
-row into L1 that the thread will not read for another `nt` iterations, and it
-evicts the row being computed. Three times slower, reverted. The kernel's own
-384-512 B prefetch stays: that one is inside the row being read.
+**Cause, corrected by tinsel-a:** `qw4_prefetch_rows` does not emit a prefetch
+instruction, it calls `qw4_prefetch_mem`, which is an OS call
+(`PrefetchVirtualMemory` / `madvise`). The measurement was therefore one system
+call per row, ~10k of them per token, not a cache-line effect. The same
+hypothesis tested with `prefetcht0` per line in an in-process scratch probe was
+a 5-9% **win** on resident streaming (0.91-0.95x time at 65536x2048), so the
+idea is live and only the helper was wrong. Nothing was reverted in the engine
+for this reason: the driver still calls `qw4_row_dot` directly.
+
+The kernel's own 384-512 B prefetch stays: that one is inside the row being read.
