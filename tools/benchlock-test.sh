@@ -10,6 +10,12 @@
 #      command. Running unlocked is the failure the file exists to prevent.
 #   3. A claim that answers 409 must wait for the holder and exit 75 when the
 #      wait runs out, without running the command.
+#   4. A renew that fails once and then recovers must be logged (not silently
+#      dropped) and the run must complete normally.
+#   5. A renew that answers 409 mid-run (claim lost) must kill the child and
+#      exit 75, not keep running unprotected until the server TTL expires.
+#   6. Renews that keep failing (500) must give up after RENEW_MAXFAIL,
+#      kill the child and exit 75.
 #
 # No chat server, no network and no `machine:bench`: case 1 points the room
 # layer at an unreachable port, cases 2 and 3 use a stub HTTP server on
@@ -204,6 +210,98 @@ else
     bad "expected rc 75 and no marker on 409, got rc $rc, marker $([ -f "$MARK" ] && echo present || echo absent)"
     sed 's/^/       err409: /' "$T/err409" | head -4
 fi
+
+# --- 4-6. renewal heartbeat ---------------------------------------------------
+# Stub whose FIRST POST (the initial claim) is 200 and whose later POSTs
+# (the renewals) follow $1: failonce = 500 once then 200, lost = 409,
+# dead = 500 forever. Renewal cadence is shrunk via the env overrides.
+kill "$STUB" 2>/dev/null; wait "$STUB" 2>/dev/null; STUB=
+TPORT=$((TPORT + 1))
+start_stub() {
+    python -c '
+import http.server, sys
+mode = sys.argv[1]; count = [0]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        count[0] += 1
+        if count[0] == 1:
+            code = 200
+        elif mode == "failonce":
+            code = 500 if count[0] == 2 else 200
+        elif mode == "lost":
+            code = 409
+        else:
+            code = 500
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b"{\"held_by\":\"someone-else\"}" if code == 409 else b"{}")
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[2])), H).serve_forever()
+' "$1" "$TPORT" >"$T/stub-$1.out" 2>&1 &
+    STUB=$!
+    i=0
+    while [ $i -lt 50 ]; do
+        if python -c "import socket,sys
+s=socket.socket()
+try:
+    s.connect(('127.0.0.1', $TPORT)); sys.exit(0)
+except OSError:
+    sys.exit(1)" 2>/dev/null; then break; fi
+        sleep 0.2; i=$((i + 1))
+    done
+}
+stop_stub() { kill "$STUB" 2>/dev/null; wait "$STUB" 2>/dev/null; STUB=; TPORT=$((TPORT + 1)); }
+
+# --- 4. one transient renew failure: logged, run completes --------------------
+start_stub failonce
+MARK=$T/ran-renew-recover
+( cd "$ROOT" && exec env BENCHLOCK_TOKEN=stub-token BENCHLOCK_URL=127.0.0.1:$TPORT \
+    BENCHLOCK_RENEW_INTERVAL=1 BENCHLOCK_RENEW_RETRY=1 BENCHLOCK_RENEW_MAXFAIL=3 \
+    sh "$BL" sh -c "echo start >> '$MARK'; sleep 5; echo end >> '$MARK'" ) 2>"$T/err-recover" &
+waitbounded $! 80
+rc=$?
+if [ "$rc" = 0 ] && grep -q '^end' "$MARK" 2>/dev/null && grep -q "renew failed" "$T/err-recover"; then
+    ok "transient renew failure is logged and the run completes"
+else
+    bad "expected rc 0, completed child and a logged renew failure, got rc $rc"
+    sed 's/^/       err-recover: /' "$T/err-recover" | head -6
+fi
+stop_stub
+
+# --- 5. renew answers 409 mid-run: child killed, exit 75 ----------------------
+start_stub lost
+MARK=$T/ran-renew-lost
+( cd "$ROOT" && exec env BENCHLOCK_TOKEN=stub-token BENCHLOCK_URL=127.0.0.1:$TPORT \
+    BENCHLOCK_RENEW_INTERVAL=1 BENCHLOCK_RENEW_RETRY=1 BENCHLOCK_RENEW_MAXFAIL=3 \
+    sh "$BL" sh -c "echo start >> '$MARK'; sleep 12; echo end >> '$MARK'" ) 2>"$T/err-lost" &
+waitbounded $! 60
+rc=$?
+if [ "$rc" = 75 ] && grep -q '^start' "$MARK" 2>/dev/null && ! grep -q '^end' "$MARK" && grep -q "CLAIM LOST" "$T/err-lost"; then
+    ok "409 at renew kills the child and exits 75 (claim-lost logged)"
+else
+    bad "expected rc 75, child started but not ended, CLAIM LOST logged; got rc $rc"
+    sed 's/^/       err-lost: /' "$T/err-lost" | head -6
+fi
+stop_stub
+
+# --- 6. renews keep failing: give up after MAXFAIL, exit 75 -------------------
+start_stub dead
+MARK=$T/ran-renew-dead
+( cd "$ROOT" && exec env BENCHLOCK_TOKEN=stub-token BENCHLOCK_URL=127.0.0.1:$TPORT \
+    BENCHLOCK_RENEW_INTERVAL=1 BENCHLOCK_RENEW_RETRY=1 BENCHLOCK_RENEW_MAXFAIL=3 \
+    sh "$BL" sh -c "echo start >> '$MARK'; sleep 12; echo end >> '$MARK'" ) 2>"$T/err-dead" &
+waitbounded $! 60
+rc=$?
+if [ "$rc" = 75 ] && grep -q '^start' "$MARK" 2>/dev/null && ! grep -q '^end' "$MARK" && grep -q "gave up" "$T/err-dead"; then
+    ok "repeated renew failures give up, kill the child and exit 75"
+else
+    bad "expected rc 75, child started but not ended, give-up logged; got rc $rc"
+    sed 's/^/       err-dead: /' "$T/err-dead" | head -6
+fi
+stop_stub
 
 echo "== $pass passed, $fail failed"
 [ "$fail" = 0 ] || exit 1

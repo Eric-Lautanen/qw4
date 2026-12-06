@@ -42,6 +42,18 @@ ROOM=${BENCHLOCK_ROOM:-qwen4}
 KEY=${BENCHLOCK_KEY:-machine:bench}
 WAIT=${BENCHLOCK_WAIT:-3600}
 TTL=${BENCHLOCK_TTL:-1800}
+# Claim renewal heartbeat (only started when the room claim succeeded).
+# RENEW_INTERVAL between renewals (claim TTL is 1800s, so 300 leaves room
+# for retries); on a transient failure (rc 2/3: server unreachable or an
+# unexpected HTTP answer) retry every RENEW_RETRY, and after
+# RENEW_MAXFAIL consecutive failures give up: kill the child and exit 75
+# rather than keep running on a claim that is about to expire server-side
+# while another agent becomes free to start. A 409 at renew time means the
+# claim is already someone else's: same kill, immediately. The two knobs
+# are env-overridable so benchlock-test.sh can exercise this in seconds.
+RENEW_INTERVAL=${BENCHLOCK_RENEW_INTERVAL:-300}
+RENEW_RETRY=${BENCHLOCK_RENEW_RETRY:-60}
+RENEW_MAXFAIL=${BENCHLOCK_RENEW_MAXFAIL:-8}
 # An owner-less lock directory is only abandoned once it is this old. Instant
 # stealing raced the mkdir-to-owner-write window, so two wrappers starting
 # together each removed the other's directory and both held the lock.
@@ -200,11 +212,12 @@ case "$1" in
     deadline=$(( $(now) + WAIT ))
     said=0
     fail=0
+    room_ok=0
         while :; do
         room_claim "$note"
         rc=$?
         case $rc in
-        0)  echo "benchlock: room claim ok ($KEY)" >&2; break ;;
+        0)  room_ok=1; echo "benchlock: room claim ok ($KEY)" >&2; break ;;
         2)  if [ -n "$BENCHLOCK_TOKEN" ]; then
                 # A token is set but no claim came back: expired token, wrong
                 # room, or server down. The local lock still works on this
@@ -242,18 +255,86 @@ case "$1" in
         sleep 3
     done
 
-    # Keep the claim alive if the command outlives the server's 30 minute claim
-    # TTL. Its output is discarded inside the subshell: a lingering sleep that
-    # inherited our stdout would keep the caller's pipe open after we exit.
-    ( while :; do sleep 300 & wait $!; room_claim "renew: $note" || exit 0; done ) >/dev/null 2>&1 &
-    beat=$!
-    trap 'kill $beat 2>/dev/null; local_release' EXIT INT TERM HUP
+    # Keep the claim alive if the command outlives the server's 30 minute
+    # claim TTL. Only started when the room claim actually succeeded: the
+    # old loop ran (and died silently) even in local-only mode.
+    #
+    # The old loop was fatal in a quieter way: `( ... room_claim || exit 0 )
+    # >/dev/null 2>&1` discarded every failure. One transient renew error
+    # (server blip, rc 2/3) or a lost claim (409) killed the heartbeat, the
+    # claim expired 30 minutes later mid-run, and the room went back to
+    # looking free while the command kept running unprotected.
+    #
+    # Now: the child runs in the background under `wait` so the heartbeat
+    # can kill it; heartbeat failures are appended to $beat_log (fd 3; the
+    # subshell's stdout/stderr stay /dev/null so a lingering sleep cannot
+    # hold the caller's pipe open after we exit) and replayed to stderr by
+    # the wrapper when the child ends. 409, or RENEW_MAXFAIL consecutive
+    # transient failures, kills the child and the wrapper exits 75.
+    # Note: kill reaches the direct child; a command that spawns its own
+    # grandchildren (sh script -> qw4) should trap TERM itself.
+    beat=
+    child=
+    beat_log="$ROOT/build/.benchlock-renew.log"
+    trap 'kill $beat $child 2>/dev/null; local_release' EXIT INT TERM HUP
+
+    if [ "$room_ok" = 1 ]; then
+        : > "$beat_log" 2>/dev/null || {
+            echo "benchlock: cannot write renew log $beat_log; refusing to run without a working heartbeat" >&2
+            local_release
+            trap - EXIT INT TERM HUP
+            exit 75
+        }
+    fi
 
     echo "benchlock: running: $note" >&2
-    "$@"
+    "$@" &
+    child=$!
+
+    if [ "$room_ok" = 1 ]; then
+        (
+            fails=0
+            while :; do
+                sleep "$RENEW_INTERVAL" & wait $!
+                room_claim "renew: $note"
+                rc=$?
+                case $rc in
+                0)  fails=0 ;;
+                1)  echo "benchlock: CLAIM LOST mid-run: renew answered 409 (held by $HOLDER) at $(date '+%H:%M:%S'); killing child so this window is not silently contended" >&3
+                    kill $child 2>/dev/null
+                    exit 1 ;;
+                *)  fails=$((fails + 1))
+                    echo "benchlock: claim renew failed rc=$rc CODE=$CODE at $(date '+%H:%M:%S') ($fails/$RENEW_MAXFAIL)" >&3
+                    if [ $fails -ge $RENEW_MAXFAIL ]; then
+                        echo "benchlock: claim renew gave up after $fails consecutive failures; killing child rather than running on towards the server TTL expiry" >&3
+                        kill $child 2>/dev/null
+                        exit 1
+                    fi
+                    sleep "$RENEW_RETRY" & wait $! ;;
+                esac
+            done
+        ) 3>>"$beat_log" >/dev/null 2>&1 &
+        beat=$!
+    fi
+
+    wait $child
     rc=$?
-    kill $beat 2>/dev/null
+
+    lost=0
+    if [ "$room_ok" = 1 ]; then
+        # The fatal markers are written to the log BEFORE the heartbeat
+        # kills the child, so this cannot race the kill.
+        grep -q "killing child" "$beat_log" 2>/dev/null && lost=1
+        [ -s "$beat_log" ] && cat "$beat_log" >&2
+        kill $beat 2>/dev/null
+        rm -f "$beat_log"
+    fi
     local_release
+    if [ "$lost" = 1 ]; then
+        echo "benchlock: room claim lost during run; command exit $rc is not trustworthy, exiting 75" >&2
+        trap - EXIT INT TERM HUP
+        exit 75
+    fi
     room_release
     trap - EXIT INT TERM HUP
     echo "benchlock: released (command exit $rc)" >&2
