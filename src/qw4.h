@@ -410,6 +410,10 @@ void  qw4_prefetch_mem(const void *p, size_t n);
 /* Start the read for rows [row0,row1) of a mat ahead of the matvec that needs
  * them (best effort; no-op when the range is already resident). */
 void  qw4_prefetch_rows(const qw4_mat *m, int row0, int row1);
+/* Why the last qw4_map_file returned NULL: the failing call and the OS error.
+ * A 33 GB container that will not map under commit pressure and one whose file
+ * is missing are different problems and used to produce the same message. */
+const char *qw4_map_error(void);
 /* bytes per row for a storage type; 0 when the dtype is not a packed weight */
 size_t qw4_row_bytes(const qw4_mat *m);
 /* Wake many ranges at once. On Windows this is one PrefetchVirtualMemory call

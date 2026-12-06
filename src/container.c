@@ -552,7 +552,12 @@ int qw4_model_load(const char *path, qw4_model *m, char *err, size_t errlen)
     memset(m, 0, sizeof(*m));
     snprintf(m->path, sizeof(m->path), "%s", path);
     m->map = (uint8_t *)qw4_map_file(path, &m->map_size, &m->owns_map);
-    if (!m->map) { set_err(err, errlen, "cannot map model file"); return -1; }
+    if (!m->map) {
+        char why[192];
+        snprintf(why, sizeof why, "cannot map model file: %s", qw4_map_error());
+        set_err(err, errlen, why);
+        return -1;
+    }
     if (m->map_size < sizeof(qw4_disk_hdr)) { set_err(err, errlen, "file too small"); goto fail; }
 
     h = (const qw4_disk_hdr *)m->map;

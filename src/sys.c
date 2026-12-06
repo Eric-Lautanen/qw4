@@ -12,6 +12,7 @@
 #else
 #include <pthread.h>
 #include <unistd.h>
+#include <errno.h>
 #include <time.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -38,15 +39,33 @@ double qw4_time_ms(void)
 
 /* ---------------- file mapping ---------------- */
 #ifndef _WIN32
+static char g_map_err[192] = "no mapping attempted";
+const char *qw4_map_error(void) { return g_map_err; }
+
 void *qw4_map_file(const char *path, size_t *size_out, int *owns)
 {
     int fd = open(path, O_RDONLY);
     struct stat st;
     void *p;
-    if (fd < 0) return NULL;
-    if (fstat(fd, &st) != 0) { close(fd); return NULL; }
-    if ((uint64_t)st.st_size < 16) { close(fd); return NULL; }
+    if (fd < 0) {
+        snprintf(g_map_err, sizeof g_map_err, "open failed: %s", strerror(errno));
+        return NULL;
+    }
+    if (fstat(fd, &st) != 0) {
+        snprintf(g_map_err, sizeof g_map_err, "fstat failed: %s", strerror(errno));
+        close(fd);
+        return NULL;
+    }
+    if ((uint64_t)st.st_size < 16) {
+        snprintf(g_map_err, sizeof g_map_err, "file is %lld bytes, too small",
+                 (long long)st.st_size);
+        close(fd);
+        return NULL;
+    }
     p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (p == MAP_FAILED)
+        snprintf(g_map_err, sizeof g_map_err, "mmap of %lld bytes failed: %s",
+                 (long long)st.st_size, strerror(errno));
     close(fd);
     if (p == MAP_FAILED) return NULL;
     *size_out = (size_t)st.st_size;
@@ -70,6 +89,26 @@ int qw4_file_read_at(int fd, uint64_t off, void *dst, size_t n)
     return 0;
 }
 #else
+static char g_map_err[256] = "no mapping attempted";
+const char *qw4_map_error(void) { return g_map_err; }
+
+/* The failing call plus the OS text, captured before any CloseHandle can
+ * overwrite GetLastError. "cannot map model file" on its own cost a whole
+ * evening of hog tests to tell a commit failure from a missing file. */
+static void map_err_set(const char *what, DWORD e)
+{
+    char *msg = NULL;
+    DWORD n = FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER |
+                             FORMAT_MESSAGE_FROM_SYSTEM |
+                             FORMAT_MESSAGE_IGNORE_INSERTS,
+                             NULL, e, 0, (char *)&msg, 0, NULL);
+    while (n > 0 && (msg[n - 1] == '\r' || msg[n - 1] == '\n' || msg[n - 1] == ' '))
+        msg[--n] = 0;
+    snprintf(g_map_err, sizeof g_map_err, "%s failed (win32 %lu): %s",
+             what, (unsigned long)e, (n > 0 && msg) ? msg : "no text");
+    if (msg) LocalFree(msg);
+}
+
 void *qw4_map_file(const char *path, size_t *size_out, int *owns)
 {
     HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
@@ -77,14 +116,21 @@ void *qw4_map_file(const char *path, size_t *size_out, int *owns)
     HANDLE m;
     void *p;
     LARGE_INTEGER sz;
-    if (h == INVALID_HANDLE_VALUE) return NULL;
-    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 16) { CloseHandle(h); return NULL; }
+    DWORD e;
+    if (h == INVALID_HANDLE_VALUE) { map_err_set("CreateFileA", GetLastError()); return NULL; }
+    if (!GetFileSizeEx(h, &sz)) { e = GetLastError(); CloseHandle(h); map_err_set("GetFileSizeEx", e); return NULL; }
+    if (sz.QuadPart < 16) {
+        snprintf(g_map_err, sizeof g_map_err, "file is %lld bytes, too small",
+                 (long long)sz.QuadPart);
+        CloseHandle(h);
+        return NULL;
+    }
     m = CreateFileMappingA(h, NULL, PAGE_READONLY, 0, 0, NULL);
-    if (!m) { CloseHandle(h); return NULL; }
+    if (!m) { e = GetLastError(); CloseHandle(h); map_err_set("CreateFileMappingA", e); return NULL; }
     p = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
+    if (!p) { e = GetLastError(); CloseHandle(m); CloseHandle(h); map_err_set("MapViewOfFile", e); return NULL; }
     CloseHandle(m);
     CloseHandle(h);
-    if (!p) return NULL;
     *size_out = (size_t)sz.QuadPart;
     *owns = 1;
     return p;

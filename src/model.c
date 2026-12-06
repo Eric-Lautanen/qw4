@@ -1043,19 +1043,20 @@ static void moe_expert(qw4_state *s, int l, const float *xn, int e, float w, flo
 }
 
 /* One switch for the slab prefetch, so it can be A/B'd without a rebuild. */
-/* QW4_PREFETCH: unset or 1 = the two-group lookahead, 0 = no hints at all,
- * union = hint every routed expert once per chunk in one batched call. The last
- * mode exists to answer whether prefill's expert phase is limited by the drive
- * or by how few ranges we ask it for at a time. */
+/* QW4_PREFETCH: unset or union = hint every routed expert once per chunk in one
+ * batched call, 1 = the old two-group lookahead, 0 = no hints at all. Union is
+ * the default because it won both measured regimes: -21% wall at 9.4 GB free,
+ * and -9.7% with free RAM held at 2 GB, where the union (6.5 GB per chunk) does
+ * not fit in memory and thrashing was the thing to rule out. */
 static int g_prefetch = -2;
 static int prefetch_mode(void)
 {
     if (g_prefetch == -2) {
         const char *e = getenv("QW4_PREFETCH");
-        if (!e || !e[0]) g_prefetch = 1;
+        if (!e || !e[0]) g_prefetch = 2;
         else if (e[0] == '0') g_prefetch = 0;
-        else if (e[0] == 'u' || e[0] == 'U' || e[0] == '2') g_prefetch = 2;
-        else g_prefetch = 1;
+        else if (e[0] == '1') g_prefetch = 1;
+        else g_prefetch = 2;
     }
     return g_prefetch;
 }
