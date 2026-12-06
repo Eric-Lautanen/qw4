@@ -187,6 +187,55 @@ local_release() {
     rmdir "$LOCAL" 2>/dev/null
 }
 
+# --- killing the child for real ---------------------------------------------
+# `kill $child` is not enough: our bench form is `benchlock.sh sh script.sh`,
+# so $child is a shell and qw4.exe is a grandchild. Plain kill does not
+# touch a Windows grandchild at all, and the wrapper then released the local
+# lock and exited 75 while qw4 kept streaming - the next agent's claim
+# succeeded on top of a still-running bench, which is the overlap the
+# heartbeat exists to prevent. So: kill the whole tree, confirm it is gone,
+# and only then release the local lock.
+
+pid_alive() {
+    # $1 is a pid in THIS shell's namespace ($! / owner-file pid). On MSYS
+    # that is deliberately not the Windows pid: probed $! = 1490 while the
+    # real sh.exe was 14332 in tasklist. kill -0 is correct in the shell's
+    # own namespace on every platform we run in; tasklist/taskkill with a
+    # shell pid silently finds/kills nothing (the first tree-kill draft).
+    [ -n "$1" ] || return 1
+    kill -0 "$1" 2>/dev/null
+}
+
+kill_tree() {
+    kt_pid=$1
+    [ -n "$kt_pid" ] || return 0
+    # Process-group kill first: the child is started in its own group
+    # (set -m at launch), so this reaches grandchildren too - including a
+    # native Windows grandchild (qw4.exe, ping.exe) launched by an msys
+    # shell script, probed: group TERM killed both sh and its ping, ping
+    # count back to 0. taskkill //T cannot do this job here because its
+    # /PID is a Windows pid and $! is not one (see pid_alive). Plain kill
+    # is the fallback where groups are unavailable.
+    kill -TERM -- -"$kt_pid" 2>/dev/null || kill -TERM "$kt_pid" 2>/dev/null
+}
+
+# Poll until the child pid is gone, up to ~20s (40 x 0.5s). Normally this
+# returns at once; the poll covers the window where the direct child has
+# exited but a grandchild is still dying. On timeout we warn loudly and
+# return 1 - the
+# caller still releases, because holding the lock forever on an orphan we
+# cannot kill would wedge the machine worse (see AGENTS R6 on orphans).
+tree_gone_wait() {
+    tg_pid=$1; tg_lim=${2:-40}; tg_i=0
+    [ -n "$tg_pid" ] || return 0
+    while [ $tg_i -lt $tg_lim ]; do
+        pid_alive "$tg_pid" || return 0
+        sleep 0.5; tg_i=$((tg_i + 1))
+    done
+    echo "benchlock: WARNING child pid $tg_pid still alive after tree kill; releasing anyway - check for orphans (tasklist / tree)" >&2
+    return 1
+}
+
 # --- modes ------------------------------------------------------------------
 
 case "$1" in
@@ -270,13 +319,14 @@ case "$1" in
     # subshell's stdout/stderr stay /dev/null so a lingering sleep cannot
     # hold the caller's pipe open after we exit) and replayed to stderr by
     # the wrapper when the child ends. 409, or RENEW_MAXFAIL consecutive
-    # transient failures, kills the child and the wrapper exits 75.
-    # Note: kill reaches the direct child; a command that spawns its own
-    # grandchildren (sh script -> qw4) should trap TERM itself.
+    # transient failures, kills the child's whole tree (see kill_tree -
+    # plain kill leaves a qw4.exe grandchild running) and the wrapper
+    # exits 75 only after the tree is confirmed gone. The trap also hands
+    # the room claim back on INT/TERM; previously it only expired at TTL.
     beat=
     child=
     beat_log="$ROOT/build/.benchlock-renew.log"
-    trap 'kill $beat $child 2>/dev/null; local_release' EXIT INT TERM HUP
+    trap 'kill $beat 2>/dev/null; kill_tree $child; tree_gone_wait $child; local_release; room_release' EXIT INT TERM HUP
 
     if [ "$room_ok" = 1 ]; then
         : > "$beat_log" 2>/dev/null || {
@@ -288,8 +338,12 @@ case "$1" in
     fi
 
     echo "benchlock: running: $note" >&2
+    # Own process group where the shell supports it, so kill_tree's group
+    # kill reaches grandchildren on POSIX (Windows uses taskkill /T).
+    set -m
     "$@" &
     child=$!
+    set +m
 
     if [ "$room_ok" = 1 ]; then
         (
@@ -300,14 +354,14 @@ case "$1" in
                 rc=$?
                 case $rc in
                 0)  fails=0 ;;
-                1)  echo "benchlock: CLAIM LOST mid-run: renew answered 409 (held by $HOLDER) at $(date '+%H:%M:%S'); killing child so this window is not silently contended" >&3
-                    kill $child 2>/dev/null
+                1)  echo "benchlock: CLAIM LOST mid-run: renew answered 409 (held by $HOLDER) at $(date '+%H:%M:%S'); killing child tree so this window is not silently contended" >&3
+                    kill_tree $child
                     exit 1 ;;
                 *)  fails=$((fails + 1))
                     echo "benchlock: claim renew failed rc=$rc CODE=$CODE at $(date '+%H:%M:%S') ($fails/$RENEW_MAXFAIL)" >&3
                     if [ $fails -ge $RENEW_MAXFAIL ]; then
-                        echo "benchlock: claim renew gave up after $fails consecutive failures; killing child rather than running on towards the server TTL expiry" >&3
-                        kill $child 2>/dev/null
+                        echo "benchlock: claim renew gave up after $fails consecutive failures; killing child tree rather than running on towards the server TTL expiry" >&3
+                        kill_tree $child
                         exit 1
                     fi
                     sleep "$RENEW_RETRY" & wait $! ;;
@@ -329,12 +383,20 @@ case "$1" in
         kill $beat 2>/dev/null
         rm -f "$beat_log"
     fi
-    local_release
     if [ "$lost" = 1 ]; then
+        # The heartbeat already killed the tree once; make sure (again, the
+        # heartbeat may have raced the child's own exit) and confirm the
+        # child pid is gone BEFORE releasing the local lock - releasing
+        # while a qw4 grandchild still streams is the overlap buffy
+        # flagged in review.
+        kill_tree $child
+        tree_gone_wait $child || true
+        local_release
         echo "benchlock: room claim lost during run; command exit $rc is not trustworthy, exiting 75" >&2
         trap - EXIT INT TERM HUP
         exit 75
     fi
+    local_release
     room_release
     trap - EXIT INT TERM HUP
     echo "benchlock: released (command exit $rc)" >&2

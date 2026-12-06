@@ -16,6 +16,10 @@
 #      exit 75, not keep running unprotected until the server TTL expires.
 #   6. Renews that keep failing (500) must give up after RENEW_MAXFAIL,
 #      kill the child and exit 75.
+#   7. On claim loss the whole process TREE must die, not just the direct
+#      child: our bench form is `benchlock.sh sh script.sh`, so the real
+#      work (qw4) is a grandchild that plain kill leaves running while the
+#      wrapper releases the lock and exits 75 (buffy's review blocker).
 #
 # No chat server, no network and no `machine:bench`: case 1 points the room
 # layer at an unreachable port, cases 2 and 3 use a stub HTTP server on
@@ -300,6 +304,32 @@ if [ "$rc" = 75 ] && grep -q '^start' "$MARK" 2>/dev/null && ! grep -q '^end' "$
 else
     bad "expected rc 75, child started but not ended, give-up logged; got rc $rc"
     sed 's/^/       err-dead: /' "$T/err-dead" | head -6
+fi
+stop_stub
+
+# --- 7. claim lost: grandchildren die too, lock released only after -----------
+pid_alive_t() {
+    # The recorded grandchild pid is in the shell's namespace ($! inside
+    # the inner sh), on MSYS deliberately NOT its Windows tasklist pid -
+    # a tasklist lookup here would report a live process dead. kill -0.
+    kill -0 "$1" 2>/dev/null
+}
+start_stub lost
+GPIDF=$T/grandchild.pid
+( cd "$ROOT" && exec env BENCHLOCK_TOKEN=stub-token BENCHLOCK_URL=127.0.0.1:$TPORT \
+    BENCHLOCK_RENEW_INTERVAL=1 BENCHLOCK_RENEW_RETRY=1 BENCHLOCK_RENEW_MAXFAIL=3 \
+    sh "$BL" sh -c "sleep 30 & echo \$! > '$GPIDF'; wait" ) 2>"$T/err-tree" &
+waitbounded $! 60
+rc=$?
+gpid=$(cat "$GPIDF" 2>/dev/null)
+i=0
+while [ -n "$gpid" ] && [ $i -lt 20 ] && pid_alive_t "$gpid"; do sleep 0.5; i=$((i + 1)); done
+if [ "$rc" = 75 ] && [ -n "$gpid" ] && ! pid_alive_t "$gpid" && [ ! -d "$ROOT/build/.benchlock" ] && grep -q "CLAIM LOST" "$T/err-tree"; then
+    ok "claim loss tree-kills grandchildren (pid $gpid dead) before releasing"
+else
+    bad "expected rc 75, grandchild pid '${gpid:-none}' dead, local lock released; got rc $rc"
+    sed 's/^/       err-tree: /' "$T/err-tree" | head -6
+    [ -n "$gpid" ] && pid_alive_t "$gpid" && { echo "       grandchild $gpid STILL ALIVE - cleaning up"; kill -9 "$gpid" 2>/dev/null; }
 fi
 stop_stub
 
