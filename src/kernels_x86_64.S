@@ -117,23 +117,23 @@ FUNC(qw4_dot_q8_avx2, .-qw4_dot_q8_avx2)
     prefetcht0 [rsi + r10 + 512]
     mov     r9, rax
     shl     r9, 7                   /* x byte offset = block * 128 */
-    vbroadcastss ymm1, [rsi + r10]
-    vpmovsxbd ymm2, qword ptr [rsi + r10 + 4]
-    vpmovsxbd ymm3, qword ptr [rsi + r10 + 12]
+    vbroadcastss ymm5, [rsi + r10]  /* d */
+    vpmovsxbd ymm1, qword ptr [rsi + r10 + 4]
+    vpmovsxbd ymm2, qword ptr [rsi + r10 + 12]
+    vpmovsxbd ymm3, qword ptr [rsi + r10 + 20]
+    vpmovsxbd ymm4, qword ptr [rsi + r10 + 28]
+    vcvtdq2ps ymm1, ymm1
     vcvtdq2ps ymm2, ymm2
     vcvtdq2ps ymm3, ymm3
-    vmulps  ymm2, ymm2, ymm1
-    vmulps  ymm3, ymm3, ymm1
-    vfmadd231ps ymm0, ymm2, [rdi + r9]
-    vfmadd231ps ymm0, ymm3, [rdi + r9 + 32]
-    vpmovsxbd ymm2, qword ptr [rsi + r10 + 20]
-    vpmovsxbd ymm3, qword ptr [rsi + r10 + 28]
-    vcvtdq2ps ymm2, ymm2
-    vcvtdq2ps ymm3, ymm3
-    vmulps  ymm2, ymm2, ymm1
-    vmulps  ymm3, ymm3, ymm1
-    vfmadd231ps ymm0, ymm2, [rdi + r9 + 64]
-    vfmadd231ps ymm0, ymm3, [rdi + r9 + 96]
+    vcvtdq2ps ymm4, ymm4
+    vmulps  ymm1, ymm1, [rdi + r9]
+    vmulps  ymm2, ymm2, [rdi + r9 + 32]
+    vmulps  ymm3, ymm3, [rdi + r9 + 64]
+    vmulps  ymm4, ymm4, [rdi + r9 + 96]
+    vaddps  ymm1, ymm1, ymm2        /* 4 independent products, tree-summed, */
+    vaddps  ymm3, ymm3, ymm4        /* then ONE scale+accumulate per block: */
+    vaddps  ymm1, ymm1, ymm3        /* loop-carried chain is 1 op, not 4.   */
+    vfmadd231ps ymm0, ymm1, ymm5
     inc     eax
     cmp     eax, r11d
     jb      .Ldq8_loop
@@ -183,33 +183,29 @@ FUNC(qw4_dot_q4_avx2, .-qw4_dot_q4_avx2)
     shl     r9, 7
     vbroadcastss ymm1, [rsi + r10]
     /* first eight packed bytes -> elements 0..7 and 16..23 */
-    vmovq   xmm4, qword ptr [rsi + r10 + 4]
-    vpmovzxbd ymm4, xmm4
+    vpmovzxbd ymm4, qword ptr [rsi + r10 + 4]
     vpand   ymm5, ymm4, ymm2
-    vpsrld  ymm4, ymm4, 4
-    vpand   ymm4, ymm4, ymm2
+    vpsrld  ymm4, ymm4, 4           /* zero-extended byte >> 4 is already 0..15 */
     vpsubd  ymm5, ymm5, ymm3
     vpsubd  ymm4, ymm4, ymm3
     vcvtdq2ps ymm5, ymm5
     vcvtdq2ps ymm4, ymm4
-    vmulps  ymm5, ymm5, ymm1
-    vmulps  ymm4, ymm4, ymm1
-    vfmadd231ps ymm0, ymm5, [rdi + r9]
-    vfmadd231ps ymm0, ymm4, [rdi + r9 + 64]
+    vmulps  ymm5, ymm5, [rdi + r9 + 0]
+    vmulps  ymm4, ymm4, [rdi + r9 + 64]
+    vaddps  ymm5, ymm5, ymm4
+    vfmadd231ps ymm0, ymm5, ymm1
     /* next eight packed bytes -> elements 8..15 and 24..31 */
-    vmovq   xmm4, qword ptr [rsi + r10 + 12]
-    vpmovzxbd ymm4, xmm4
+    vpmovzxbd ymm4, qword ptr [rsi + r10 + 12]
     vpand   ymm5, ymm4, ymm2
-    vpsrld  ymm4, ymm4, 4
-    vpand   ymm4, ymm4, ymm2
+    vpsrld  ymm4, ymm4, 4           /* zero-extended byte >> 4 is already 0..15 */
     vpsubd  ymm5, ymm5, ymm3
     vpsubd  ymm4, ymm4, ymm3
     vcvtdq2ps ymm5, ymm5
     vcvtdq2ps ymm4, ymm4
-    vmulps  ymm5, ymm5, ymm1
-    vmulps  ymm4, ymm4, ymm1
-    vfmadd231ps ymm0, ymm5, [rdi + r9 + 32]
-    vfmadd231ps ymm0, ymm4, [rdi + r9 + 96]
+    vmulps  ymm5, ymm5, [rdi + r9 + 32]
+    vmulps  ymm4, ymm4, [rdi + r9 + 96]
+    vaddps  ymm5, ymm5, ymm4
+    vfmadd231ps ymm0, ymm5, ymm1
     inc     eax
     cmp     eax, r11d
     jb      .Ldq4_loop
@@ -249,7 +245,6 @@ FUNC(qw4_rmsnorm_avx2, .-qw4_rmsnorm_avx2)
     vxorps  ymm2, ymm2, ymm2
     mov     r8d, ecx
     and     r8d, -16
-    test    r8d, r8d
     jz      .Lrn_tail_start
 
 .Lrn_sum:
@@ -291,7 +286,6 @@ FUNC(qw4_rmsnorm_avx2, .-qw4_rmsnorm_avx2)
     xor     eax, eax
     mov     r9d, ecx
     and     r9d, -8
-    test    r9d, r9d
     jz      .Lrn_tail_out
 
 .Lrn_scale:
@@ -367,11 +361,11 @@ FUNC(qw4_vec_scale_avx2, .-qw4_vec_scale_avx2)
     mov     rdi, rcx
     mov     r10, r8
     mov     edx, r10d
+    vbroadcastss ymm1, xmm1
 #else
     mov     edx, esi
-    vmovaps xmm1, xmm0
+    vbroadcastss ymm1, xmm0
 #endif
-    vbroadcastss ymm1, xmm1
     xor     eax, eax
     mov     r9d, edx
     and     r9d, -8
@@ -608,27 +602,9 @@ FUNC(qw4_vec_axpy_avx2, .-qw4_vec_axpy_avx2)
 /* Kernels                                                            */
 /* Zen4/Zen5, Skylake-SP and later. 512-bit: 16 floats or 16 dwords     */
 /* per vector, with vpmovzxbd / vpmovsxbd doing the quantised expand.   */
-/* Only zmm0-5 are needed on the f32 path; the q4 path also uses zmm6-7 */
-/* for its masks, whose low 128 bits are the only part Win64 requires  */
-/* us to preserve, so we spill xmm6-15 around the body.                */
+/* Only zmm0-5 are used, plus zmm16-17 (nibble mask, bias) in the q4     */
+/* kernel. zmm16-31 are caller-saved on Win64, so no spill is needed.    */
 /* ================================================================== */
-#ifdef _WIN32
-#  define SAVE_XMM6_15  sub rsp, 160; \
-        vmovups [rsp+0], xmm6;   vmovups [rsp+16], xmm7; \
-        vmovups [rsp+32], xmm8;  vmovups [rsp+48], xmm9; \
-        vmovups [rsp+64], xmm10; vmovups [rsp+80], xmm11; \
-        vmovups [rsp+96], xmm12; vmovups [rsp+112], xmm13; \
-        vmovups [rsp+128], xmm14; vmovups [rsp+144], xmm15
-#  define REST_XMM6_15  vmovups xmm6, [rsp+0];   vmovups xmm7, [rsp+16]; \
-        vmovups xmm8, [rsp+32];  vmovups xmm9, [rsp+48]; \
-        vmovups xmm10, [rsp+64]; vmovups xmm11, [rsp+80]; \
-        vmovups xmm12, [rsp+96]; vmovups xmm13, [rsp+112]; \
-        vmovups xmm14, [rsp+128]; vmovups xmm15, [rsp+144]; \
-        add rsp, 160
-#else
-#  define SAVE_XMM6_15
-#  define REST_XMM6_15
-#endif
 
 /* float qw4_dot_f32_avx512(const float *a, const float *b, int n) */
 FUNC(qw4_dot_f32_avx512, .-qw4_dot_f32_avx512)
@@ -712,17 +688,15 @@ FUNC(qw4_dot_q8_avx512, .-qw4_dot_q8_avx512)
     prefetcht0 [rsi + r10 + 512]
     mov     r9, rax
     shl     r9, 7
-    vbroadcastss zmm1, dword ptr [rsi + r10]
-    vpmovsxbd zmm2, xmmword ptr [rsi + r10 + 4]
-    vpmovsxbd zmm3, xmmword ptr [rsi + r10 + 20]
+    vbroadcastss zmm5, dword ptr [rsi + r10]
+    vpmovsxbd zmm1, xmmword ptr [rsi + r10 + 4]
+    vpmovsxbd zmm2, xmmword ptr [rsi + r10 + 20]
+    vcvtdq2ps zmm1, zmm1
     vcvtdq2ps zmm2, zmm2
-    vcvtdq2ps zmm3, zmm3
-    vmulps  zmm2, zmm2, zmm1
-    vmulps  zmm3, zmm3, zmm1
-    vmovups zmm4, [rdi + r9]
-    vfmadd231ps zmm0, zmm2, zmm4
-    vmovups zmm4, [rdi + r9 + 64]
-    vfmadd231ps zmm0, zmm3, zmm4
+    vmulps  zmm1, zmm1, [rdi + r9]
+    vmulps  zmm2, zmm2, [rdi + r9 + 64]
+    vaddps  zmm1, zmm1, zmm2
+    vfmadd231ps zmm0, zmm1, zmm5     /* one scale+accumulate per block */
     inc     eax
     cmp     eax, r11d
     jb      .Ldq85_loop
@@ -746,7 +720,6 @@ FUNC(qw4_dot_q8_avx512, .-qw4_dot_q8_avx512)
 /* PRECONDITION: n % 32 == 0 (see q8_avx512 above). 384 B prefetch. */
 FUNC(qw4_dot_q4_avx512, .-qw4_dot_q4_avx512)
     ENTER_CALLEE
-    SAVE_XMM6_15
 #ifdef _WIN32
     mov     rdi, rcx
     mov     r10, r8
@@ -754,11 +727,11 @@ FUNC(qw4_dot_q4_avx512, .-qw4_dot_q4_avx512)
     mov     edx, r10d
 #endif
     vpxord  zmm0, zmm0, zmm0
-    vpternlogd zmm6, zmm6, zmm6, 0xFF      /* all ones */
-    vpsrld  zmm6, zmm6, 28                 /* 0x0F per dword */
-    vpternlogd zmm7, zmm7, zmm7, 0xFF
-    vpsrld  zmm7, zmm7, 31
-    vpslld  zmm7, zmm7, 3                  /* 8 per dword */
+    vpternlogd zmm16, zmm16, zmm16, 0xFF   /* all ones; zmm16-31 are volatile on */
+    vpsrld  zmm16, zmm16, 28               /* Win64, so nothing is saved/restored */
+    vpternlogd zmm17, zmm17, zmm17, 0xFF
+    vpsrld  zmm17, zmm17, 31
+    vpslld  zmm17, zmm17, 3                /* 8 per dword */
     shr     edx, 5
     jz      .Ldq45_done
     xor     eax, eax
@@ -769,21 +742,18 @@ FUNC(qw4_dot_q4_avx512, .-qw4_dot_q4_avx512)
     prefetcht0 [rsi + r10 + 384]
     mov     r9, rax
     shl     r9, 7
-    vbroadcastss zmm1, dword ptr [rsi + r10]
+    vbroadcastss zmm5, dword ptr [rsi + r10]
     vpmovzxbd zmm2, xmmword ptr [rsi + r10 + 4]
-    vpandd  zmm3, zmm2, zmm6
-    vpsrld  zmm2, zmm2, 4
-    vpandd  zmm2, zmm2, zmm6
-    vpsubd  zmm3, zmm3, zmm7
-    vpsubd  zmm2, zmm2, zmm7
+    vpandd  zmm3, zmm2, zmm16
+    vpsrld  zmm2, zmm2, 4                  /* already 0..15 */
+    vpsubd  zmm3, zmm3, zmm17
+    vpsubd  zmm2, zmm2, zmm17
     vcvtdq2ps zmm3, zmm3
     vcvtdq2ps zmm2, zmm2
-    vmulps  zmm3, zmm3, zmm1
-    vmulps  zmm2, zmm2, zmm1
-    vmovups zmm4, [rdi + r9]
-    vfmadd231ps zmm0, zmm3, zmm4
-    vmovups zmm4, [rdi + r9 + 64]
-    vfmadd231ps zmm0, zmm2, zmm4
+    vmulps  zmm3, zmm3, [rdi + r9]
+    vmulps  zmm2, zmm2, [rdi + r9 + 64]
+    vaddps  zmm3, zmm3, zmm2
+    vfmadd231ps zmm0, zmm3, zmm5
     inc     eax
     cmp     eax, r11d
     jb      .Ldq45_loop
@@ -796,11 +766,9 @@ FUNC(qw4_dot_q4_avx512, .-qw4_dot_q4_avx512)
     vaddps  xmm0, xmm0, xmm1
     vpermilps xmm1, xmm0, 0xB1
     vaddps  xmm0, xmm0, xmm1
-    REST_XMM6_15
     vzeroupper
     EXIT_CALLEE
 .Ldq45_done:
     vxorps  xmm0, xmm0, xmm0
-    REST_XMM6_15
     vzeroupper
     EXIT_CALLEE

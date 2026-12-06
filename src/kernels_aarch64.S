@@ -156,7 +156,7 @@ SYM(qw4_dot_q4_neon):
     fmov    s0, wzr
     lsr     w2, w2, #5
     cbz     w2, .Ldq4n_done
-    movi    v2.16b, #0x0f           /* nibble mask */
+    movi    v2.16b, #0x0f           /* nibble mask (low nibbles only) */
     movi    v3.16b, #8              /* bias        */
 
 .Ldq4n_loop:
@@ -164,8 +164,7 @@ SYM(qw4_dot_q4_neon):
     ldr     q4, [x1], #16           /* 16 packed bytes */
 
     and     v5.16b, v4.16b, v2.16b        /* low nibbles  */
-    ushr    v6.16b, v4.16b, #4
-    and     v6.16b, v6.16b, v2.16b        /* high nibbles */
+    ushr    v6.16b, v4.16b, #4            /* high nibbles (per-byte shift: already 0..15) */
     sub     v5.16b, v5.16b, v3.16b        /* -8, wraps into two's complement */
     sub     v6.16b, v6.16b, v3.16b
 
@@ -255,13 +254,8 @@ SYM(qw4_rmsnorm_neon):
     b.ne    .Lrnn_sum
 
 .Lrnn_sum_tail:
-    /* Reduce BEFORE the scalar tail: fmadd s1,... zeroes lanes 1-3 of
-     * v1, so reducing afterwards would discard the vector partial sums
-     * whenever a tail runs (any n >= 5 with n % 4 != 0). qw4_dot_f32_neon
-     * reduces first for the same reason. With no vector iterations v1 is
-     * already zero (fmov s1, wzr), so reducing here is a no-op then. */
-    faddp   v1.4s, v1.4s, v1.4s
-    faddp   s1, v1.2s
+    faddp   v1.4s, v1.4s, v1.4s     /* reduce BEFORE the scalar tail: a scalar  */
+    faddp   s1, v1.2s               /* write to s1 zeroes lanes 1-3 of v1       */
     and     w5, w3, #3
     cbz     w5, .Lrnn_have
 .Lrnn_tail:

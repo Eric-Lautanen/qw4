@@ -69,8 +69,10 @@
     cvtdq2ps  xmm3, xmm3
     mulps     xmm2, xmm4            /* * d */
     mulps     xmm3, xmm4
-    mulps     xmm2, [rdi + r9 + \xoff]
-    mulps     xmm3, [rdi + r9 + \xoff + 16]
+    movups    xmm5, [rdi + r9 + \xoff]          /* movups: x need not be 16B aligned */
+    mulps     xmm2, xmm5
+    movups    xmm5, [rdi + r9 + \xoff + 16]
+    mulps     xmm3, xmm5
     addps     xmm0, xmm2
     addps     xmm1, xmm3
 .endm
@@ -93,8 +95,11 @@
     cvtdq2ps  xmm3, xmm3
     mulps     xmm2, xmm4            /* * d */
     mulps     xmm3, xmm4
-    mulps     xmm2, [rdi + r9 + \xoff]
-    mulps     xmm3, [rdi + r9 + \xoff + 16]
+    movups    xmm5, [rdi + r9 + \xoff]          /* movups: x need not be 16B aligned */
+    mulps     xmm2, xmm5
+    movups    xmm5, [rdi + r9 + \xoff + 16]
+    mulps     xmm3, xmm5
+    pxor      xmm5, xmm5            /* restore the zero register */
     addps     xmm0, xmm2
     addps     xmm1, xmm3
 .endm
@@ -116,8 +121,11 @@
     cvtdq2ps  xmm3, xmm3
     mulps     xmm2, xmm4            /* * d */
     mulps     xmm3, xmm4
-    mulps     xmm2, [rdi + r9 + \xoff]
-    mulps     xmm3, [rdi + r9 + \xoff + 16]
+    movups    xmm5, [rdi + r9 + \xoff]          /* movups: x need not be 16B aligned */
+    mulps     xmm2, xmm5
+    movups    xmm5, [rdi + r9 + \xoff + 16]
+    mulps     xmm3, xmm5
+    pxor      xmm5, xmm5            /* restore the zero register */
     addps     xmm0, xmm2
     addps     xmm1, xmm3
 .endm
@@ -399,7 +407,8 @@ FUNC(qw4_vec_add_sse2, .-qw4_vec_add_sse2)
     jz      .Lva2_tail
 .Lva2_loop:
     movups  xmm0, [rdi + rax*4]
-    addps   xmm0, [rsi + rax*4]
+    movups  xmm1, [rsi + rax*4]     /* movups: src need not be 16B aligned */
+    addps   xmm0, xmm1
     movups  [rdi + rax*4], xmm0
     add     eax, 4
     cmp     eax, r9d
@@ -582,7 +591,8 @@ FUNC(qw4_vec_axpy_sse2, .-qw4_vec_axpy_sse2)
 .Lax2_loop:
     movups  xmm1, [rsi + rax*4]
     mulps   xmm1, xmm0
-    addps   xmm1, [rdi + rax*4]
+    movups  xmm2, [rdi + rax*4]     /* movups: dst need not be 16B aligned */
+    addps   xmm1, xmm2
     movups  [rdi + rax*4], xmm1
     add     eax, 4
     cmp     eax, r9d
@@ -688,36 +698,28 @@ FUNC(qw4_dot_q8_avx2_nofma, .-qw4_dot_q8_avx2_nofma)
     jz      .Lq83_done
     xor     eax, eax
     mov     r11d, edx
-
 .Lq83_loop:
     imul    r10, rax, 36
     mov     r9, rax
-    shl     r9, 7
-    vbroadcastss ymm1, [rsi + r10]
-    vpmovsxbd ymm2, qword ptr [rsi + r10 + 4]
-    vpmovsxbd ymm3, qword ptr [rsi + r10 + 12]
+    shl     r9, 7                   /* x byte offset = block * 128 */
+    vbroadcastss ymm5, [rsi + r10]  /* d */
+    vpmovsxbd ymm1, qword ptr [rsi + r10 + 4]
+    vpmovsxbd ymm2, qword ptr [rsi + r10 + 12]
+    vpmovsxbd ymm3, qword ptr [rsi + r10 + 20]
+    vpmovsxbd ymm4, qword ptr [rsi + r10 + 28]
+    vcvtdq2ps ymm1, ymm1
     vcvtdq2ps ymm2, ymm2
     vcvtdq2ps ymm3, ymm3
-    vmulps  ymm2, ymm2, ymm1
-    vmulps  ymm3, ymm3, ymm1
-    vmovups ymm4, [rdi + r9]
-    vmulps  ymm2, ymm2, ymm4
-    vaddps  ymm0, ymm0, ymm2
-    vmovups ymm4, [rdi + r9 + 32]
-    vmulps  ymm3, ymm3, ymm4
-    vaddps  ymm0, ymm0, ymm3
-    vpmovsxbd ymm2, qword ptr [rsi + r10 + 20]
-    vpmovsxbd ymm3, qword ptr [rsi + r10 + 28]
-    vcvtdq2ps ymm2, ymm2
-    vcvtdq2ps ymm3, ymm3
-    vmulps  ymm2, ymm2, ymm1
-    vmulps  ymm3, ymm3, ymm1
-    vmovups ymm4, [rdi + r9 + 64]
-    vmulps  ymm2, ymm2, ymm4
-    vaddps  ymm0, ymm0, ymm2
-    vmovups ymm4, [rdi + r9 + 96]
-    vmulps  ymm3, ymm3, ymm4
-    vaddps  ymm0, ymm0, ymm3
+    vcvtdq2ps ymm4, ymm4
+    vmulps  ymm1, ymm1, [rdi + r9]
+    vmulps  ymm2, ymm2, [rdi + r9 + 32]
+    vmulps  ymm3, ymm3, [rdi + r9 + 64]
+    vmulps  ymm4, ymm4, [rdi + r9 + 96]
+    vaddps  ymm1, ymm1, ymm2        /* 4 independent products, tree-summed, */
+    vaddps  ymm3, ymm3, ymm4        /* then ONE scale+accumulate per block: */
+    vaddps  ymm1, ymm1, ymm3        /* loop-carried chain is 1 op, not 4.   */
+    vmulps  ymm1, ymm1, ymm5
+    vaddps  ymm0, ymm0, ymm1
     inc     eax
     cmp     eax, r11d
     jb      .Lq83_loop
@@ -731,7 +733,7 @@ FUNC(qw4_dot_q8_avx2_nofma, .-qw4_dot_q8_avx2_nofma)
     vzeroupper
     EXIT_CALLEE
 .Lq83_done:
-    vxorps  ymm0, ymm0, ymm0
+    vxorps  xmm0, xmm0, xmm0
     vzeroupper
     EXIT_CALLEE
 
@@ -760,44 +762,37 @@ FUNC(qw4_dot_q4_avx2_nofma, .-qw4_dot_q4_avx2_nofma)
     jz      .Lq43_done
     xor     eax, eax
     mov     r11d, edx
-
 .Lq43_loop:
     imul    r10, rax, 20
     mov     r9, rax
     shl     r9, 7
     vbroadcastss ymm1, [rsi + r10]
     /* first eight packed bytes -> elements 0..7 and 16..23 */
-    vmovq   xmm4, qword ptr [rsi + r10 + 4]
-    vpmovzxbd ymm4, xmm4
+    vpmovzxbd ymm4, qword ptr [rsi + r10 + 4]
     vpand   ymm5, ymm4, ymm2
-    vpsrld  ymm4, ymm4, 4
-    vpand   ymm4, ymm4, ymm2
+    vpsrld  ymm4, ymm4, 4           /* zero-extended byte >> 4 is already 0..15 */
     vpsubd  ymm5, ymm5, ymm3
     vpsubd  ymm4, ymm4, ymm3
     vcvtdq2ps ymm5, ymm5
     vcvtdq2ps ymm4, ymm4
-    vmulps  ymm5, ymm5, ymm1
-    vmulps  ymm4, ymm4, ymm1
-    vmulps  ymm5, ymm5, [rdi + r9]
-    vaddps  ymm0, ymm0, ymm5
+    vmulps  ymm5, ymm5, [rdi + r9 + 0]
     vmulps  ymm4, ymm4, [rdi + r9 + 64]
-    vaddps  ymm0, ymm0, ymm4
+    vaddps  ymm5, ymm5, ymm4
+    vmulps  ymm5, ymm5, ymm1
+    vaddps  ymm0, ymm0, ymm5
     /* next eight packed bytes -> elements 8..15 and 24..31 */
-    vmovq   xmm4, qword ptr [rsi + r10 + 12]
-    vpmovzxbd ymm4, xmm4
+    vpmovzxbd ymm4, qword ptr [rsi + r10 + 12]
     vpand   ymm5, ymm4, ymm2
-    vpsrld  ymm4, ymm4, 4
-    vpand   ymm4, ymm4, ymm2
+    vpsrld  ymm4, ymm4, 4           /* zero-extended byte >> 4 is already 0..15 */
     vpsubd  ymm5, ymm5, ymm3
     vpsubd  ymm4, ymm4, ymm3
     vcvtdq2ps ymm5, ymm5
     vcvtdq2ps ymm4, ymm4
-    vmulps  ymm5, ymm5, ymm1
-    vmulps  ymm4, ymm4, ymm1
     vmulps  ymm5, ymm5, [rdi + r9 + 32]
-    vaddps  ymm0, ymm0, ymm5
     vmulps  ymm4, ymm4, [rdi + r9 + 96]
-    vaddps  ymm0, ymm0, ymm4
+    vaddps  ymm5, ymm5, ymm4
+    vmulps  ymm5, ymm5, ymm1
+    vaddps  ymm0, ymm0, ymm5
     inc     eax
     cmp     eax, r11d
     jb      .Lq43_loop
@@ -811,7 +806,7 @@ FUNC(qw4_dot_q4_avx2_nofma, .-qw4_dot_q4_avx2_nofma)
     vzeroupper
     EXIT_CALLEE
 .Lq43_done:
-    vxorps  ymm0, ymm0, ymm0
+    vxorps  xmm0, xmm0, xmm0
     vzeroupper
     EXIT_CALLEE
 
@@ -839,7 +834,6 @@ FUNC(qw4_rmsnorm_avx2_nofma, .-qw4_rmsnorm_avx2_nofma)
     vxorps  ymm2, ymm2, ymm2
     mov     r8d, ecx
     and     r8d, -16
-    test    r8d, r8d
     jz      .Lrn3_tail_start
 
 .Lrn3_sum:
@@ -883,7 +877,6 @@ FUNC(qw4_rmsnorm_avx2_nofma, .-qw4_rmsnorm_avx2_nofma)
     xor     eax, eax
     mov     r9d, ecx
     and     r9d, -8
-    test    r9d, r9d
     jz      .Lrn3_tail_out
 
 .Lrn3_scale:

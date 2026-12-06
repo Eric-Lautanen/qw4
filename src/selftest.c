@@ -116,11 +116,13 @@ static int check_tier(const char *isa)
     uint8_t *q8, *q4;
     int li, fails = 0, i;
 
-    a   = (float *)malloc((size_t)nmax * sizeof(float));
-    b   = (float *)malloc((size_t)nmax * sizeof(float));
-    w   = (float *)malloc((size_t)nmax * sizeof(float));
-    ref = (float *)malloc((size_t)nmax * sizeof(float));
-    out = (float *)malloc((size_t)nmax * sizeof(float));
+    /* +3 floats of pad so the misaligned pass below can offset every
+     * buffer by 1..3 floats (4, 8, 12 bytes) without running off the end. */
+    a   = (float *)malloc((size_t)(nmax + 3) * sizeof(float));
+    b   = (float *)malloc((size_t)(nmax + 3) * sizeof(float));
+    w   = (float *)malloc((size_t)(nmax + 3) * sizeof(float));
+    ref = (float *)malloc((size_t)(nmax + 3) * sizeof(float));
+    out = (float *)malloc((size_t)(nmax + 3) * sizeof(float));
     q8  = (uint8_t *)malloc((size_t)(nmax / 32) * QT_Q8_BYTES);
     q4  = (uint8_t *)malloc((size_t)(nmax / 32) * QT_Q4_BYTES);
     if (!a || !b || !w || !ref || !out || !q8 || !q4) {
@@ -186,6 +188,69 @@ static int check_tier(const char *isa)
         g_kern.vec_axpy(out, 1.5f, b, n);
         for (i = 0; i < n; i++) ref[i] = a[i] + 1.5f * b[i];
         fails += cmp_arr(isa, "vec_axpy", out, ref, n);
+    }
+
+    /* Misaligned pass: every buffer offset by 1..3 floats. Legacy-SSE
+     * memory operands (mulps/addps with a mem source) fault unless the
+     * address is 16-byte aligned, which is how the SSE2 q-dot and vec
+     * kernels crashed on unaligned activations before they loaded with
+     * movups. Aligned-only testing cannot see that class of bug. */
+    {
+        int off;
+        const int mn = 256;   /* multiple of 32 for the quantised dots */
+        const int en = 255;   /* odd tail length for the elementwise ops */
+        for (off = 1; off <= 3; off++) {
+            const float *ao = a + off, *bo = b + off, *wo = w + off;
+            float *oo = out + off, *ro = ref + off;
+            char opn[16];
+
+            snprintf(opn, sizeof(opn), "dot_f32u%d", off);
+            fails += cmp_rel(isa, opn, g_kern.dot_f32(ao, bo, mn),
+                             qw4_dot_f32_scalar(ao, bo, mn));
+            snprintf(opn, sizeof(opn), "dot_q8u%d", off);
+            fails += cmp_rel(isa, opn, g_kern.dot_q8(ao, q8, mn),
+                             qw4_dot_q8_scalar(ao, q8, mn));
+            snprintf(opn, sizeof(opn), "dot_q4u%d", off);
+            fails += cmp_rel(isa, opn, g_kern.dot_q4(ao, q4, mn),
+                             qw4_dot_q4_scalar(ao, q4, mn));
+
+            qw4_rmsnorm_scalar(ro, ao, wo, en, 1e-6f);
+            g_kern.rmsnorm(oo, ao, wo, en, 1e-6f);
+            snprintf(opn, sizeof(opn), "rmsnormu%d", off);
+            fails += cmp_arr(isa, opn, oo, ro, en);
+
+            memcpy(oo, ao, (size_t)en * sizeof(float));
+            g_kern.vec_add(oo, bo, en);
+            for (i = 0; i < en; i++) ro[i] = ao[i] + bo[i];
+            snprintf(opn, sizeof(opn), "vec_addu%d", off);
+            fails += cmp_arr(isa, opn, oo, ro, en);
+
+            memcpy(oo, ao, (size_t)en * sizeof(float));
+            g_kern.vec_scale(oo, 1.5f, en);
+            for (i = 0; i < en; i++) ro[i] = ao[i] * 1.5f;
+            snprintf(opn, sizeof(opn), "vec_scal%d", off);
+            fails += cmp_arr(isa, opn, oo, ro, en);
+
+            for (i = 0; i < en; i++) oo[i] = (float)((i * 37) % 400 - 200) * 0.05f;
+            memcpy(ro, oo, (size_t)en * sizeof(float));
+            qw4_vec_sigmoid_scalar(ro, en);
+            g_kern.vec_sigmoid(oo, en);
+            snprintf(opn, sizeof(opn), "vec_sigm%d", off);
+            fails += cmp_arr(isa, opn, oo, ro, en);
+
+            for (i = 0; i < en; i++) oo[i] = (float)((i * 37) % 400 - 200) * 0.05f;
+            memcpy(ro, oo, (size_t)en * sizeof(float));
+            qw4_vec_silu_scalar(ro, en);
+            g_kern.vec_silu(oo, en);
+            snprintf(opn, sizeof(opn), "vec_silu%d", off);
+            fails += cmp_arr(isa, opn, oo, ro, en);
+
+            memcpy(oo, ao, (size_t)en * sizeof(float));
+            g_kern.vec_axpy(oo, 1.5f, bo, en);
+            for (i = 0; i < en; i++) ro[i] = ao[i] + 1.5f * bo[i];
+            snprintf(opn, sizeof(opn), "vec_axpy%d", off);
+            fails += cmp_arr(isa, opn, oo, ro, en);
+        }
     }
 
     free(a); free(b); free(w); free(ref); free(out); free(q8); free(q4);
