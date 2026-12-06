@@ -158,10 +158,14 @@ static void pf_report(const qw4_state *s)
         fprintf(stdout, "  %-6s %8.2f ms/token %5.1f%%\n", pf_name[k],
                 s->pf_ms[k] / n, sum > 0.0 ? 100.0 * s->pf_ms[k] / sum : 0.0);
     if (s->pf_layers > 0 && s->pf_union_bytes > 0.0) {
+        /* Total bytes over total moe seconds, and per-token bytes over
+         * per-token ms: pairing a total with a per-token figure inflates the
+         * rate by the token count, which is what the check below caught the
+         * first time this line was written. */
         double ms_tok = s->pf_ms[PF_MOE] / n;
+        double sec = s->pf_ms[PF_MOE] / 1000.0;
         double mib_tok = s->pf_union_bytes / (MOE_MIB * n);
-        double gib_s = ms_tok > 0.0
-                     ? s->pf_union_bytes / MOE_GIB / (ms_tok / 1000.0) : 0.0;
+        double gib_s = sec > 0.0 ? s->pf_union_bytes / MOE_GIB / sec : 0.0;
         fprintf(stdout,
                 "  moe reads: %.1f experts/layer/chunk, %.1f MiB/token, "
                 "%.2f GiB/s over the moe phase\n",
