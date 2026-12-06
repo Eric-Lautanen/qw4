@@ -367,6 +367,12 @@ single-thread strided rate, so the number to carry across is the ratio, not the
 milliseconds. The 160 MB sequential stream (14.7 GB/s) is the single-thread DRAM
 reference; `contig-1`/`contig-8` fit in L2/L3 and are not.
 
+The same layout governs prefill, and there it matters more: a 512-token chunk
+spends 118.9 of its 147.8 ms/token in `moe` (the `QW4_PHASE` split buffy ran on
+2026-12-05), so expert reads are the dominant term in *both* phases, and a
+layout change moves both. Later measurements of the whole batch should keep
+that in view before any tiled-GEMM work on the projections.
+
 **Fix:** store the experts expert-major, `[256][rows][ff]`, so a slab is
 contiguous. That is a converter layout plus a loader descriptor change: no
 arithmetic, no quality change, no new kernel. It also makes the rejected rolling
