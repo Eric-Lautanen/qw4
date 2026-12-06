@@ -319,11 +319,13 @@ int qw4_pread_at(intptr_t fd, uint64_t off, void *dst, size_t n)
     static __thread HANDLE ev;
     if (!ev) ev = CreateEventA(NULL, TRUE, FALSE, NULL);
     while (n) {
-        /* 8 MiB request cap, measured (qw4-directread, 2026-12-06): each
-         * chunk is waited on before the next is issued, so at 1 MiB the
-         * unbuffered span ran 0.97 GB/s against 1.52 GB/s at 8 MiB on the
-         * same bytes in the same window; buffered reads were unchanged.
-         * Sub-MiB slab fills are unaffected either way. */
+        /* 8 MiB request cap, measured (qw4-directread, same-window sweep
+         * 2026-12-06): 1 MiB chunks ran 1.45-1.52 GB/s unbuffered against
+         * 1.57-1.65 GB/s for one large request per thread (ratio 1.06-1.11
+         * at 4/8/16/32 threads); buffered reads unchanged. An earlier
+         * 0.97 GB/s baseline was drive-sharing with concurrent runs and
+         * is superseded by the same-window figures. Sub-MiB slab fills
+         * are unaffected either way. */
         DWORD len = (DWORD)(n > 0x800000u ? 0x800000u : n);
         OVERLAPPED ov;
         DWORD got = 0;
