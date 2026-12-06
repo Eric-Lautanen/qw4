@@ -13,6 +13,48 @@ for the ordering below: the stage-0 kernel gate is what makes a later conversion
 cheap, and the quality gate in §4 is what decides whether 3.25 keeps the answer
 intact rather than being an approximate stand-in.
 
+## Pinned goal for the round after 4-bit
+
+Pinned by the Human 2026-12-06. It starts only once the q4 container has landed
+and been measured — `--verify` plus the per-tensor dtype diff against
+`build/audit/plan-full.txt`, selftest on every ISA tier, the README size, and a
+ppcheck and chunk-64 prefill number on a quiet box. Until those are quoted there
+is no baseline to compare a 3-bit container against, so the round cannot start.
+
+**The goal is to settle `--expert-q3` on this box with numbers that stand, in
+either direction** — not to ship 3 bits. Three outcomes, any of which ends it:
+
+| outcome | bar | what lands |
+|---|---|---|
+| ship | unpack cheap on all four tiers; ΔNLL ≤ +0.03; prefill ≥ 15% faster at chunk 64 | `--expert-q3`, default proposed |
+| flag only | same kernels; ΔNLL +0.03…+0.06 | the flag, the cost documented, never default |
+| kill | ΔNLL > +0.06, or the unpack eats the byte saving so the projected prefill gain is < 8% | the number and this document, no code |
+
+The −35% byte figure is the whole mechanism (§0), so a 15% wall-clock prefill
+win at chunk 64 is the smallest result that shows the mechanism reached the
+phase; below 8% the unpack is paying for itself and the format is not the lever.
+
+Order, because each step can end it cheaply:
+
+0. **Kernel gate and one slab's timing**, no 33 GB conversion — §2. This is the
+   step that makes a later conversion cheap, and it is where the codebook
+   evidence in §4.1 says a uniform 3-bit scalar should still win.
+1. **Convert expert slabs only**, everything else stays q4 — §1. Of the plan's
+   35,772 MB, 33,575 MB is q4 and the expert slabs are the bulk of it; the
+   12.8 GB PLE table and the 244 q8 tensors do not move, so the cut lands on the
+   expert share alone rather than on the container total.
+2. **Quality**: ppcheck ΔNLL against the q4 number, per-tensor relative RMS,
+   top-1 as information only — §4.
+3. **Speed**: chunk-64 prefill on a quiet box under the benchlock, same command
+   as §0, only the container changed.
+4. **Only then** the 3.375 bpw per-32 sub-scale variant, and only if §4 lands in
+   the +0.03…+0.06 band.
+
+Out of scope for the round: MTP (parked, with its break-even now recorded in
+`docs/experiments.md`), vision (skipped by the converter, 333 tensors), the fill
+path (measured, nothing left in it), and any change to the default container
+before the q4 numbers are written down.
+
 ---
 
 ## 0. The number this is chasing
