@@ -309,41 +309,73 @@ ISA tiers plus scalar twins per R2 — days of asm, for a cold-regime win
 only (halved slab faults; warm is kernel-bound). Recorded so the format
 choice is made with the kernel cost attached.
 
-## Unmeasured but arithmetic-clear: the expert slab is a column stripe
+## Measured: the expert slab is a column stripe, and it costs 3-4x the bandwidth
 
 `qw4 inspect` on the slim / `--hc-q8` container:
 
 ```
-blk.N.moe.exp.gate  dt=2 [2048 x 131072]  160 MB
-blk.N.moe.exp.up    dt=2 [2048 x 131072]  160 MB
-blk.N.moe.exp.down  dt=2 [512  x 524288]  160 MB
+blk.N.moe.exp.gate  dt=2 [2048 x 131072]  160 MiB
+blk.N.moe.exp.up    dt=2 [2048 x 131072]  160 MiB
+blk.N.moe.exp.down  dt=2 [512  x 524288]  160 MiB
 ```
 
 131072 is 256 experts x ff 512, and `qw4_matvec_multi(..., col, col + ff)`
-selects expert *e* as columns `[e*512, (e+1)*512)`. So one expert's gate slab is
-2048 rows of 512 q4 values — 288 bytes — with a row stride of 73,728 bytes. The
-same holds for `up`; `down` is 512 rows of 2048 columns on the same 72 KB
-stride.
+selects expert *e* as columns `[e*512, (e+1)*512)`. 2048 x 131072 elements in
+160 MiB is 0.625 bytes per element (20 per 32), so one expert's gate slab is
+2048 rows of 512 q4 values = **320 bytes on an 81,920-byte row stride**, and
+`up` is the same shape. `down` is 512 rows of 2048 values = 1280 bytes on a
+327,680-byte stride. (An earlier revision of this section said 288 bytes on
+73,728, which is the 4.5-bit arithmetic; the container's own byte count says 5
+bits. Everything below is on the corrected geometry.)
 
-A token therefore walks 40 layers x 8 experts x 3 matrices ~ 960 such slabs.
+A token walks 40 layers x 8 experts x 3 matrices = 960 such slabs, 614 MB.
 Each moves the right number of bytes (640 KB) but as 2048 (or 512) separate
-288-byte touches on a 72 KB stride, which no hardware prefetcher follows. That
-is consistent with the phase clock: `moe` 61 ms/token at 12.5 GB/s while `bench`
-measures 34 GB/s on the same q4 kernel with a contiguous matrix, and it is also
-why prefetching expert pages cost more than it saved — the helper walks one page
-per 288 bytes.
+320-byte touches on an 80 KB or 320 KB stride, which no hardware prefetcher
+follows. The phase clock agrees: `moe` 61 ms/token is 12.8 GB/s on the expert
+half, against the 43 GB/s the `mix` phase reaches when it streams a contiguous
+matrix, and it is why prefetching expert pages cost more than it saved — the
+helper walks one page per 320 bytes.
 
-**Test that would confirm it, with no conversion:** a read-only probe that reads
-one expert's slab both ways from a warm page cache — the kernel's strided walk,
-and the same bytes as one contiguous 640 KB run — and compares bytes/second. If
-the strided form loses badly, the layout is the cost and the kernel is not.
+**Measured 2026-12-05, with no conversion.** A read-only in-process probe
+(`build/scratch/stripes.c`, removed after use) allocates a span the size of the
+tensor, walks one expert's slab the way the kernel does — rows ascending at the
+tensor's stride, `rowbytes` per touch — and compares it against the same number
+of bytes walked contiguously. Seven interleaved reps, medians, single thread,
+160 MB span so nothing stays resident in L3. AMD Ryzen 7 8840HS (Zen 4), 16
+logical cores, win32/mingw, 8.6 GB free, no other process, run under
+`tools/benchlock.sh`.
 
-**Fix if it confirms:** store the experts expert-major, `[256][rows][ff]`, so a
-slab is contiguous. That is a converter layout plus a loader descriptor change:
-no arithmetic, no quality change, no new kernel. It also makes the rejected
-rolling prefetch viable again, because an expert becomes one range instead of
-4608 pages.
+| walk | GB/s | same bytes contiguous |
+|---|---:|---:|
+| gate/up slab, 320 B on 81,920 | **3.86** | 15.89 (4.1x slower) |
+| `down` slab, 1280 B on 327,680 | **5.36** | 15.87 (3.0x slower) |
+| gate/up, 2 adjacent experts (640 B) | 2.92 | 16.11 (5.5x slower) |
+| `down`, 2 adjacent experts (2560 B) | 5.15 | 16.10 (3.1x slower) |
+| 160 MB sequential stream (DRAM reference) | 14.7 / 10.4 | — |
 
-**Expected size, if a slab then reaches the bench rate:** moe 61 -> ~22 ms of a
-183 ms token, about +21% decode. That is the same order as the hc-q8 win, for a
-layout change rather than a kernel project.
+Two things matter beyond the headline ratio:
+
+- **Widening the touch does not recover the bandwidth.** 640 bytes per row on
+the gate stride measured 2.92 GB/s, *worse* than 320, and 2560 on the `down`
+stride was flat at 5.15. So this is not a fixed per-touch cost that wider chunks
+amortise; it is the stride. A first sweep on the older (wrong) geometry says the
+same: 4096 bytes per touch on a 72 KB stride still ran 6.5 GB/s, while 288 bytes
+on a 4 KB stride ran 10.8.
+- **The probe is single-threaded and the engine is not.** `moe`'s 61 ms over
+614 MB of expert traffic is 12.8 GB/s at 12 threads, about 2.7x the
+single-thread strided rate, so the number to carry across is the ratio, not the
+milliseconds. The 160 MB sequential stream (14.7 GB/s) is the single-thread DRAM
+reference; `contig-1`/`contig-8` fit in L2/L3 and are not.
+
+**Fix:** store the experts expert-major, `[256][rows][ff]`, so a slab is
+contiguous. That is a converter layout plus a loader descriptor change: no
+arithmetic, no quality change, no new kernel. It also makes the rejected rolling
+prefetch viable again, because an expert becomes one 640 KB range instead of
+2048 pages.
+
+**Expected size:** the expert half of `moe` is ~48 of the 61 ms. Streaming it at
+even 25 GB/s — well under the 43 GB/s `mix` already reaches — takes 614 MB to
+~25 ms, so `moe` lands near 38 ms and a 183 ms token near 160 ms: **about +14%**,
+with +20% the optimistic end. That is less than the 61 -> 22 ms this section
+previously implied, and still worth doing before any kernel work because it is
+a layout change rather than an arithmetic one.
