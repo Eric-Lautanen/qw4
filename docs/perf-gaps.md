@@ -355,3 +355,40 @@ expert traffic per token in 61 ms, i.e. 12.8 GB/s, while `bench` measures 34-37
 GB/s on the same q4 kernel over a contiguous matrix. With contiguous slabs the
 remaining candidates are page-cache residency (33 GB container, 15.3 GB RAM),
 the pread fill, and thread scaling — not arithmetic, and not layout.
+## Measured: moe's gap is residency and the fill, not compute
+
+With the slabs contiguous (previous section), the open question was why `moe`
+takes 61 ms/token for ~614 MB of expert traffic when `bench` measures 34-37 GB/s
+on the same kernels. A read-only probe in `build/scratch/expertwalk.c` answers
+it: it preads layer 0's three expert tensors into RAM, confirms by measurement
+that the engine's row range `e*ff` addresses the same bytes (so the layout claim
+is verified, not assumed), and walks the experts through the engine's own
+kernels four ways. 12 threads, medians of 9 (8-expert) and 7 (32-expert)
+interleaved reps, under `tools/benchlock.sh`, quiet box, AMD Ryzen 7 8840HS
+(Zen 4), 8.6 GiB free, layer 0 of the `--hc-q8` container:
+
+| walk | 8 experts (15 MiB) | 32 experts (60 MiB, past L3) |
+|---|---:|---:|
+| A single thread, resident | 1.844 ms (7.95 GB/s) | 7.472 ms (7.84 GB/s) |
+| B 12 threads, resident | **0.459 ms (31.9 GB/s)** | **2.089 ms (28.1 GB/s)** |
+| C 12 threads, each slab pread first | 2.560 ms (5.7 GB/s) | 12.226 ms (4.8 GB/s) |
+| D one expert's fill (3 x 640 KiB, parallel pread) | 0.273 ms (6.7 GB/s) | 0.317 ms (5.8 GB/s) |
+| D whole layer, 480 MiB, one pread at a time | 108.6 ms (4.3 GB/s) | 108.0 ms (4.3 GB/s) |
+
+What it settles:
+
+- **Thread scaling is 4.0x (8 experts) / 3.6x (32), measured.** The 2.7x this
+  file used to quote was arithmetic from one single-threaded probe, and it was
+  low.
+- **On resident slabs the walk runs at the bench rate** (31.9 and 28.1 GB/s
+  against `bench`'s 34-37), so the kernels are not what `moe` is losing. The
+  32-expert case is past L3 and gives the same answer, so this is not an
+  L3 artefact.
+- **The fill is the cost.** A token's 8 experts x 3 slabs is 15 MiB per layer,
+  600 MiB over 40 layers, and at the measured 6.7 GB/s single-expert fill rate
+  that is ~90 ms/token - the right order for the measured 61 ms once the engine's
+  `prefetch_experts` overlap is credited. C (no overlap, no hits) is 102 ms.
+- **The ceiling, if every routed slab were resident:** B x 40 = 18.4 ms/token,
+  so `moe` 61 -> ~18 ms would take a 183 ms token to ~140 ms, about **+30%**
+  decode. That is the largest single number left on the table and it needs no
+  kernel: it needs hit rate (arena size) and overlap (prefetch, `O_DIRECT`).
