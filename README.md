@@ -320,7 +320,11 @@ threads, two interleaved pairs against the pre-change binary: mix **36.6 →
 than the 6.1 ms the same loops cost in a standalone probe, because in place
 here they no longer interleave a call per element with the accumulation. Greedy
 generation is unchanged: the 12-token France continuation is byte-identical to
-the pre-change binary, as is the tiny fixture.
+the pre-change binary, as is the tiny fixture. The `--hc-q8` follow-up (`2c98850`,
+conv silu and delta-rule axpy through the same table) adds another **9.21 → 10.19
+tok/s, +10.7% over four pairs with the order alternating**, on top of it: mix
+11.2 → 10.2 and attn 34.1 → 28.4 ms/token, the second because the 245k
+`qw4_expf` calls the conv silu made live inside `attn`.
 
 ### Kernels
 

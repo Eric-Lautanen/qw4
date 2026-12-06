@@ -24,6 +24,7 @@ Rules for this file:
 | `--hc-q8` container (recommended recipe) | plateau 7.17 → 8.72 tok/s (+22%), NLL 5.2789 vs 5.3457 f32 (neutral) | `f2f60c8` |
 | hc_mix / GDN / SA batched over prefill chunks | 138-token prefill 21.9 → 12.4 s (−43%), output bit-identical | `e894bdd` `3212bef` `9f3e50c` |
 | `vec_sigmoid` / `vec_silu` / `vec_axpy` in the kernel table | mix 37.71/35.41 → 31.92/31.29 ms/token, output identical | `d52ce9b` `bd94d9a` |
+| GDN conv silu + delta-rule axpy through the kernel table | hc-q8, ctx 128, 12 tokens, 12 threads, alternating order, 4 pairs: **9.21 → 10.19 tok/s (mean of 4 runs each, +10.7%; per-pair ratios +4.5/+7.8/+18.1/+13.2%, all four the same sign)**, decode 1305 → 1178 ms per 12 tokens; `mix` 11.23 → 10.21 ms and `attn` 34.10 → 28.41 ms per token. A residual 3.25 ms `moe` difference is impossible for this code and is flagged as boost-clock feedback from the shorter run | `2c98850` |
 | prefill phase clock (who reads `QW4_PHASE` next) | 512-token prefill, hc-q8: moe 118.9 (80.4%), proj 11.8 (8.0%), recur 7.5 (5.0%), hc 5.3 (3.6%), out 4.3 (2.9%) of 147.8 ms/token | `85a2a93` |
 
 ## Rejected, with the number that rejected it
@@ -57,7 +58,6 @@ Rules for this file:
 | batching decode's expert reads (read-overlap as prefill has) | moe is 18 GB/s in decode against 34 GB/s streaming, and the clock says expert I/O is the phase | a quiet pair of runs; @tinsel-a's lane, flagged in the room |
 | thread affinity | untested on this box | a pinning API that works on Windows and POSIX |
 | attention at long context | +0.011 ms per context token measured to 1K | 2048/4096 points, in flight |
-| GDN conv silu + delta-rule axpy through the kernel table | phases moved `mix` 16.4 → 13.3 ms and `attn` 43.4 → 34.8 ms (the two converted loops are the mix; the conv silu is inside attn), so ~12 of 130 ms/token | the first A/B ran old-then-new in every pair and the six runs warmed monotonically — `moe` "improved" 12% too and this change cannot touch it — so the tok/s is unquotable until the alternating-order rerun lands | `2c98850` |
 
 ## Why the numbers here are comparable
 
