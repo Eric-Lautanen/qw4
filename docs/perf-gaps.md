@@ -132,8 +132,13 @@ that decision is correct and now measured, not assumed.
    path through `qw4_matvec`. It is also the honest alternative to the GPU: same
    target (the compute-bound dense work), no 512 MB ceiling, no new runtime.
 2. Tiled GEMM for prefill (item 2), on top of VNNI: 3–7x reported.
-3. 3-bit expert slabs — still the only decode lever, because decode is disk-bound
-   and no instruction set fixes that.
+3. 3-bit expert slabs — **closed on quality** (`docs/experiments.md`: uniform q3
+   ΔNLL +0.0952 against a +0.06 reject band), not a standing lever. Reopening
+   needs a scale/alphabet that beats 0.30 relRMSE without giving the bytes back,
+   and the engine-side support no longer exists either: reopening starts from
+   the format spec in `docs/q3-expert-slabs.md` (128 elements in 52 bytes, 2-bit
+   lows in 0–31, 1-bit highs in 32–47, f32 scale at 48, `d*(lo+4*hi-3)`,
+   3.25 bpw), not from a conversion.
 4. A real accuracy suite, because every quantisation claim in this repo is
    currently a single-prompt spot check.
 
