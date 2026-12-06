@@ -44,7 +44,9 @@ ctx 4096, interleaved 16/48-token generations under a room
 `machine:bench` claim — steady decode ≈ **3.6–5.9 tok/s** under 98%
 RAM (interleaved `(T48−T16)/32`, pairs 3.60 / 5.89 — a floor under
 page-cache pressure, not comparable to the ctx-128 plateau numbers
-above); quiet-box re-run (RAM ~40%): 48-token decode wall 4.74 and
+above); quiet-box re-run (RAM ~40% on this 16 GB machine against the
+35.78 GB container — a bigger machine reads page-cache hits and a
+different number): 48-token decode wall 4.74 and
 4.75 tok/s in both runs, pair-1 differenced 4.96 tok/s (one
 16-token outlier at 8625 ms voids pair-2 differencing), prefill
 685 tokens in 94–117 s. The 2.2273 baseline is protocol-depth
