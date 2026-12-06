@@ -467,3 +467,40 @@ A six-rep set taken earlier was void and is not quoted: another agent's `qw4`
 was in flight (load 71, 0.45 GiB free) and identical flags gave 3.13/5.69/4.52
 tok/s. The table above is the quiet-box rerun, and the hit rates were the same
 in both windows, which is what counted instrumentation is for.
+
+## Measured: length does not decay decode, cache state does
+
+The open question after the cold/warm split was whether a long generation
+decays toward the streaming floor, since a token that misses most of its slabs
+is bounded by the drive at ~1.4 tok/s. `tools/benchrun.c` answers it with the
+plateau rule (discard until two runs agree within 5%, then take the median of
+the next few), hc-q8 container, France prompt, `--temp 0`, 12 threads, quiet
+box (claim free, no `qw4` alive, 8.9-9.2 GB free):
+
+| series | per-rep decode tok/s | plateau |
+|---|---|---:|
+| 16 tokens, ctx 128 | 3.31, 8.66, 8.42, 8.72, 7.97 | 8.42 (spread 7.97-8.72) |
+| 128 tokens, ctx 512 | 6.94, 6.96, 7.22 | 7.09 |
+| 512 tokens, ctx 1024 | 9.71, 9.11, 8.92 | 9.02 (floor: not converged) |
+
+**The inversion is the finding.** 128 tokens came back *slower* than 16 and 512
+faster than both, which cannot be a length effect: the 128-token series ran
+first on a cache the 16-token series had partly filled, then swept four times
+the bytes and cooled it; the 512-token series ran after both and found the hot
+set resident. Whole-run averages cannot separate length from cache state, and
+this is the same trap `benchrun.c`'s header describes for A/B protocols - an
+honest miss here, since the hypothesis was that a long run degrades.
+
+What it does settle: **there is no evidence of decay toward the 1.4 tok/s the
+device alone allows.** Steady decode sits at 7-9.7 tok/s depending on how much
+of the hot set the page cache holds, against 3.31 for the first rep of a cold
+window. Measuring decay *within* a run needs a per-token timing series, and the
+engine prints only per-run averages (`QW4_PHASE` included), so that instrument
+does not exist yet and no claim about within-run slope should be made without
+it.
+
+Consequence for the byte-reduction work: if the steady state is 7-9.7 tok/s and
+not streaming, q3 slabs buy less than the cold-path arithmetic (300 -> 200 ms)
+suggests. They still pay where the arithmetic came from - prefill and a cold
+start - but decode at plateau is not I/O bound enough for 35% fewer expert
+bytes to show up as 35% more tokens.
