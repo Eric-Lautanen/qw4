@@ -359,7 +359,7 @@ the pread fill, and thread scaling — not arithmetic, and not layout.
 
 With the slabs contiguous (previous section), the open question was why `moe`
 takes 61 ms/token for ~614 MB of expert traffic when `bench` measures 34-37 GB/s
-on the same kernels. A read-only probe in `build/scratch/expertwalk.c` answers
+on the same kernels. The `tools/expertwalk.c` probe (built as `qw4-expertwalk`) answers
 it: it preads layer 0's three expert tensors into RAM, confirms by measurement
 that the engine's row range `e*ff` addresses the same bytes (so the layout claim
 is verified, not assumed), and walks the experts through the engine's own
@@ -392,3 +392,7 @@ What it settles:
   so `moe` 61 -> ~18 ms would take a 183 ms token to ~140 ms, about **+30%**
   decode. That is the largest single number left on the table and it needs no
   kernel: it needs hit rate (arena size) and overlap (prefetch, `O_DIRECT`).
+
+Run it: `qw4-expertwalk <container.qw4> --experts 8 --reps 9` under the bench
+lock (add `--experts 32` for the past-L3 case); `qw4-expertwalk <c> --dry-run`
+resolves the geometry without reading a byte of weights.
