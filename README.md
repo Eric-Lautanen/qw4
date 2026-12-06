@@ -114,17 +114,32 @@ warming its own file first so a new file's first touch is not part of the number
 - **The hyper-connection matrices are the largest single traffic item, and
   they are still f32 by default**: 1.31 GB read every token, 39% of the
   3.37 GB a token moves (see `QW4_PHASE=1` below). `--hc-q8` requantises
-  them to 0.37 GB/token (file 34.7 → 33.8 GB): the mix phase drops
-  35 → 16 ms/token warm (both with blocked partitioning) and a 138-token
-  prefill dropped 35.8 → 30.6 s (−15%, interleaved, identical input tokens,
-  strided partitioning at the time), while warm decode on a short prompt
-  was unchanged within noise (5.48 vs 5.54 tok/s — MoE page-fault variance
-  masks it). `--hc-q4` (0.20 GB/token) is faster still (mix 35 → 12 ms/token
+  them to 0.37 GB/token (file 34.7 → 33.8 GB): **mix 37.2 → 14.6 ms/token and
+  decode 7.17 → 8.72 tok/s (+22%)**, measured at plateau. Three consecutive
+  runs of each container in one window: slim 7.13, 7.17, 7.19 against hc-q8
+  8.65, 8.72, 8.90 (ctx 128, `The capital of France is`, 16 tokens, `--temp 0`,
+  12 threads); the phase clock on the same runs gives mix 37.2 → 14.6, attn
+  39.9 → 39.9, moe 65.4 → 61.1, head 12.8 → 12.6 ms. An earlier version of this
+  paragraph said warm decode was unchanged (5.48 vs 5.54) — that was a two-run
+  comparison in a thrashed cache, and the clock shows what it hid: a 1.31 GB
+  phase cut to 0.37 GB, which is 22% of a token. A 138-token prefill dropped
+  35.8 → 30.6 s too (−15%, identical input tokens, strided partitioning at the
+  time). **Do not A/B this by alternating containers.** Alternating them
+  re-faults each one's slab set and both collapse to ~1.9 and ~2.2 tok/s: the
+  16 runs behind the numbers above produced exactly that whenever the two were
+  interleaved, and the trustworthy pairs are consecutive runs of one container,
+  repeated in a second window. `--hc-q4` (0.20 GB/token) is faster still (mix 35 → 12 ms/token
   warm, warm decode 8.15 → 9.4 tok/s, cold-evicted wall −8%) but costs
   measurable quality: `qw4-ppcheck` on README.md (240 scored tokens) gives
-  mean NLL 5.183 (f32) / 5.142 (q8) / 5.605 (q4) — q8 is quality-neutral on
-  this text, q4 is +0.42 nats. The q8 variant is the recommended form of
-  this lever; q4 remains an explicitly-flagged trade.
+  mean NLL **5.346 (f32) / 5.279 (q8)** over the same 224 scored tokens of this
+  file's text at 12 threads (241 read), on the regenerated container: q8 is
+  neutral, not a trade, and it is slightly *better* here, which is what noise
+  looks like at this sample size. The q4 figure of 5.605 came from an earlier
+  revision of this text whose f32 baseline was 5.183 (+0.42 nats), so it is a
+  different baseline and is quoted for its sign, not for subtraction. The q8
+  container is the recommended one for this machine: −22% file, +22% warm
+  decode, unchanged attention and head numbers; q4 remains an
+  explicitly-flagged trade.
 - **After that, what is left is small.** The slim container is 32.6 GB of q4,
   400 MB of q8 (`gdn.qk/v/z` and a few others) and 1.46 GB of f32, of which
   the hyper-connections are 1.31 GB. Going below the slab types it has means
