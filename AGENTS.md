@@ -432,6 +432,15 @@ after ~28 GB). Rules:
   limiter in the reader, not a smaller read), streaming in bounded chunks
   with per-tensor progress printed so a stall is visible. If the machine
   becomes unusable, halve the cap — do not push through.
+- **Disk hygiene for experiments:** one large derived container at a time.
+  Converted `.qw4` files are regenerable from the retained BF16 source in
+  ~25 min, so they are disposable: record the measurements (ppcheck,
+  depth points, relRMSE), then delete the old container *before* writing
+  its replacement — never accumulate multiple 30 GB+ variants, and never
+  start a conversion whose output would sit beside the previous one.
+  Download caches (e.g. `hf`'s `.cache` blob store) are deleted once the
+  files they fetched are verified in place. The BF16 source itself is the
+  retained asset; everything derived from it is scratch with a name.
 - **Credentials:** tokens ride in the environment only — never on a
   logged command line, never in a committed file, never in chat. Delete
   scratch download scripts when done (R1); they must not embed secrets.
