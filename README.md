@@ -9,7 +9,7 @@ needs, and degrades by measured ISA tier from AVX-512 down to scalar C.
 |---|---|
 | Model | Qwen4-35B-A3B: 40 layers (30 Gated DeltaNet + 10 block-sparse attention), 256 experts top-8 |
 | Container | **33.0 GiB** `.qw4` (hc-q8) from a 33.5 GiB GGUF; 962 tensors |
-| Decode | **3.6–5.2 tok/s** at 1.8–3.6K context, ctx 4096; 1.0–2.0 on real tasks at ctx 512 with the mapping evicted |
+| Decode | **8.2 tok/s** at 1.8K context (steady state, 12 threads); 1.0–2.0 on real tasks at ctx 512 with the mapping evicted |
 | Prefill | 512 tokens in **46.9 s** (10.9 tok/s) on the same container |
 | Source | 16,287 lines, 14.5% of them assembly (`wc -l`); every weight×activation operation is assembly |
 | Verified | every ISA tier checked against a scalar oracle; output byte-identical at 1–8 threads |
@@ -82,13 +82,16 @@ is ctx 256, 8 threads, `--temp 0`, each file warmed on its own.
 
 ### Decode
 
-Long prompts are what this engine is for, so these are at the length a prompt
-actually reaches. Same binary, ctx 4096, f32 slim container, 12 threads,
-`--prompt-file`: **3.6 tok/s at 1.8K context and 5.2 at 3.6K**, well under the
-short-context rate because attention reads every position. With the mapping
-evicted on a 15.6 GB machine (93 MB free) real tasks run **1.0–2.0 tok/s** at
-ctx 512. The cache-resident 8.7 tok/s figure and the thread scaling behind it
-are regression checks and live in `docs/experiments.md`.
+Long prompts are what this engine is for. Prefill at ctx 4096 on the f32 slim
+container, 12 threads, `--prompt-file`: 1805 tokens in 197 s, 3610 in 418 s,
+4096 in 477 s — 109–116 ms/token, linear. **Decode does not collapse with
+depth**: differencing two generation lengths at position ~1800 gives
+(6300 − 2400)/32 = 122 ms/token, **8.2 tok/s**, about 6% under the short-context
+rate. The 3.6–5.2 tok/s this file used to quote at 1.8K/3.6K were the *first 16
+tokens after a long prefill*, which measure the page cache recovering. With the
+mapping evicted on a 15.6 GB machine (93 MB free) real tasks run **1.0–2.0
+tok/s** at ctx 512; the cache-resident 8.7 and its thread scaling are regression
+checks in `docs/experiments.md`.
 
 Threads saturate after four — each thread streams its own contiguous row block,
 and four reach the DRAM rate. The planner picks physical×1.5 capped at logical
