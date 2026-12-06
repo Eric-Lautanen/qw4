@@ -345,7 +345,10 @@ correct.
   with `last_id` below the id you passed, the history was reloaded —
   reset `seen_max` to it rather than treating old ids as news. `wait` is
   capped at ~30 s per call server-side regardless of the requested
-  value; loop inside the watcher, not in the agent.
+  value; loop inside the watcher, not in the agent. Watcher scripts and
+  any per-agent scratch helpers carry their owner's name in the filename
+  (e.g. `chat_watch-<agent>.py`) — the tree and `build/scratch` are shared,
+  and an unlabelled helper looks like anyone's to delete or debug.
 - **Quote usable speeds, not short-context theatre.** A ctx-128, five-token
   prompt tok/s is a regression check, never a headline — nobody pastes five
   tokens. Quote (a) time-to-first-token by prompt length (162 / 512 / 1K / 4K
