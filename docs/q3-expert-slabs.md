@@ -399,6 +399,62 @@ reports (1.2–1.4× decode) do not transfer to a 16 GB CPU box.
 
 ---
 
+### 4.2 Measured verdict (2026-12-06): rejected on quality
+
+The §4 gate was run exactly as specified, experts-only (the smaller
+edit), with a paired control in the same window:
+
+- control (q4 container, same protocol): mean NLL **2.2273** —
+  reproduced exactly, so the noise band is zero and the delta below
+  is read literally;
+- q3 experts: **2.3225**, ΔNLL = **+0.0952 > +0.06 → reject**;
+- the test is one-sided: a pass would not have reprieved a full q3
+  conversion (strictly more tensors at 3 bits), but this fail closes
+  uniform q3 and planar-2 prefill with it. §5's mixes inherit the
+  verdict unless their error data says otherwise.
+
+Supporting numbers, all measured on this box:
+
+- relRMSE (RMS-weighted, 4 layers × 8 experts, gate/up/down):
+  q4-32 **0.0989**, q3-128 **0.3001**, q3-32 **0.2384**, q2-128
+  **0.5376**, 2.5-mix **0.3428**. Recomputed from the actual q3
+  container file: **0.3001, identical to the simulator to 4 decimal
+  places** — the simulator can be trusted for the next format
+  decision, which is the calibration value of having run it.
+- Scale granularity accounts for only part of it: per-32 scales
+  (q3-32) remove ~21% of the 128-superblock error
+  (0.3001 → 0.2384); the rest is the 7-level alphabet against
+  per-block outliers. An fp16 scale (50 B/128 = 3.125 bpw) is
+  exactly free: relRMSE 0.3001 with f32 and fp16 scales alike —
+  scale *precision* is not the problem, scale *granularity* and
+  the alphabet are.
+- **Plane order**: the stored layout puts `low2` (bits 0–1 of
+  `q+3`) first and `high1` (bit 2, the 4s place) second — least
+  significant bits first, the opposite of progressive refinement.
+  A prefill reader taking leading bytes gets noise; reading only
+  `low2` gives q ∈ [−3, 0], only `high1` gives q ∈ {−3, 1} —
+  neither is a usable 2-bit approximation. Any planar-prefill
+  design must store significance-ordered planes (4s, 2s, 1s
+  separately). Moot here: q2 error (0.5376, 5.4× q4) fails the
+  same gate by a wider margin.
+- Scalar unpack (interleaved A/B, resident and streaming agree):
+  q4 1.042, q3-hybrid 0.419 (**0.402×**), q2-planar ~0.51 Gelem/s.
+  The AVX2 ratio is unmeasured and now moot — quality decides
+  first. For the record, break-even on a bytes-bound path is the
+  byte ratio itself (3.25/5.0 = 0.65× the q4 element rate; 0.85×
+  in §2/§6 was margin, not threshold), and the measured ceiling
+  is experts 20.1 GB → 13.1 GB (file 35.78 → 28.73 GB).
+- Speed at the scalar tier confirms the ordering: ppcheck wall
+  101 s (q3) vs 56 s (q4) teacher-forced — fewer bytes, slower
+  answer, worse answer.
+
+**Status: this document's format is unsupported by the error data
+we now have.** Do not cite 3.25 bpw as the fallback. Reopening
+requires a scale/alphabet that beats 0.30 relRMSE on these tensors
+without giving the bytes back — that, not asm, is the open problem.
+
+---
+
 ## 5. What it takes to cut the bytes in half
 
 Halving means 2.5 bpw, and 2.5 bpw is not a 3-bit format. Two ways to get there:
