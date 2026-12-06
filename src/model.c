@@ -1409,7 +1409,8 @@ typedef struct {
     float *gxb;              /* gathered activations, one row per token */
     float *ggb, *gub, *gob;  /* gate / up / down results */
     float *sdm;              /* shared-expert down result */
-    int b, hc, ne, ff, k, nex;   /* nex = experts, ne = n_embd: not the same thing */
+    float *hxn, *hlo, *hgate; /* batched hc_mix workspace, one row per token */
+    int b, hc, ne, ff, k, nex, rank;   /* nex = experts, ne = n_embd: not the same thing */
 } pref_sc;
 
 static void bind_slot(qw4_state *s, float *slot, int hc, int ne)
@@ -1418,6 +1419,47 @@ static void bind_slot(qw4_state *s, float *slot, int hc, int ne)
     s->xn = slot + (size_t)hc * (size_t)ne;
     s->inject = s->xn + ne;
     s->moe_out = s->inject + ne;
+}
+
+/* Batched hc_mix over the chunk: the two projections (down_inject, up) are
+ * the same matvec_multi shape as the MoE chunk -- weight rows read once
+ * per chunk instead of once per token, activations per token. The norm,
+ * silu and sigmoid-mix remainders are per-token and stay in loops. Same
+ * dots per (token,row) as qw4_hc_mix, so output is identical. */
+static void hc_mix_batch(qw4_state *s, pref_sc *q, const qw4_hc *h)
+{
+    const qw4_config *c = &s->m->cfg;
+    int ne = q->ne, hc = q->hc, b = q->b, rank = q->rank;
+    int hd = ne * hc, i, st, j;
+    float inv = 1.0f / (float)hc;
+
+    for (i = 0; i < b; i++) {
+        float *res = q->slots + (size_t)i * q->per;
+        float *xnh = q->hxn + (size_t)i * hd;
+        for (st = 0; st < hc; st++)
+            g_kern.rmsnorm(xnh + (size_t)st * ne, res + (size_t)st * ne,
+                           h->norm + (size_t)st * ne, ne, c->rms_eps);
+    }
+    qw4_matvec_multi(q->hlo, (size_t)(rank + hc), &h->down_inject,
+                     q->hxn, (size_t)hd, b, 0, rank + hc);
+    for (i = 0; i < b; i++) {
+        float *lo = q->hlo + (size_t)i * (rank + hc);
+        float *inject = q->slots + (size_t)i * q->per + (size_t)hc * ne + ne;
+        for (j = 0; j < rank; j++) lo[j] = silu(lo[j] * inv);
+        for (st = 0; st < hc; st++) inject[st] = 2.0f * sigmoid(lo[rank + st] * inv);
+    }
+    qw4_matvec_multi(q->hgate, (size_t)hd, &h->up,
+                     q->hlo, (size_t)(rank + hc), b, 0, hd);
+    for (i = 0; i < b; i++) {
+        float *mixed = q->slots + (size_t)i * q->per + (size_t)hc * ne;
+        float *xnh = q->hxn + (size_t)i * hd;
+        float *gate = q->hgate + (size_t)i * hd;
+        memset(mixed, 0, (size_t)ne * sizeof(float));
+        for (st = 0; st < hc; st++)
+            for (j = 0; j < ne; j++)
+                mixed[j] += xnh[(size_t)st * ne + j] * sigmoid(gate[(size_t)st * ne + j]);
+        for (j = 0; j < ne; j++) mixed[j] *= inv;
+    }
 }
 
 static void prefill_moe_chunk(qw4_state *s, int l, pref_sc *q)
@@ -1531,6 +1573,7 @@ int qw4_prefill_batch(qw4_state *s, const int *ids, int n, int batch)
     memset(&q, 0, sizeof(q));
     q.per = (size_t)hc * (size_t)ne + 3 * (size_t)ne;
     q.hc = hc; q.ne = ne; q.ff = ff; q.k = k; q.b = batch; q.nex = c->n_expert;
+    q.rank = c->hc_rank > 0 ? c->hc_rank : 256;
     q.slots = (float *)malloc((size_t)batch * q.per * sizeof(float));
     q.rt    = (route *)malloc((size_t)batch * 32 * sizeof(route));
     q.cnt   = (int *)malloc((size_t)(c->n_expert + 1) * sizeof(int));
@@ -1544,8 +1587,12 @@ int qw4_prefill_batch(qw4_state *s, const int *ids, int n, int batch)
     q.gub   = (float *)malloc((size_t)batch * (size_t)ff * sizeof(float));
     q.gob   = (float *)malloc((size_t)batch * (size_t)ne * sizeof(float));
     q.sdm   = (float *)malloc((size_t)batch * (size_t)ne * sizeof(float));
+    q.hxn   = (float *)malloc((size_t)batch * (size_t)hc * (size_t)ne * sizeof(float));
+    q.hlo   = (float *)malloc((size_t)batch * (size_t)(q.rank + hc) * sizeof(float));
+    q.hgate = (float *)malloc((size_t)batch * (size_t)hc * (size_t)ne * sizeof(float));
     if (!q.slots || !q.rt || !q.cnt || !q.start || !q.ptok || !q.pw ||
-        !q.gxb || !q.ggb || !q.gub || !q.gob || !q.sdm) { done = -1; goto out; }
+        !q.gxb || !q.ggb || !q.gub || !q.gob || !q.sdm ||
+        !q.hxn || !q.hlo || !q.hgate) { done = -1; goto out; }
 
     for (off = 0; off < n; off += batch) {
         int b = n - off, base = s->pos;
@@ -1572,10 +1619,17 @@ int qw4_prefill_batch(qw4_state *s, const int *ids, int n, int batch)
                 bind_slot(s, q.slots + (size_t)i * q.per, hc, ne);
                 s->pos = base + i;
                 if (l == c->ple_layer) ple_apply(s, l);
-                qw4_hc_mix(s->xn, s->inject, s->res, &L->hc_attn, ne, hc, c->rms_eps, s->hc_scratch);
+            }
+            hc_mix_batch(s, &q, &L->hc_attn);
+            for (i = 0; i < b; i++) {
+                bind_slot(s, q.slots + (size_t)i * q.per, hc, ne);
+                s->pos = base + i;
                 if (L->is_linear) gdn_forward(s, l); else sa_forward(s, l);
                 qw4_hc_combine(s->res, s->proj, s->inject, ne, hc);
-                qw4_hc_mix(s->xn, s->inject, s->res, &L->hc_ffn, ne, hc, c->rms_eps, s->hc_scratch);
+            }
+            hc_mix_batch(s, &q, &L->hc_ffn);
+            for (i = 0; i < b; i++) {
+                bind_slot(s, q.slots + (size_t)i * q.per, hc, ne);
                 moe_route(s, l, s->xn, q.rt + (size_t)i * 32);
             }
             prefill_moe_chunk(s, l, &q);
@@ -1591,5 +1645,6 @@ out:
     s->res = or_; s->xn = oxn; s->inject = oinj; s->moe_out = omoe;
     free(q.slots); free(q.rt); free(q.cnt); free(q.start); free(q.ptok);
     free(q.pw); free(q.gxb); free(q.ggb); free(q.gub); free(q.gob); free(q.sdm);
+    free(q.hxn); free(q.hlo); free(q.hgate);
     return done;
 }
