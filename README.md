@@ -8,7 +8,7 @@ needs, and degrades by measured ISA tier from AVX-512 down to scalar C.
 | | |
 |---|---|
 | Model | Qwen4-35B-A3B: 40 layers (30 Gated DeltaNet + 10 block-sparse attention), 256 experts top-8 |
-| Container | **33.0 GiB** `.qw4` (hc-q8) from a 33.5 GiB GGUF; 964 tensors |
+| Container | **33.0 GiB** `.qw4` (hc-q8) from a 33.5 GiB GGUF; 962 tensors |
 | Decode | **3.6–5.2 tok/s** at 1.8–3.6K context, ctx 4096; 1.0–2.0 on real tasks at ctx 512 with the mapping evicted |
 | Prefill | 512 tokens in **46.9 s** (10.9 tok/s) on the same container |
 | Source | 16,287 lines, 14.5% of them assembly (`wc -l`); every weight×activation operation is assembly |
@@ -169,7 +169,9 @@ are f32 and were the largest single item — which is why `--hc-q8` exists.
 ### Accuracy
 
 `./build/qw4-ppcheck model.qw4 README.md 240 12` — mean NLL over the same 224
-scored tokens of this file's text, 12 threads:
+scored tokens, 12 threads. Both rows were scored on the **2026-12-05 text of
+this file**; the rewrite changed its token stream, so a re-run is the gate and
+the numbers below are not comparable across revisions:
 
 | container | hyper-connections | mean NLL | ppl | teacher-forced wall |
 |---|---|---:|---:|---:|
@@ -242,9 +244,10 @@ no JSON library, no TLS.
 
 | method | path |
 |---|---|
-| `GET` | `/health`, `/v1/models`, `/v1/models/{id}`, `/v1/admin/stats` |
+| `GET` | `/health` (also `/v1/health`), `/v1/models`, `/v1/models/{id}`, `/v1/admin/stats` |
 | `POST` | `/v1/chat/completions`, `/v1/completions`, `/v1/tokenize`, `/v1/detokenize` |
 | `POST` | `/v1/models/load`, `/v1/models/{id}/unload` |
+| `POST` | `/v1/embeddings` — present so a client gets a clear refusal: this engine has no embedding head |
 
 Streaming is SSE with deltas cut on UTF-8 boundaries. One completion at a time,
 deliberately: a second request queues rather than thrashing the page cache.
