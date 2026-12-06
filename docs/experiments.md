@@ -41,10 +41,13 @@ README.md 240 12`, 224 scored tokens): **mean NLL 2.2273, perplexity
 9.275**, against the voided 5.2789. Depth point on the fixed engine
 (same container): prompt 685 tokens (head -c2000 of the ppcheck text),
 ctx 4096, interleaved 16/48-token generations under a room
-`machine:bench` claim — steady decode `(T48−T16)/32` = **4.47 tok/s**
-by pair means (interleaved pairs 3.60 and 5.89 tok/s; RAM was at 98%
-so page-cache pressure is in these numbers — treat as a floor),
-prefill 685 tokens in 103–132 s. The 2.2273 baseline is protocol-depth
+`machine:bench` claim — steady decode ≈ **3.6–5.9 tok/s** under 98%
+RAM (interleaved `(T48−T16)/32`, pairs 3.60 / 5.89 — a floor under
+page-cache pressure, not comparable to the ctx-128 plateau numbers
+above); quiet-box re-run (RAM ~40%): 48-token decode wall 4.74 and
+4.75 tok/s in both runs, pair-1 differenced 4.96 tok/s (one
+16-token outlier at 8625 ms voids pair-2 differencing), prefill
+685 tokens in 94–117 s. The 2.2273 baseline is protocol-depth
 only; do not price a 3-bit delta against it without this depth point.
 The BF16 converter needed three
 value transforms the GGUF path had folded in earlier — RMSNorm `1+w`,
