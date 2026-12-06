@@ -73,11 +73,12 @@ Current measured state, so nobody has to guess:
 
 | | lines | share |
 |---|---|---|
-| assembly (`kernels_x86_64.S` 794 + `kernels_x86_fallback.S` 957 + `kernels_aarch64.S` 610) | 2361 | 16% |
-| C in `src/` (`*.c` incl. the `kernels_scalar.c` twin + `qw4.h`) | 10179 | 69% |
-| C tooling (`tools/*.c`) | 2267 | 15% |
+| assembly (`kernels_x86_64.S` 794 + `kernels_x86_fallback.S` 957 + `kernels_aarch64.S` 610) | 2361 | 14.5% |
+| C in `src/` (`*.c` incl. the `kernels_scalar.c` twin + `qw4.h`) | 10560 | 64.8% |
+| C tooling (`tools/*.c`) | 3366 | 20.7% |
 
-Measured with `wc -l` on the tree at 14,807 lines total. So: **the math is 100%
+Measured with `wc -l` on the tree at 16,287 lines total (2026-12-06); within
+`src/` alone, assembly is 2361 of 12,921 lines, 18.3%. So: **the math is 100%
 assembly; the program is 16% assembly by line count** — the fallback rung alone
 is 957 lines, because four ISA tiers each have to be spelled out.
 Do not describe it as "assembly-only" — that is false today. The README states

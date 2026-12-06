@@ -8,16 +8,21 @@ needs, and degrades by measured ISA tier from AVX-512 down to scalar C.
 | | |
 |---|---|
 | Model | Qwen4-35B-A3B: 40 layers (30 Gated DeltaNet + 10 block-sparse attention), 256 experts top-8 |
-| Container | **33.0 GB** `.qw4` (hc-q8) from a 33.5 GB GGUF; 964 tensors |
-| Decode | **8.65–8.90 tok/s**, ctx 128, 12 threads, warm page cache; 1.0–2.0 on real tasks with the mapping evicted |
+| Container | **33.0 GiB** `.qw4` (hc-q8) from a 33.5 GiB GGUF; 964 tensors |
+| Decode | **3.6–5.2 tok/s** at 1.8–3.6K context, ctx 4096; 1.0–2.0 on real tasks at ctx 512 with the mapping evicted |
 | Prefill | 512 tokens in **46.9 s** (10.9 tok/s) on the same container |
-| Source | 14.8k lines, 16% of them assembly; every weight×activation operation is assembly |
+| Source | 16,287 lines, 14.5% of them assembly (`wc -l`); every weight×activation operation is assembly |
 | Verified | every ISA tier checked against a scalar oracle; output byte-identical at 1–8 threads |
 
 Every number below is from **Ryzen 7 8840HS** (Zen 4, 8C/16T, 16 MB L3),
 15.6 GB RAM, Windows 11 / mingw, `-O3`, AVX-512 tier selected at runtime, on a
 quiet machine. Benchers take `machine:bench` (see `AGENTS.md` R6); `docs/experiments.md`
 records what was tried and rejected, with the number that killed it.
+
+Sizes and rates are **GiB** (2^30), the units `qw4 inspect` prints, except the
+drive figure, which is quoted in GB/s as it was measured. Context 128 appears
+nowhere in this file: it is a cache-resident regression check and lives in
+`docs/experiments.md`.
 
 ## Build and run
 
@@ -46,15 +51,15 @@ is ctx 256, 8 threads, `--temp 0`, each file warmed on its own.
 
 | variant | flags | file | decode (evicted cache) |
 |---|---|---:|---:|
-| reference | `--ple` | 47.1 GB | 2.15 |
-| slim | `--ple --ple-q4 --down-q4` | 34.7 GB | 2.70–2.75 |
-| **hc-q8** (recommended) | the above plus `--hc-q8` | **33.0 GB** | 8.65–8.90 (warm; table above) |
-| head-q4 | plus `--head-q4` | 34.5 GB | +12–15% over slim in the same state |
+| reference | `--ple` | 47.1 GiB | 2.15 |
+| slim | `--ple --ple-q4 --down-q4` | 33.9 GiB | 2.70–2.75 |
+| **hc-q8** (recommended) | the above plus `--hc-q8` | **33.0 GiB** | 8.7 warm (ctx-128 regression check) |
+| head-q4 | plus `--head-q4` | ≈33.4 GiB | +12–15% over slim in the same state |
 
 - **The win is bytes.** `--ple-q4 --down-q4` takes expert traffic from 760 to
   600 MiB a token for 26% less file and 26% more throughput where bytes bind.
 - **`--hc-q8` is the largest single item**: the hyper-connection matrices are
-  1.31 GB of f32 read every token, 39% of the 3.37 GB a token moves. q8 makes it
+  1.31 GiB of f32 read every token, 39% of the ~3.4 GiB a token moves. q8 makes it
   0.37 GB a token, and warm decode goes 7.17 → 8.72 tok/s (+22%, three
   consecutive runs each, `mix` 37.2 → 14.6 ms/token, attention unchanged). The
   accuracy check is below: **NLL 5.3457 f32 → 5.2789 q8**, i.e. neutral.
@@ -77,15 +82,17 @@ is ctx 256, 8 threads, `--temp 0`, each file warmed on its own.
 
 ### Decode
 
-16 tokens, `The capital of France is`, `--temp 0`, ctx 128, hc-q8:
+Long prompts are what this engine is for, so these are at the length a prompt
+actually reaches. Same binary, ctx 4096, f32 slim container, 12 threads,
+`--prompt-file`: **3.6 tok/s at 1.8K context and 5.2 at 3.6K**, well under the
+short-context rate because attention reads every position. With the mapping
+evicted on a 15.6 GB machine (93 MB free) real tasks run **1.0–2.0 tok/s** at
+ctx 512. The cache-resident 8.7 tok/s figure and the thread scaling behind it
+are regression checks and live in `docs/experiments.md`.
 
-| threads | 1 | 2 | 4 | 8 | 12 | 16 |
-|---|---:|---:|---:|---:|---:|---:|
-| tok/s | 2.61 | 4.15 | 6.90 | 8.15 | **8.68** | 7.4 |
-
-Scaling saturates after four threads — each thread streams its own contiguous row
-block, and the four together reach the DRAM rate. The planner picks
-physical×1.5 capped at logical (12 here), which beats 8 by ~4.5% on decode.
+Threads saturate after four — each thread streams its own contiguous row block,
+and four reach the DRAM rate. The planner picks physical×1.5 capped at logical
+(12 here).
 **Blocked row partitioning** (one contiguous run per thread, `QW4_PART=strided`
 for the old form) is worth more than any kernel here: the previous strided
 assignment ran 186.0 ms/token against 123.4, `moe` 81.5 → 45.0 ms. **Gate/up
@@ -101,7 +108,7 @@ free RAM per repetition:
 
 ```sh
 ./build/qw4-benchrun model.qw4 --prompt "The capital of France is" \
-    --tokens 16 --temp 0 --ctx 128 -t 12 --reps 9
+    --tokens 16 --temp 0 --ctx 512 -t 12 --reps 9
 ```
 
 Thrashed, with 93 MB of 15.6 GB free, `--ctx 512` and real tasks decode at
@@ -154,18 +161,10 @@ not context, is what a long prompt costs.
 
 `QW4_PHASE=1` clocks every phase of the token path and of the chunked prefill
 and prints both tables when the state is freed; the branch is off otherwise.
-On the head-q4 container, ctx 128, 12 threads, 123.4 ms/token:
-
-| phase | ms/token | share | bytes/token |
-|---|---:|---:|---:|
-| mix (hyper-connections) | 34.3 | 27.8% | 1306 MB |
-| attn (GDN + SA projections) | 33.9 | 27.5% | 1000 MB |
-| moe (experts, shared, router) | 45.0 | 36.5% | 765 MB |
-| head | 9.1 | 7.4% | 303 MB |
-| **total** | **123.4** | | **3374 MB** (27.3 GB/s) |
-
-A token moves 3.37 GB, not the 1.6 GB that dense-plus-MoE-plus-head accounting
-gives, because the hyper-connections are f32. That is why `--hc-q8` exists.
+On the head-q4 container a token moved ~3.4 GiB: `mix` (hyper-connections)
+1.31 GB of it, `attn` 1.0 GB, `moe` 0.75 GB, `head` 0.3 GB. The 1.6 GB that
+dense-plus-MoE-plus-head accounting gives misses the hyper-connections, which
+are f32 and were the largest single item — which is why `--hc-q8` exists.
 
 ### Accuracy
 
@@ -174,8 +173,8 @@ scored tokens of this file's text, 12 threads:
 
 | container | hyper-connections | mean NLL | ppl | teacher-forced wall |
 |---|---|---:|---:|---:|
-| slim | f32, 1.37 GB/token | 5.3457 | 209.7 | 62.0 s |
-| hc-q8 | q8, 0.43 GB/token | **5.2789** | 196.1 | **51.0 s** |
+| slim | f32, 1.37 GiB/token | 5.3457 | 209.7 | 62.0 s |
+| hc-q8 | q8, 0.43 GiB/token | **5.2789** | 196.1 | **51.0 s** |
 
 The difference is inside the ±0.2 standard error of 224 tokens, so the flag is
 quality-neutral on this text, and the wall column corroborates the +19% the phase
@@ -210,9 +209,11 @@ converter and correct output are written up in
   token here, plus ~3.2 GB of dense weights.
 - **Prefill never samples.** Only the last prompt token needs logits, so the
   other n−1 skip the output projection.
-- **Prefill batches the MoE only.** Attention and GDN stay token-serial (state
-  and causality); the MoE is position-independent, so a chunk is routed first
-  and executed expert by expert.
+- **Prefill batches the MoE and the projections.** A chunk's GDN/SA projections
+  go through `qw4_matvec_multi` (weight rows outer, tokens inner), so a weight
+  row is read once per chunk, and the MoE is routed per chunk then executed
+  expert by expert. Only the GDN recurrence and attention over positions stay
+  token-serial — they carry state.
 
 ## Portability
 
@@ -260,10 +261,9 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 2. **Repacking, not passthrough.** Conversion dequantises and re-quantises, so
    output is not bit-identical to the source; the q4 flags trade accuracy for
    size and have only been checked by NLL on one text.
-3. **Prefill batches the MoE, not the attention.** Every attention and GDN
-   projection is still one matvec per prompt token — the largest remaining
-   optimisation, worth roughly 2× on a 64-token prompt, and it needs
-   `gdn_forward`/`sa_forward` split into projection, recurrence and output.
+3. **Prefill runs at the drive.** Projections and MoE are batched, so the phase
+   is at the device and the remaining lever is fewer bytes per expert — a new
+   slab type, not a scheduling change.
 4. **Long context is RAM-bound** at 45 KB a token (22.5 MB at ctx 512, 180 MB at
    4096); prefill at 4K costs eight minutes before the first token.
 5. **ARM path unproven**: assembles, ABI-reviewed, never executed.
