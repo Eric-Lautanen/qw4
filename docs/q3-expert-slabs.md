@@ -25,6 +25,14 @@ MB/token, ~6.5 GB per chunk), because the router repeats hot experts across the
 chunk. Against those real bytes the phase runs at **1.26–1.61 GiB/s**, and the
 drive's own unbuffered rate, measured on the engine's own span, is **1.64 GiB/s**.
 
+One qualifier on that byte count, measured later: 96.9 MB/token is a **chunk-size**
+property as much as a model property. At 128 tokens per chunk it falls to 63.4
+MB/token (108.0 distinct experts a layer) — but device efficiency falls with it,
+1.69 → 0.86 GiB/s, and the prefill gets *slower*: 46.9 s at 64 against 57.0 s at
+128 (32: 51.7 s, 96: 47.7 s). The slabs stay hot across a bigger chunk's tokens
+while the reads that fill it get less sequential. Everything below is computed at
+chunk 64, the measured knee.
+
 So prefill's expert phase is **at the device**, not 2–3× below it — an earlier
 revision of this section compared against 7.2 GB/s, which was page cache. The
 consequences for this document: the read path is not a lever (§0.1), and the only

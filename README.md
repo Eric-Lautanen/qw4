@@ -302,6 +302,12 @@ fit), union took the same 512-token prompt in **135.9 s against the lookahead's
 pressure than at 9.4 GB free — the page cache is gone and every byte is a device
 read — but the union does not thrash, which was the fear.
 
+The chunk size is the other half of that trade, and it is not flat: the same
+512-token prompt takes **51.7 s at `--prefill-batch 32`, 46.9 at 64, 47.7 at 96,
+57.0 at 128**. A bigger chunk reads fewer bytes a token (142 → 63 MB) because hot
+experts repeat inside it, but the drive serves that set at 2.12 → 0.86 GiB/s, so
+64 is the knee. `--prefill-batch 64` is the default used in every number here.
+
 POSIX keeps the lookahead by default, and not out of caution: `qw4_prefetch_many`
 there is a loop of ~250 sequential `madvise(MADV_WILLNEED)` calls per layer per
 chunk, where Windows has one `PrefetchVirtualMemory` call for the same range set.
