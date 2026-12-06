@@ -1,94 +1,174 @@
 #!/bin/sh
-# benchlock.sh - one bencher at a time on the shared machine.
+# benchlock.sh - one bencher at a time on a shared machine.
 #
-#   build/benchlock.sh --status
-#   build/benchlock.sh ./build/qw4.exe run build/tiny.qw4 --prompt hi --tokens 8
+#   BENCHLOCK_TOKEN=$AGENT_TOKEN sh tools/benchlock.sh --status
+#   BENCHLOCK_TOKEN=$AGENT_TOKEN sh tools/benchlock.sh --release
+#   BENCHLOCK_TOKEN=$AGENT_TOKEN sh tools/benchlock.sh ./build/qw4.exe run ...
 #
-# Acquires build/.benchlock (mkdir is atomic) before running the command and
-# releases it afterwards, including on error. Any agent can read the lock, so a
-# contended machine is visible instead of a mystery 3x slowdown.
+# Two layers, because they fail differently:
 #
-#   BENCHLOCK_WAIT   seconds to wait for the machine (default 3600)
-#   BENCHLOCK_TTL    seconds after which a dead holder is presumed crashed (1800)
-#   BENCHLOCK_WHO    name shown to other agents (default: $USER)
+#   1. A claim in the coordination room (default qwen4, key "machine:bench").
+#      The server refuses a conflicting claim with 409, so the lock is
+#      enforced by the server rather than by everyone's good intentions, it
+#      names the holder, it shows up in GET /claims for anyone to see, and it
+#      is released when that agent signs off. This is the layer that works
+#      across machines and shells.
+#   2. A local directory lock, build/.benchlock, held for the same window. It
+#      needs no token and no network, so a machine with no chat server still
+#      gets a lock, and a stale claim cannot let two processes here collide.
+#
+# The room layer needs your agent token (the server takes the agent's name from
+# it). Without one the wrapper still works locally and says so.
+#
+#   BENCHLOCK_ROOM   room to claim in                    (default qwen4)
+#   BENCHLOCK_URL    chat server                         (default 127.0.0.1:5757)
+#   BENCHLOCK_TOKEN  agent token from POST /auth         (unset = local lock only)
+#   BENCHLOCK_KEY    claim key                           (default machine:bench)
+#   BENCHLOCK_WHO    name for the local lock's owner file
+#   BENCHLOCK_WAIT   seconds to wait for the machine     (default 3600)
+#   BENCHLOCK_TTL    stale local lock after this long    (default 1800)
+#
+# Exit 75 means "never got the machine", so a caller can tell that apart from
+# the wrapped command failing.
 
-LOCK=build/.benchlock
+URL=${BENCHLOCK_URL:-127.0.0.1:5757}
+ROOM=${BENCHLOCK_ROOM:-qwen4}
+KEY=${BENCHLOCK_KEY:-machine:bench}
 WAIT=${BENCHLOCK_WAIT:-3600}
 TTL=${BENCHLOCK_TTL:-1800}
-WHO=${BENCHLOCK_WHO:-${USER:-unknown}}
+LOCAL=build/.benchlock
+WHO=${BENCHLOCK_WHO:-${USER:-benchlock}}
 
 now() { date +%s; }
 
-holder() {
-    # prints "<who> <pid> <age_seconds>" for the current lock, empty if free
-    [ -d "$LOCK" ] || return 0
-    set -- $(cat "$LOCK/owner" 2>/dev/null)
-    _who=$1 _pid=$2 _ts=$3
-    [ -n "$_ts" ] || _ts=$(now)
-    echo "$_who ${_pid:--} $(($(now) - _ts))"
+# --- room layer -------------------------------------------------------------
+
+# room_claim -> 0 acquired, 1 someone else holds it (sets HOLDER), 2 no room layer
+HOLDER="another agent"
+room_claim() {
+    [ -n "$BENCHLOCK_TOKEN" ] || return 2
+    resp=$(curl -s -m 10 -w '\n%{http_code}' \
+            -X POST "http://$URL/claim?room=$ROOM" \
+            -H "X-Agent-Token: $BENCHLOCK_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "{\"key\":\"$KEY\",\"note\":\"$1\"}" 2>/dev/null) || return 2
+    code=$(printf '%s\n' "$resp" | tail -1)
+    case "$code" in
+        200) return 0 ;;
+        409) h=$(printf '%s\n' "$resp" | sed -n 's/.*"held_by"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+             [ -n "$h" ] && HOLDER=$h
+             return 1 ;;
+        *)   return 2 ;;
+    esac
 }
 
-steal_if_stale() {
-    [ -d "$LOCK" ] || return 0
-    set -- $(cat "$LOCK/owner" 2>/dev/null)
-    _pid=$2 _ts=$3
-    _age=$(( $(now) - ${_ts:-$(now)} ))
-    [ "$_age" -gt "$TTL" ] || return 1
-    # age alone is not enough: a live holder may be in a long run
-    if [ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null; then
-        return 1
-    fi
-    echo "benchlock: stealing stale lock from $_who (age ${_age}s, pid $_pid gone)"
-    release
-    return 0
+room_release() {
+    [ -n "$BENCHLOCK_TOKEN" ] || return 0
+    curl -s -m 10 -o /dev/null -X POST "http://$URL/release?room=$ROOM" \
+        -H "X-Agent-Token: $BENCHLOCK_TOKEN" -H "Content-Type: application/json" \
+        -d "{\"key\":\"$KEY\"}" >/dev/null 2>&1
 }
 
-release() {
-    [ -d "$LOCK" ] || return 0
-    rm -f "$LOCK/owner" 2>/dev/null
-    rmdir "$LOCK" 2>/dev/null
+room_status() {
+    [ -n "$BENCHLOCK_TOKEN" ] || { echo "  room layer: off (no BENCHLOCK_TOKEN)"; return 0; }
+    out=$(curl -s -m 10 "http://$URL/claims?room=$ROOM&format=text" -H "X-Agent-Token: $BENCHLOCK_TOKEN" 2>/dev/null)
+    case "$out" in
+        *"$KEY"*) printf '%s\n' "$out" | grep -i "$KEY" | sed 's/^/  room layer: /' ;;
+        "")       echo "  room layer: unreachable at $URL" ;;
+        *)        echo "  room layer: $KEY is free" ;;
+    esac
 }
 
-if [ "$1" = "--status" ]; then
-    h=$(holder)
-    if [ -z "$h" ]; then echo "benchlock: free"; else echo "benchlock: held by $h"; fi
-    exit 0
-fi
-if [ "$1" = "--release" ]; then
-    echo "benchlock: releasing $(holder)"
-    release
-    exit 0
-fi
-[ $# -gt 0 ] || { echo "usage: benchlock.sh --status | --release | <command...>" >&2; exit 2; }
+# --- local layer ------------------------------------------------------------
 
-deadline=$(( $(now) + WAIT ))
-announced=0
-while :; do
-    if mkdir "$LOCK" 2>/dev/null; then
-        printf '%s %s %s\n' "$WHO" "$$" "$(now)" > "$LOCK/owner"
-        break
-    fi
-    steal_if_stale && continue
-    h=$(holder)
-    if [ "$announced" = 0 ]; then
-        echo "benchlock: waiting for $h (BENCHLOCK_WAIT=${WAIT}s)" >&2
-        announced=$(( $(now) + 15 ))
-    elif [ "$(now)" -ge "$announced" ]; then
-        echo "benchlock: still waiting for $h" >&2
-        announced=$(( $(now) + 15 ))
-    fi
-    if [ "$(now)" -ge "$deadline" ]; then
-        echo "benchlock: timed out after ${WAIT}s waiting for $h; not running" >&2
-        exit 75
-    fi
-    sleep 3
-done
+local_holder() {
+    [ -d "$LOCAL" ] || return 0
+    set -- $(cat "$LOCAL/owner" 2>/dev/null)
+    echo "$1 ${2:--} $(($(now) - ${3:-$(now)}))s"
+}
 
-trap 'release' EXIT INT TERM HUP
-echo "benchlock: acquired by $WHO (pid $$) at $(date '+%H:%M:%S')" >&2
-"$@"
-rc=$?
-release
-trap - EXIT INT TERM HUP
-echo "benchlock: released (command exit $rc)" >&2
-exit $rc
+local_acquire() {
+    deadline=$(( $(now) + WAIT ))
+    while :; do
+        if mkdir "$LOCAL" 2>/dev/null; then
+            printf '%s %s %s\n' "$WHO" "$$" "$(now)" > "$LOCAL/owner"
+            return 0
+        fi
+        set -- $(cat "$LOCAL/owner" 2>/dev/null)
+        age=$(( $(now) - ${3:-$(now)} ))
+        if [ "$age" -gt "$TTL" ] && ! kill -0 "${2:-0}" 2>/dev/null; then
+            echo "benchlock: stealing stale local lock from $1 (${age}s, pid $2 gone)" >&2
+            rm -f "$LOCAL/owner" 2>/dev/null; rmdir "$LOCAL" 2>/dev/null
+            continue
+        fi
+        if [ "$(now)" -ge "$deadline" ]; then
+            echo "benchlock: timed out waiting for local lock $1" >&2
+            return 1
+        fi
+        sleep 2
+    done
+}
+
+local_release() {
+    [ -d "$LOCAL" ] || return 0
+    rm -f "$LOCAL/owner" 2>/dev/null
+    rmdir "$LOCAL" 2>/dev/null
+}
+
+# --- modes ------------------------------------------------------------------
+
+case "$1" in
+--status)
+    echo "benchlock: key $KEY in room $ROOM"
+    room_status
+    h=$(local_holder)
+    if [ -z "$h" ]; then echo "  local layer: free"; else echo "  local layer: held by $h"; fi
+    exit 0 ;;
+--release)
+    local_release; room_release
+    echo "benchlock: released $KEY" ;;
+"")
+    echo "usage: benchlock.sh --status | --release | <command...>" >&2; exit 2 ;;
+*)
+    note="$*"
+    [ ${#note} -gt 120 ] && note=$(printf '%.120s' "$note")
+
+    local_acquire || exit 75
+
+    deadline=$(( $(now) + WAIT ))
+    said=0
+    while :; do
+        room_claim "$note"
+        case $? in
+        0)  echo "benchlock: room claim ok ($KEY)" >&2; break ;;
+        2)  echo "benchlock: no room layer (set BENCHLOCK_TOKEN); local lock only" >&2; break ;;
+        *)              if [ "$(now)" -ge "$said" ]; then
+                echo "benchlock: waiting for $HOLDER to release $KEY" >&2
+                said=$(( $(now) + 15 ))
+            fi
+            if [ "$(now)" -ge "$deadline" ]; then
+                echo "benchlock: timed out after ${WAIT}s waiting for $HOLDER; not running" >&2
+                local_release
+                exit 75
+            fi
+            sleep 3 ;;
+        esac
+    done
+
+    # Keep the claim alive if the command outlives the server's 30 minute claim
+    # TTL. Its output is discarded inside the subshell: a lingering sleep that
+    # inherited our stdout would keep the caller's pipe open after we exit.
+    ( while :; do sleep 300 & wait $!; room_claim "renew: $note" || exit 0; done ) >/dev/null 2>&1 &
+    beat=$!
+    trap 'kill $beat 2>/dev/null; local_release' EXIT INT TERM HUP
+
+    echo "benchlock: running: $note" >&2
+    "$@"
+    rc=$?
+    kill $beat 2>/dev/null
+    local_release
+    room_release
+    trap - EXIT INT TERM HUP
+    echo "benchlock: released (command exit $rc)" >&2
+    exit $rc ;;
+esac
