@@ -6,12 +6,32 @@
  * the guarantee underneath them - the child cannot cross the ceiling
  * no matter what it allocates between two checks, on either platform:
  *
- *   Windows  a job object with JOB_OBJECT_LIMIT_PROCESS_MEMORY,
- *            child created suspended, assigned, then resumed (so the
- *            limit is in force before the first allocation).
- *   POSIX    setrlimit(RLIMIT_AS) in the child before exec.
+ *   Windows  a job object with JOB_OBJECT_LIMIT_PROCESS_MEMORY and
+ *            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, child created
+ *            suspended, assigned, then resumed (so the limit is in
+ *            force before the first allocation).
+ *   POSIX    setrlimit(RLIMIT_AS) and PR_SET_PDEATHSIG in the child
+ *            before exec.
  *
  * Default ceiling is 0.5 * total RAM; --max-mem-gb N overrides.
+ *
+ * The tree dies with the launcher, on purpose. A wrapper that is killed
+ * (a harness timeout, a Ctrl-C, a shell that exits) releases whatever
+ * lock it held, and without KILL_ON_JOB_CLOSE / PDEATHSIG its child
+ * keeps running while every other agent believes the machine is free -
+ * that cost the room nine minutes of measurements against a box that
+ * was already gone. Killing the child is the lesser failure: a dead run
+ * is visible, an orphan is not.
+ *
+ * Two limits worth stating, because the names over-promise:
+ *   - JOB_OBJECT_LIMIT_PROCESS_MEMORY is per PROCESS commit, not a cap
+ *     on the tree. A child that forks N grandchildren gets N ceilings,
+ *     so the tree can still total more than --max-mem-gb. It bounds the
+ *     one big allocation, which is the case it was built for.
+ *   - AssignProcessToJobObject fails on a process already inside a
+ *     non-breakaway job. On Win8+ nested jobs make this rare, but under
+ *     a scheduler or a service it is reachable, and the failure is loud
+ *     on purpose rather than silently unguarded.
  * Exit status is the child's. On Windows a breach surfaces as failed
  * allocations in the child (malloc NULL / MemoryError), which is the
  * point: opaque-but-bounded beats an upright-locked laptop. Harnesses
@@ -30,9 +50,13 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <signal.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 #endif
 
 static double total_ram_gb(void)
@@ -117,7 +141,8 @@ int main(int argc, char **argv)
     job = CreateJobObjectA(NULL, NULL);
     if (!job) { fprintf(stderr, "sysguard-launch: CreateJobObject failed (%lu)\n", GetLastError()); return 2; }
     memset(&li, 0, sizeof(li));
-    li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+    li.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     li.ProcessMemoryLimit = (SIZE_T)cap_bytes;
     if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof(li))) {
         fprintf(stderr, "sysguard-launch: SetInformationJobObject failed (%lu)\n", GetLastError());
@@ -186,6 +211,18 @@ int main(int argc, char **argv)
     if (pid < 0) { perror("sysguard-launch: fork"); return 2; }
     if (pid == 0) {
         struct rlimit rl;
+#if defined(__linux__)
+        /* The job-object flag's POSIX twin. Without it a killed launcher
+         * leaves the child running and the machine looks free to everyone
+         * else. The getppid() re-check closes the race where the parent was
+         * already gone before prctl ran. */
+        {
+            pid_t parent = getppid();
+            if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0)
+                perror("sysguard-launch: prctl(PR_SET_PDEATHSIG)");
+            if (getppid() != parent) _exit(2);
+        }
+#endif
         rl.rlim_cur = cap_bytes;
         rl.rlim_max = cap_bytes;
         if (setrlimit(RLIMIT_AS, &rl) != 0) {
