@@ -388,6 +388,15 @@ What it settles:
   600 MiB over 40 layers, and at the measured 6.7 GB/s single-expert fill rate
   that is ~90 ms/token - the right order for the measured 61 ms once the engine's
   `prefetch_experts` overlap is credited. C (no overlap, no hits) is 102 ms.
+  **But those fill rates were page-cache assisted.** The same bytes through an
+  unbuffered handle (`qw4-directread`, NO_BUFFERING, byte-compared against the
+  buffered read before it reports anything) run at **1.54-1.58 GB/s** over
+  484 MiB with 8 threads and 1.09-1.12 GB/s on a single 1.88 MiB slab, against
+  8.4-8.7 GB/s buffered in the same window. So the device fills a token's
+  480 MiB in ~300 ms, and the 51-61 ms `moe` quoted above is a
+  page-cache-warm figure, not a streaming one: a decode that misses its slabs
+  is bounded by the drive at ~1.5 tok/s no matter what the CPU does, while one
+  whose slabs are cached in RAM runs at 9.5.
 - **The ceiling, if every routed slab were resident:** B x 40 = 18.4 ms/token,
   so `moe` 61 -> ~18 ms would take a 183 ms token to ~140 ms, about **+30%**
   decode. That was the largest single number left on the table; the next

@@ -204,18 +204,21 @@ per token that is 563 ms/token, i.e. **1.8 tok/s**, and measured cold decode is
 0.85–1.8. The cold path is at 80–100% of what the drive can deliver. There is no
 headroom left in I/O.
 
-**Corrected 2026-12-06: that is a ceiling on this call path, not on the drive.**
-1.38 GB/s was measured through `PrefetchVirtualMemory` and page faults over a
-cold 512 MB region. The engine's own pread path moves the same 1.875 MiB expert
-slabs at 5.6–7.8 GB/s on the same file (a single expert fill of 1.97 MB takes
-0.273 ms; a 600 MB arena sustained 10.32 GB over 16 tokens at 81.7 ms of `moe`
-per token, `qw4-expertwalk` and the cache A/B in `perf-gaps.md`), and warm
-decode streams 480 MiB per token at ~9.4 GB/s. Those figures are page-cache
-assisted, so they bound the device from above rather than measuring it: the real
-rate is somewhere between 1.38 and 7.8 GB/s and only an `O_DIRECT` read can pin
-it down. What does not survive the correction is the conclusion — 1.38 GB/s is
-not what this drive delivers to the engine, so 1.8 tok/s is a fault-path
-ceiling, not a 4-bit ceiling.
+**Corrected twice on 2026-12-06: the ceiling holds.** This section was amended
+the same day to say 1.38 GB/s was a call-path artefact, because the engine's
+buffered pread path was quoted in `perf-gaps.md` at 5.6–7.8 GB/s on the same
+slabs. That amendment was wrong, and the unbuffered probe is what settled it.
+`qw4-directread` opens the container with `FILE_FLAG_NO_BUFFERING`, reads the
+same 484 MiB the engine reads (one layer's three expert tensors), compares those
+bytes against a buffered read of the same span before it prints anything, and
+reports **1.54–1.58 GB/s** across two windows at 8 threads, and 1.09–1.12 GB/s
+on a single 1.88 MiB slab. The buffered path reads the same bytes in the same
+window at 8.4–8.7 GB/s, which is the page cache, not the drive — and so were
+the 5.6–7.8 GB/s fill figures. What the direct number adds is the warm/cold
+split: 480 MiB of expert traffic per token is ~300 ms of device time against a
+~9.4 GB/s cached read, i.e. ~1.5 tok/s streaming against 9.5 when the slabs are
+already in RAM. The conclusion stands as written: no I/O headroom, and only
+fewer bytes per token moves it.
 
 An earlier version of this probe reported a buffered read of 3.01 GB/s and I
 nearly wrote it up as a 4.3x win. It was wrong: the baseline read had already
@@ -225,10 +228,11 @@ only a measurement if the state it was taken in is the state you claim.
 
 ## 8. What that leaves for the cold path
 
-Cold decode cannot exceed ~1.8 tok/s with 4-bit experts on this drive *through
-the fault path* (see the correction in §7 — the pread path reaches several times
-that, so treat this table as the fault-path family, not as the drive). Moving
-the number requires fewer bytes per token:
+Cold decode cannot exceed ~1.8 tok/s with 4-bit experts on this drive, whatever
+the CPU does: an unbuffered read of the same expert bytes reaches 1.54–1.58 GB/s
+(§7), which is the 1.38 GB/s this section started from plus the difference
+between warming through faults and issuing parallel preads. Moving the number
+requires fewer bytes per token:
 
 | expert width | per-token expert bytes | cold ceiling |
 |---|---:|---:|
