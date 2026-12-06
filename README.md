@@ -91,9 +91,12 @@ warming its own file first so a new file's first touch is not part of the number
   prefill dropped 35.8 → 30.6 s (−15%, interleaved, identical input tokens,
   strided partitioning at the time), while warm decode on a short prompt
   was unchanged within noise (5.48 vs 5.54 tok/s — MoE page-fault variance
-  masks it). `--hc-q4` (0.20 GB/token) is implemented but unconverted and
-  unmeasured. Spot checks only: identical output on `2+2=`, divergence
-  after a few tokens on counting and code prompts.
+  masks it). `--hc-q4` (0.20 GB/token) is converted and measured: mix
+  35 → 12 ms/token warm, warm decode 8.15 → 9.4 tok/s, cold-evicted wall
+  −8%, prefill inconclusive in a noisy pair. Spot checks only, for both:
+  identical output on `2+2=` at q8 (q4's first token differs), coherent
+  counting and France continuations at both, divergence from the f32
+  original within a few tokens either way.
 - **After that, what is left is small.** The slim container is 32.6 GB of q4,
   400 MB of q8 (`gdn.qk/v/z` and a few others) and 1.46 GB of f32, of which
   the hyper-connections are 1.31 GB. Going below the slab types it has means
