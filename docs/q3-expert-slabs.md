@@ -71,7 +71,7 @@ read-path work reduces the *percentage* saved by the format (−35% bytes stays
 Three measurements, all on 512-token prefills of the hc-q8 container:
 
 - union-wide batched prefetch, same binary, order A,B,B,A: wall **63.9 → 50.5 s**,
-  `moe` **89.8 → 63.2 ms/token**, i.e. 1.08 → 1.53 GiB/s;
+  `moe` **89.8 → 63.2 ms/token**, i.e. 1.05 → 1.50 GiB/s;
 - the instrumented byte count: 82.5 experts/layer/chunk, **96.9 MiB/token**;
 - the drive unbuffered on the engine's own span: **1.65 GB/s = 1.54 GiB/s** with
   one request per thread (1.62 / 1.59 / 1.54 at 8 / 16 / 32), **1.48–1.52 GB/s**
@@ -79,17 +79,20 @@ Three measurements, all on 512-token prefills of the hc-q8 container:
   7.4–8.3 GB/s being page cache (`qw4-directread`, 2026-12-06, quiet window at
   8.95 GB free, 483.8 MiB span, byte-verified on both paths).
 
-1.53 GiB/s is **1.64 GB/s** - the same rate in the other unit - so the phase sits
-at 99% of that ceiling, and the warmest run today reached 1.62 GiB/s, a few
-percent into the page cache. (An earlier revision here wrote the ceiling as
-"1.64 GiB/s" and called 1.53 GiB/s "93% of the device": 1.53 GiB/s and 1.64 GB/s
-are the same number, so that percentage divided a rate by itself converted. The
-probe prints GB/s, and 1.64 GiB/s would be 1.76 GB/s, which nothing reproduces.)
+1.50 GiB/s is **1.61 GB/s**, so the phase sits at 97% of that ceiling, and the
+warmest run today reached 1.62 GiB/s (1.74 GB/s), a few percent into the page
+cache. (An earlier revision here wrote the ceiling as "1.64 GiB/s" and called
+1.53 GiB/s "93% of the device": 1.53 GiB/s and 1.64 GB/s are the same number, so
+that percentage divided a rate by itself converted. 1.53 was itself MiB/ms read
+as GiB/s - 96.9 / 63.2 is 1.50, not 1.53 - which is the same 1024/1000 slip in
+prose that the instrument now checks for in code. The probe prints GB/s, and
+1.64 GiB/s would be 1.76 GB/s, which nothing reproduces.)
+
 The cold/warm pair (72.0 → 56.3 ms token `moe`) confirms the phase tracks the
 drive in both states. O_DIRECT would trade a page-cached path for the same
-1.65 GB/s it already achieves; a resident
-arena was measured as a net loss twice (−27% decode at 600 MB, −53% at 4800 MB).
-**So the read path is closed as a lever.**
+1.65 GB/s it already achieves; a resident arena was measured as a net loss twice
+(−27% decode at 600 MB, −53% at 4800 MB). **So the read path is closed as a
+lever.**
 
 What that does to the format: `moe` is now 58.7 ms/token warm on 96.9 MiB/token, so
 a −35% byte cut lands the phase at ~38 ms and a 512-token prefill at **~33 s
