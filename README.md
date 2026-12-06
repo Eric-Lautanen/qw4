@@ -55,16 +55,27 @@ median of three passes. This run measured the **saturated** state: Windows had
 | | 8 | 8.15 |
 | | 12 | **8.68** |
 
-Warm runs (second of two consecutive, same prompt), blocked row partitioning
-and gate/up fusion (both now default; the strided, unfused assignment
-measured 5.50 tok/s at 8 threads in the same session). 16 threads lose to
-8 (7.4 tok/s). The planner defaults to physical×1.5 capped at logical —
-12 here — which interleaved runs confirm beats 8 by ~4.5% on decode and by
-15–40% on the streaming bench. Scaling saturates after 4 threads — blocked
-streams reach the DRAM rate there. The gap between 8.68 and the saturated
-table above is not the engine changing —
-it is 3.4 GB of weights per token against 15.6 GB of RAM. A machine that
-holds the hot set sees the upper row.
+Plateau runs, same prompt, blocked row partitioning and gate/up fusion (both now
+default; the strided, unfused assignment measured 5.50 tok/s at 8 threads in the
+same session). 16 threads lose to 8 (7.4 tok/s). The planner defaults to
+physical×1.5 capped at logical — 12 here — which interleaved runs confirm beats 8
+by ~4.5% on decode and by 15–40% on the streaming bench. Scaling saturates after
+4 threads — blocked streams reach the DRAM rate there. The gap between 8.68 and
+the saturated table above is not the engine changing — it is 3.4 GB of weights
+per token against 15.6 GB of RAM. A machine that holds the hot set sees the upper
+row.
+
+**How "warm" is measured matters more than any single digit in this file.** Nine
+consecutive identical runs (slim, France, 16 tokens, t12) measure 0.36, 0.69,
+2.53, 2.25, 3.21, 4.63, 8.13, 7.68, 7.69 tok/s: the page cache needs about six
+runs — two minutes of streaming — before the hot set stays resident. A "second of
+two consecutive runs" protocol therefore reports ~2.3 tok/s for an engine that
+plateaus at 8, and an A/B that compares run 2 of one build against run 2 of
+another measures cache warm-up, not the change. The protocol used here: discard
+runs until two consecutive runs agree within 5%, then report the median of the
+next three and say which run index it came from. The 12-thread row above (8.68)
+was taken in a quieter cache state than the verification run that produced this
+curve, whose plateau was 7.7–8.1; the spread is the page cache, not the code.
 
 Context size is not a throughput knob here: at ctx 28,672 the KV cache is
 1.26 GB, and warm it measured 5.16 tok/s against 5.29 at ctx 256 — the planner
