@@ -101,6 +101,9 @@ endif
 ifneq ($(wildcard tools/safetensors2qw4.c),)
   TARGETS += $(BUILD)/qw4-safetensors2qw4$(EXE)
 endif
+ifneq ($(wildcard tools/qw4tok.c),)
+  TARGETS += $(BUILD)/qw4-tok$(EXE)
+endif
 
 .PHONY: all clean check bench install
 
@@ -131,6 +134,10 @@ $(BUILD)/qw4-expertwalk$(EXE): $(BUILD)/tools_expertwalk.o $(CORE_OBJ_NO_MAIN) $
 $(BUILD)/qw4-directread$(EXE): $(BUILD)/tools_directread.o $(CORE_OBJ_NO_MAIN) $(ASM_OBJ)
 	@$(MKDIR) $(dir $@)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LINK_LIBS)
+$(BUILD)/qw4-tok$(EXE): $(BUILD)/tools_qw4tok.o $(CORE_OBJ_NO_MAIN) $(ASM_OBJ)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LINK_LIBS)
+
 $(BUILD)/qw4-safetensors2qw4$(EXE): $(BUILD)/tools_safetensors2qw4.o $(BUILD)/tools_qw4out.o $(CORE_OBJ_NO_MAIN) $(ASM_OBJ)
 	@$(MKDIR) $(dir $@)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LINK_LIBS)

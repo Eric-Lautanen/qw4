@@ -1,4 +1,15 @@
-/* Byte level BPE tokenizer, driven by the blobs stored in the container. */
+/* Byte level BPE tokenizer, driven by the blobs stored in the container.
+ *
+ * Blob layouts, both little endian u32:
+ *   vocab : count, then per id: length, bytes            (raw UTF-8; decode copies them out)
+ *   merges: count, then per merge, in rank order:
+ *             left length, left bytes, right length, right bytes
+ * A merge used to be stored as one string "left right" split at the first
+ * space byte. That cannot represent this vocabulary: 105252 of the 247587
+ * Qwen4 merges have a left piece that begins with a space once the byte
+ * level escapes are decoded, and for those the split lands at index 0. The
+ * pair record costs 4 bytes per merge (about 1 MB) and has no separator to
+ * confuse, so the format no longer depends on the pieces being space free. */
 #define QW4_MATH_IMPL 1
 #include "qw4.h"
 #include <stdlib.h>
@@ -16,6 +27,7 @@ struct qw4_tokenizer {
     char *merge_text;      /* concatenated "left right" strings */
     uint32_t *merge_off;
     uint32_t *merge_len;
+    uint32_t *merge_rlen;
     uint32_t *merge_rank;
     int n_merges;
     /* hash: key -> merge index (open addressing) */
@@ -43,9 +55,8 @@ static uint32_t ht_lookup(const qw4_tokenizer *t, const char *l, int ll, const c
         if (t->ht_key[slot] == key) {
             uint32_t mi = t->ht_val[slot];
             const char *mt = t->merge_text + t->merge_off[mi];
-            if ((uint32_t)ll == t->merge_len[mi] - (uint32_t)rl - 1 &&
-                !memcmp(mt, l, (size_t)ll) && mt[ll] == ' ' &&
-                !memcmp(mt + ll + 1, r, (size_t)rl))
+            if ((uint32_t)ll == t->merge_len[mi] && (uint32_t)rl == t->merge_rlen[mi] &&
+                !memcmp(mt, l, (size_t)ll) && !memcmp(mt + ll, r, (size_t)rl))
                 return mi;
         }
     }
@@ -86,33 +97,40 @@ qw4_tokenizer *qw4_tok_new(const uint8_t *vocab, size_t vocab_len,
         size_t blob = 0;
         uint32_t p = 4;
         for (i = 0; i < n; i++) {
-            uint32_t len;
-            if (p + 4 > merges_len) { qw4_tok_free(t); return NULL; }
-            memcpy(&len, merges + p, 4);
-            p += 4;
-            if (p + len > merges_len) { qw4_tok_free(t); return NULL; }
-            blob += len;
-            p += len;
+            uint32_t ll, rl;
+            if ((size_t)p + 4 > merges_len) { qw4_tok_free(t); return NULL; }
+            memcpy(&ll, merges + p, 4);
+            if ((size_t)p + 8 + (size_t)ll > merges_len) { qw4_tok_free(t); return NULL; }
+            memcpy(&rl, merges + p + 4 + ll, 4);
+            if ((size_t)p + 8 + (size_t)ll + (size_t)rl > merges_len) {
+                qw4_tok_free(t); return NULL;
+            }
+            blob += (size_t)ll + (size_t)rl;
+            p += 8 + ll + rl;
         }
         t->merge_text = (char *)malloc(blob ? blob : 1);
         t->merge_off = (uint32_t *)calloc(n ? n : 1, sizeof(uint32_t));
         t->merge_len = (uint32_t *)calloc(n ? n : 1, sizeof(uint32_t));
+        t->merge_rlen = (uint32_t *)calloc(n ? n : 1, sizeof(uint32_t));
         t->merge_rank = (uint32_t *)calloc(n ? n : 1, sizeof(uint32_t));
-        if (!t->merge_text || !t->merge_off || !t->merge_len || !t->merge_rank) {
+        if (!t->merge_text || !t->merge_off || !t->merge_len || !t->merge_rlen ||
+            !t->merge_rank) {
             qw4_tok_free(t); return NULL;
         }
         p = 4;
         blob = 0;
         for (i = 0; i < n; i++) {
-            uint32_t len;
-            memcpy(&len, merges + p, 4);
-            p += 4;
-            memcpy(t->merge_text + blob, merges + p, len);
+            uint32_t ll, rl;
+            memcpy(&ll, merges + p, 4);
+            memcpy(&rl, merges + p + 4 + ll, 4);
+            memcpy(t->merge_text + blob, merges + p + 4, ll);
+            memcpy(t->merge_text + blob + ll, merges + p + 8 + ll, rl);
             t->merge_off[i] = (uint32_t)blob;
-            t->merge_len[i] = len;
+            t->merge_len[i] = ll;
+            t->merge_rlen[i] = rl;
             t->merge_rank[i] = i;
-            blob += len;
-            p += len;
+            blob += (size_t)ll + (size_t)rl;
+            p += 8 + ll + rl;
         }
     }
     /* hash table sized to power of two >= 2*n */
@@ -125,11 +143,10 @@ qw4_tokenizer *qw4_tok_new(const uint8_t *vocab, size_t vocab_len,
         t->ht_mask = cap - 1;
         for (i = 0; i < (uint32_t)t->n_merges; i++) {
             const char *mt = t->merge_text + t->merge_off[i];
-            uint32_t len = t->merge_len[i];
-            uint32_t sp = 0, key, j;
-            while (sp < len && mt[sp] != ' ') sp++;
-            key = hash_bytes(mt, (int)sp) * 2654435761u ^
-                  hash_bytes(mt + sp + 1, (int)(len - sp - 1));
+            uint32_t ll = t->merge_len[i], rl = t->merge_rlen[i];
+            uint32_t key, j;
+            key = hash_bytes(mt, (int)ll) * 2654435761u ^
+                  hash_bytes(mt + ll, (int)rl);
             for (j = 0; j < cap; j++) {
                 uint32_t slot = (key + j * (j + 1) / 2) & t->ht_mask;
                 if (!t->ht_key[slot]) { t->ht_key[slot] = key; t->ht_val[slot] = i; break; }
@@ -146,6 +163,7 @@ void qw4_tok_free(qw4_tokenizer *t)
     free(t->merge_text);
     free(t->merge_off);
     free(t->merge_len);
+    free(t->merge_rlen);
     free(t->merge_rank);
     free(t->ht_key);
     free(t->ht_val);

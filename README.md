@@ -29,8 +29,9 @@ nowhere in this file: it is a cache-resident regression check and lives in
 ```sh
 ./build.sh                                            # ~20 s, no dependencies
 ./build/qw4 selftest                                  # correctness gate
-./build/qw4-gguf2qw4 Qwen4-35B-A3B-Q4_K_M.gguf model.qw4 \
-    --ple --ple-q4 --down-q4 --hc-q8                   # ~25 min, the recommended container
+./build/qw4-tok build/Qwen4-35B-A3B build/tok/vocab.bin build/tok/merges.bin --check
+./build/qw4-safetensors2qw4 build/Qwen4-35B-A3B model.qw4 \
+    --vocab-blob build/tok/vocab.bin --merges-blob build/tok/merges.bin --plan-print
 ./build/qw4 plan model.qw4                            # sizes threads/context to this machine
 ./build/qw4 run model.qw4 --prompt "The capital of France is" --tokens 16 -t 12
 ./build/qw4 serve model.qw4 --port 8080                # OpenAI-compatible API
@@ -46,7 +47,7 @@ hardware you do not have:
 
 ## Containers
 
-Every variant is a conversion of the same GGUF. Sizes are measured files; decode
+Every variant is a conversion of the same checkpoint. Sizes are measured files; decode
 is ctx 256, 8 threads, `--temp 0`, each file warmed on its own.
 
 | variant | flags | file | decode (evicted cache) |
@@ -300,9 +301,10 @@ src/          engine: loader, kernels (.S), model, planner, server, CLI
   kernels_x86_fallback.S SSE2 and AVX2-without-FMA rungs
   kernels_aarch64.S      NEON
   kernels_scalar.c       the oracle selftest compares against
-tools/        gguf2qw4, mkfixture, ppcheck (NLL gate), benchrun (plateau runner),
-              expertwalk (MoE residency probe), directread (uncached drive rate),
-              benchlock.sh (one bencher at a time)
+tools/        safetensors2qw4 (the converter), qw4tok (tokenizer blobs), gguf2qw4
+              (the GGUF path, reference only), mkfixture, ppcheck (NLL gate),
+              benchrun (plateau runner), expertwalk (MoE residency probe),
+              directread (uncached drive rate), benchlock.sh (one bencher at a time)
 docs/         experiments.md — everything tried, with its number and verdict
               perf-gaps.md — what the fastest CPU engines do that we do not
               perf-roofline.md — measured ceilings and the hypotheses they killed

@@ -205,6 +205,19 @@ static void bstr(blob *b, const char *s)
     bpush(b, s, len);
 }
 
+/* a merge is a pair of pieces, not one space separated string: the tokenizer
+ * format cannot carry a piece that contains a space */
+static void bpair(blob *b, const char *s)
+{
+    const char *sp = strchr(s, ' ');
+    uint32_t ll = sp ? (uint32_t)(sp - s) : (uint32_t)strlen(s);
+    uint32_t rl = sp ? (uint32_t)strlen(sp + 1) : 0;
+    bpush(b, &ll, 4);
+    bpush(b, s, ll);
+    bpush(b, &rl, 4);
+    if (rl) bpush(b, sp + 1, rl);
+}
+
 static void add_tokenizer(builder *b, int *vocab_size)
 {
     blob vb = {0}, mb = {0};
@@ -226,7 +239,7 @@ static void add_tokenizer(builder *b, int *vocab_size)
 
     n = (uint32_t)(sizeof(merges) / sizeof(merges[0]));
     bpush(&mb, &n, 4);
-    for (i = 0; i < (int)n; i++) bstr(&mb, merges[i]);
+    for (i = 0; i < (int)n; i++) bpair(&mb, merges[i]);
 
     t = add(b, "__vocab");
     t->dtype = QT_RAW;

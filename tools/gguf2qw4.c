@@ -766,6 +766,17 @@ static void put_u32(FILE *f, uint32_t v) { fwrite(&v, 4, 1, f); }
 static uint32_t tok_len(uint32_t i) { return g_tok && g_tok[i] ? g_toklen[i] : 0; }
 static uint32_t mrg_len(uint32_t i) { return g_mrg && g_mrg[i] ? g_mrg_len[i] : 0; }
 
+/* a GGUF merge is one "left right" string; the container stores the pair, so
+ * split at the first space (a piece that itself contains a space cannot be
+ * expressed by the GGUF form either) */
+static void mrg_split(uint32_t i, uint32_t *ll, uint32_t *rl)
+{
+    uint32_t n = mrg_len(i), k = 0;
+    while (k < n && g_mrg[i][k] != ' ') k++;
+    *ll = k;
+    *rl = k < n ? n - k - 1 : 0;
+}
+
 static uint64_t blob_vocab_bytes(void)
 {
     uint64_t n = 4;
@@ -778,7 +789,11 @@ static uint64_t blob_merges_bytes(void)
 {
     uint64_t n = 4;
     uint32_t i;
-    for (i = 0; i < g_nmrg; i++) n += 4 + mrg_len(i);
+    for (i = 0; i < g_nmrg; i++) {
+        uint32_t ll, rl;
+        mrg_split(i, &ll, &rl);
+        n += 8 + ll + rl;
+    }
     return n;
 }
 
@@ -1307,9 +1322,12 @@ static int convert_file(const char *in, const char *out, int ple, uint64_t data_
         if (pad_to(fo, moff)) { printf("write failed\n"); fclose(fi); fclose(fo); return 1; }
         put_u32(fo, g_nmrg);
         for (i2 = 0; i2 < g_nmrg; i2++) {
-            uint32_t l = mrg_len(i2);
-            put_u32(fo, l);
-            if (l) fwrite(g_mrg[i2], 1, l, fo);
+            uint32_t ll, rl;
+            mrg_split(i2, &ll, &rl);
+            put_u32(fo, ll);
+            if (ll) fwrite(g_mrg[i2], 1, ll, fo);
+            put_u32(fo, rl);
+            if (rl) fwrite(g_mrg[i2] + ll + 1, 1, rl, fo);
         }
     }
 
