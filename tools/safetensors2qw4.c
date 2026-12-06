@@ -65,7 +65,8 @@ typedef struct {
     int      shard;
     int      dtype;            /* STD_* */
     int      ndim;
-    uint64_t shape[4];
+    uint64_t shape[8];         /* vision tensors are 5-D (conv3d); we only
+                                  * ever PLAN from <=3-D language tensors */
     uint64_t off;              /* byte offset inside the shard data section */
     uint64_t nbytes;
 } st_tensor;
@@ -246,7 +247,7 @@ static void parse_shard(int shard, const char *path)
                 g_bad = 1; break;
             }
             if (g_bad) break;
-            if (!seen_dt || !seen_sh || !seen_of || nshape < 1 || nshape > 4 || nofs != 2) {
+            if (!seen_dt || !seen_sh || !seen_of || nshape < 1 || nshape > 8 || nofs != 2) {
                 printf("incomplete header entry for %s\n", key); g_bad = 1; break;
             }
             if (g_nst >= MAX_ST) { printf("tensor table overflow at %s\n", key); g_bad = 1; break; }
@@ -254,7 +255,7 @@ static void parse_shard(int shard, const char *path)
             snprintf(t->name, sizeof(t->name), "%s", key);
             t->shard = shard;
             t->ndim = nshape;
-            for (i = 0; i < 4; i++) t->shape[i] = i < (uint64_t)nshape ? shape[i] : 1;
+            for (i = 0; i < 8; i++) t->shape[i] = i < (uint64_t)nshape ? shape[i] : 1;
             t->off = offs[0];
             t->nbytes = offs[1] - offs[0];
             t->dtype = !strcmp(dt, "BF16") ? STD_BF16 :
