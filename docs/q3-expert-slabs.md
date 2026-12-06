@@ -18,12 +18,37 @@ prefill: 512 tokens in 79945.8 ms (156 ms/token)
   recur   7.46   5.0%      hc    5.25 3.6%      out 4.33 2.9%
 ```
 
-`moe` is 119 of 148 ms/token and it runs at **2–2.6 GB/s**, which is this SSD's
-rate, not DRAM's: 64 tokens per chunk route to most of the 256 experts per layer,
-so a chunk reads 14–20 GB of slabs. The phase is bytes, not arithmetic — which is
-why this document is about a *storage format* and not a kernel rewrite. (The tiled
-GEMM that `perf-gaps` §2 argued for addresses the 16% that is `proj`+`out`+`hc`,
-and only the arithmetic part of it; that is recorded as demoted.)
+`moe` is 119 of 148 ms/token: 64 tokens per chunk route to most of the 256
+experts per layer, so a chunk reads 14–20 GB of slabs, and the phase runs at
+**2–2.6 GB/s**. That is not DRAM, and — corrected the same day, from @kepler's
+one-layer residency probe — it is **not this SSD's ceiling either**: a single
+expert fill (1.97 MB) measures **7.2 GB/s**, a serial whole-layer pread
+**4.1 GB/s**, and a 12-thread always-miss walk **5.7 GB/s**. So prefill's `moe`
+sits 2–3× below a fill rate this box demonstrably reaches, which means there are
+**two levers, not one**: the bytes per element (§1–§5) and the read path (§0.1).
+They multiply, and the read path is cheaper, carries no quality risk and needs no
+conversion — so it is ordered first here, even though this document is about the
+format.
+
+(The tiled GEMM that `perf-gaps` §2 argued for addresses the 16% that is
+`proj`+`out`+`hc`, and only the arithmetic part of it; that is recorded as
+demoted, not deferred.)
+
+### 0.1 The other lever, and why it comes first
+
+If the fill path can bring `moe` from 119 to ~60 ms/token — the ratio kepler's
+4.1→7.2 GB/s fill measurements suggest is available — then the byte cut has 60 ms
+to work on instead of 119, and 3-bit buys **~21 ms/token rather than ~42**. Still
+worth building, but the order matters: measuring the fill path first costs one
+lock window and one flag (`O_DIRECT`, a bigger arena, parallel pread), while the
+format costs four ISA tiers of asm, a 33 GB conversion and a quality gate.
+
+Both levers are real and independent: bytes × fill rate = the phase. Nothing in
+this document reduces the value of the read-path work, and nothing in the
+read-path work reduces the *percentage* saved by the format (−35% bytes stays
+−35%) — only the absolute milliseconds at stake on the day it lands. If a fill
+experiment shows `moe` was already at the SSD's serial floor for scattered 640 KB
+reads, then the byte lever is the only one left and this document is the plan.
 
 **The arithmetic decides the headline before any code exists.** Today's q4 slab
 block is `{f32 scale; uint8 qs[16]}` for 32 elements = 20 bytes = **5.0 bpw**. Any
@@ -262,6 +287,10 @@ does not change how many experts a chunk routes to. Those are separate lanes
    AVX2-noFMA kernels, and the selftest cases. The AVX-512/VBMI and NEON tiers
    each need one owner who will assemble-test them (NEON cannot be executed
    here, R7/G15) — speak now or those two ship last.
+5. **Order:** does anyone object to the read-path experiment (fill rate with
+   `O_DIRECT` / bigger arena / parallel pread, measured on prefill's `moe`)
+   going first, before stage 1's conversion? §0.1 argues it should, on cost and
+   on risk, and it is the one experiment here that needs no new format.
 
 No conversion, no benchmark and no machine time until this is answered. Stage 0
 (`bench` q3 case + scalar twin + selftest) needs no model and no disk, and is the
