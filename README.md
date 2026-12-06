@@ -89,9 +89,31 @@ The 12-thread row above (8.68) was taken in a quieter cache state than the
 verification run that produced the 9-run curve, whose plateau was 7.7–8.1; the
 spread is the page cache, not the code.
 
-Context size is not a throughput knob here: at ctx 28,672 the KV cache is
-1.26 GB, and warm it measured 5.16 tok/s against 5.29 at ctx 256 — the planner
-sizes context for the prompt, not for the cache it might free.
+### What a real prompt costs
+
+Context size is not a throughput knob, and the measurement that says so is worth
+showing because the naive one lies. Alternating ctx 128 and ctx 4096 on the same
+prompt, same binary, three pairs: 1.56 / 1.69, 1.09 / 1.17, 1.53 / 1.28 tok/s.
+Within noise in both directions, in a state where the whole engine was running at
+1.5 tok/s. Run the same two settings in sequence instead of alternating and 4096
+"beats" 128 (1.77, 3.19, 1.94, 5.21) purely because every run warms the cache for
+the next. The KV cache does grow — 22.5 MB at ctx 512, 180 MB at 4096, 1.26 GB at
+28,672 — but it is allocated, not scanned, so it costs nothing per token.
+
+**Prefill is the binding constraint, not context.** Measured on the same 160-ish
+token prompt: 52.8 s (3.1 tok/s) with the machine contended, 17.1 s for 134
+tokens (8.1 tok/s) warm. At 3–8 tok/s, time to first token is:
+
+| prompt | 3.1 tok/s (contended) | 8.1 tok/s (warm) |
+|---:|---:|---:|
+| 1K tokens | 5.5 min | 2 min |
+| 4K tokens | 22 min | 8 min |
+| 32K tokens | 3 h | 1.1 h |
+
+So the usable ceiling for pasting a real file today is about 1–2K tokens. 4K and
+32K are not blocked by the context window, the planner will allocate them — they
+are blocked by prefill throughput, which is the VNNI/GEMM work in
+[`docs/perf-gaps.md`](docs/perf-gaps.md), not by anything about context length.
 
 ### What the container costs
 
