@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 #ifdef _WIN32
 #define QSEEK _fseeki64
@@ -29,6 +30,7 @@ uint64_t qw4out_row_bytes(int dtype, uint32_t cols)
 {
     switch (dtype) {
     case QT_F32: return (uint64_t)cols * 4;
+    case QT_F16: return (uint64_t)cols * 2;
     case QT_Q8:  return cols % QT_Q8_BLOCK ? 0 : (uint64_t)(cols / QT_Q8_BLOCK) * QT_Q8_BYTES;
     case QT_Q4:  return cols % QT_Q4_BLOCK ? 0 : (uint64_t)(cols / QT_Q4_BLOCK) * QT_Q4_BYTES;
     default:     return 0;
@@ -42,11 +44,16 @@ uint64_t qw4out_tensor_bytes(int dtype, uint32_t cols, uint64_t rows)
 
 /* the requantisation rules, copied from gguf2qw4.c's requant_row so both
  * converters emit identical blocks for identical f32 rows */
-void qw4out_requant_row(uint8_t *dst, const float *src, int cols, int dtype)
+int qw4out_requant_row_checked(uint8_t *dst, const float *src, int cols, int dtype)
 {
     int b, j;
-    if (dtype == QT_F32) { memcpy(dst, src, (size_t)cols * 4); return; }
-    if (cols % 32) { memset(dst, 0, (size_t)qw4out_row_bytes(dtype, (uint32_t)cols)); return; }
+    if (dtype != QT_F32 && dtype != QT_Q8 && dtype != QT_Q4) return -1;
+    /* NaN/Inf would take the (int) quantiser casts into UB and silently
+     * write garbage blocks; refuse the row instead (frontier audit 1.7) */
+    for (j = 0; j < cols; j++)
+        if (!isfinite(src[j])) return -1;
+    if (dtype == QT_F32) { memcpy(dst, src, (size_t)cols * 4); return 0; }
+    if (cols % 32) { memset(dst, 0, (size_t)qw4out_row_bytes(dtype, (uint32_t)cols)); return 0; }
     for (b = 0; b < cols / 32; b++) {
         const float *row = src + (size_t)b * 32;
         float amax = 0.0f, d;
@@ -83,6 +90,12 @@ void qw4out_requant_row(uint8_t *dst, const float *src, int cols, int dtype)
             }
         }
     }
+    return 0;
+}
+
+void qw4out_requant_row(uint8_t *dst, const float *src, int cols, int dtype)
+{
+    (void)qw4out_requant_row_checked(dst, src, cols, dtype);
 }
 
 struct qw4out {
@@ -93,7 +106,11 @@ struct qw4out {
     uint64_t file_size;
 };
 
-static uint64_t align64(uint64_t v) { return (v + 63) & ~(uint64_t)63; }
+/* 4 KiB tensor alignment (frontier audit 3.3): costs <1 MiB of padding
+ * per container and lets a future unbuffered expert read start on a
+ * page boundary. The loader only trusts directory offsets, so this is
+ * compatible with older 64B-aligned containers. */
+static uint64_t align_up(uint64_t v) { return (v + 4095) & ~(uint64_t)4095; }
 
 static int pad_to(qw4out *w, uint64_t want)
 {
@@ -114,19 +131,19 @@ uint64_t qw4out_layout(const qw4out_tensor *tensors, int ntensors,
                        uint64_t merges_bytes, uint64_t *offsets_out,
                        uint64_t *data_off_out)
 {
-    uint64_t data_off = align64(48 + (uint64_t)meta_len +
-                                (uint64_t)(ntensors + 2) * 128);
+    uint64_t data_off = align_up(48 + (uint64_t)meta_len +
+                                 (uint64_t)(ntensors + 2) * 128);
     uint64_t off = 0;
     int i;
     for (i = 0; i < ntensors; i++) {
         if (offsets_out) offsets_out[i] = data_off + off;
-        off += align64(qw4out_tensor_bytes(tensors[i].dtype, tensors[i].cols,
+        off += align_up(qw4out_tensor_bytes(tensors[i].dtype, tensors[i].cols,
                                             tensors[i].rows));
     }
     if (offsets_out) offsets_out[ntensors] = data_off + off;
-    off += align64(vocab_bytes);
+    off += align_up(vocab_bytes);
     if (offsets_out) offsets_out[ntensors + 1] = data_off + off;
-    off += align64(merges_bytes);
+    off += align_up(merges_bytes);
     if (data_off_out) *data_off_out = data_off;
     return data_off + off;
 }
@@ -159,23 +176,30 @@ qw4out *qw4out_open(const char *path, const char *meta, size_t meta_len,
     w->off = (uint64_t *)calloc((size_t)ntensors + 2, sizeof(uint64_t));
     if (!w->off) { free(w); return NULL; }
     w->nt = ntensors;
-    w->file_size = qw4out_layout(tensors, ntensors, meta_len, vocab_bytes,
+    /* pad the metadata to 8 bytes so the directory's uint64 fields are
+     * aligned in the file (strict-alignment readers); the stored
+     * meta_len includes the zero pad, which the loader's key search
+     * harmlessly scans past */
+    uint64_t meta_padded = ((uint64_t)meta_len + 7) & ~(uint64_t)7;
+    w->file_size = qw4out_layout(tensors, ntensors, (size_t)meta_padded, vocab_bytes,
                                   merges_bytes, w->off, &data_off);
 
     w->f = fopen(path, "wb");
     if (!w->f) { free(w->off); free(w); return NULL; }
+    setvbuf(w->f, NULL, _IOFBF, 8 << 20);
 
     memset(&h, 0, sizeof(h));
     memcpy(h.magic, "QW4C", 4);
     h.version = QW4_VERSION;
     h.n_tensors = (uint32_t)(ntensors + 2);
     h.hdr_bytes = 128;
-    h.meta_len = meta_len;
+    h.meta_len = meta_padded;
     h.meta_off = 48;
-    h.tensor_hdr_off = 48 + (uint64_t)meta_len;
+    h.tensor_hdr_off = 48 + meta_padded;
     h.data_off = data_off;
     if (fwrite(&h, 1, sizeof(h), w->f) != sizeof(h)) goto fail;
     if (meta_len && fwrite(meta, 1, meta_len, w->f) != meta_len) goto fail;
+    if (pad_to(w, 48 + meta_padded) != 0) goto fail;
 
     for (i = 0; i < ntensors + 2; i++) {
         qw4_tensor_hdr th;

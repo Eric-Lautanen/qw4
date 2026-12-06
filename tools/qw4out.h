@@ -39,6 +39,11 @@ uint64_t qw4out_tensor_bytes(int dtype, uint32_t cols, uint64_t rows);
  * drift apart on what "q4" means) */
 void qw4out_requant_row(uint8_t *dst, const float *src, int cols, int dtype);
 
+/* same, but returns -1 if any input is non-finite (NaN/Inf would take the
+ * (int) cast into UB and silently write garbage) or the dtype has no
+ * requantiser. Converters should use this and abort naming the tensor. */
+int qw4out_requant_row_checked(uint8_t *dst, const float *src, int cols, int dtype);
+
 /* create/truncate the file, write header + metadata + directory.
  * vocab_bytes/merges_bytes are the exact blob sizes (0 allowed only if the
  * caller writes empty blobs). Returns NULL on any error (bad plan, bad
