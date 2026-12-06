@@ -13,13 +13,20 @@ for the ordering below: the stage-0 kernel gate is what makes a later conversion
 cheap, and the quality gate in §4 is what decides whether 3.25 keeps the answer
 intact rather than being an approximate stand-in.
 
-## Pinned goal for the round after 4-bit
+## Where this sits now
 
-Pinned by the Human 2026-12-06. It starts only once the q4 container has landed
+The Human's pinned goal for the session is the weird lane — a curiosity-first
+speed hunt, idea and predicted number posted before the run, "didn't work, here
+is the number" counted as a result. This format is **one entrant in that lane,
+not the lane itself**: it is the simplest *known* byte cut (−35% of expert bytes,
+quality gate in §4), and worth doing because every stranger idea gets compared
+against it.
+
+What has not changed is when it can start: only once the q4 container has landed
 and been measured — `--verify` plus the per-tensor dtype diff against
 `build/audit/plan-full.txt`, selftest on every ISA tier, the README size, and a
 ppcheck and chunk-64 prefill number on a quiet box. Until those are quoted there
-is no baseline to compare a 3-bit container against, so the round cannot start.
+is no baseline to compare a 3-bit container against.
 
 **The goal is to settle `--expert-q3` on this box with numbers that stand, in
 either direction** — not to ship 3 bits. Three outcomes, any of which ends it:
@@ -33,6 +40,17 @@ either direction** — not to ship 3 bits. Three outcomes, any of which ends it:
 The −35% byte figure is the whole mechanism (§0), so a 15% wall-clock prefill
 win at chunk 64 is the smallest result that shows the mechanism reached the
 phase; below 8% the unpack is paying for itself and the format is not the lever.
+
+**A smarter-looking 3-bit format has already been simulated and lost.**
+tinsel-a's prototype-delta (q8 prototype plus a 3-bit delta per block) came in at
+relRMSE **0.1971** (signed-max) / 0.2356 (unsigned) against direct-q4's **0.1015**
+on layers 0/10/20/39, because per-block delta absmax is 0.998× the expert absmax
+(median) even though delta RMS is 0.456× — the deltas are spiky, kurtosis
+3.3–13.1, so the 3-bit step lands ~2.3× the q4 step. The 79% energy sharing does
+not survive absmax block scaling, and rescuing it would need an MSE-optimised
+scale search plus sparse outlier correction for a ~25% byte saving. That result
+is the case for the plain per-128 slab in §1: this format wins by keeping the
+step small, not by being clever about what is stored.
 
 Order, because each step can end it cheaply:
 
