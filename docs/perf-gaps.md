@@ -211,3 +211,15 @@ reduction entirely, and their decode measurement is neutral — consistent with
 warm decode here now running at the memory rate (25.6 GB/s aggregate). VNNI
 remains a prefill-GEMM project (repack + tiling + activation quantisation,
 with the quality gate that implies), not a decode kernel swap.
+
+## Measured spike: naive 2-bit unpack is 6.5x slower per element
+
+Item 3 (3-bit slabs) has a cheaper cousin: gate/up experts at a custom
+packed 2-bit type (12 B per 32 values vs q4's 20 B). A scratch prototype
+(scalar unpack, four accumulators, `-march=native -ffast-math`, single
+thread, 512×2048) ran 2.13–2.16 Gelem/s against `qw4_dot_q4_avx512`'s
+13.5–14.4 Gelem/s on the same shapes. Closing that gap needs VBMI-grade
+unpack (llama's IQ2/IQ3 kernels are the existence proof) across all four
+ISA tiers plus scalar twins per R2 — days of asm, for a cold-regime win
+only (halved slab faults; warm is kernel-bound). Recorded so the format
+choice is made with the kernel cost attached.
