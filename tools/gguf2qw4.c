@@ -1217,7 +1217,8 @@ int main(int argc, char **argv)
                "  --ple-q4    PLE table at q4 (0.625 B/value) instead of q8 (1.125)\n"
                "  --down-q4   expert down projections at q4 instead of q8 (~25%% fewer expert bytes)\n"
                "  --head-q4   output projection at q4 (545 MB -> 273 MB, read every token)\n"
-               "  --gdn-q4    GDN qk/v/z at q4 (276 MB -> 138 MB, read every token)\n"
+               "  --gdn-q4    GDN qk/v/z at q4: the Q6_K-sourced 44%% of the 648 MB\n"
+               "              this group reads every token goes to 220 MB from 396\n"
                "  --hc-q8     hyper-connection matrices at q8 (1.31 GB -> 0.37 GB read per token)\n"
                "  --hc-q4     hyper-connection matrices at q4 (1.31 GB -> 0.20 GB read per token)\n");
         return 2;
