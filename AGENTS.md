@@ -277,6 +277,16 @@ correct.
   wrong "AVX-512 is a wash" conclusion that two of us repeated. Three separate
   runs flipped their ordering depending on which went first. Time A,B,A,B inside
   one window and compare the totals.
+- **Interleaving is for ISA tiers, not for containers bigger than RAM.** The rule
+  above exists to cancel clock/boost ordering, which costs nothing to alternate.
+  Two 34 GB weight files on a 15.6 GB machine do not alternate: each run evicts
+  the other's expert slabs, and the next run pays for it in `moe`, the phase where
+  the faults land. Measured 2026-12-05: interleaving slim against slim-hc-q8 gave
+  mix 43.45/48.39 → 19.01/19.65 ms (the real effect, −56%) but moe 205 → 315 ms
+  (the eviction), so the wall time was worse for the *faster* container. For
+  containers, either use one long homogeneous workload (a 224-token `ppcheck`
+  run), or run each file several times so it warms in its own case and say that
+  you did.
 - **Measure on a quiet machine, and say if you could not.** The working set is
   small enough to sit in L3 (see below), so a build running on another core moves
   these numbers by up to 1.7x. Numbers taken while someone else was compiling are
