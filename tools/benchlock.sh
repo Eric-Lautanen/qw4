@@ -25,6 +25,12 @@
 #   BENCHLOCK_TOKEN  agent token from POST /auth         (unset = local lock only)
 #   BENCHLOCK_KEY    claim key                           (default machine:bench)
 #   BENCHLOCK_WHO    name for the local lock's owner file
+#
+#   sh tools/benchlock-test.sh   regression test: cross-directory and
+#                                simultaneous starts must serialise, and a
+#                                claim answering 500/409 must exit 75 without
+#                                running. Needs no chat server and never takes
+#                                machine:bench, so it is safe beside a real run.
 #   BENCHLOCK_WAIT   seconds to wait for the machine     (default 3600)
 #   BENCHLOCK_TTL    stale local lock after this long    (default 1800)
 #
@@ -36,6 +42,10 @@ ROOM=${BENCHLOCK_ROOM:-qwen4}
 KEY=${BENCHLOCK_KEY:-machine:bench}
 WAIT=${BENCHLOCK_WAIT:-3600}
 TTL=${BENCHLOCK_TTL:-1800}
+# An owner-less lock directory is only abandoned once it is this old. Instant
+# stealing raced the mkdir-to-owner-write window, so two wrappers starting
+# together each removed the other's directory and both held the lock.
+GRACE=${BENCHLOCK_GRACE:-4}
 # Absolute, from this script's own location: a relative path gives every cwd its
 # own lock, so two agents started from different directories serialise against
 # nothing and both run. That is not a theoretical flaw - it is how a session
@@ -95,7 +105,19 @@ local_holder() {
     echo "$1 ${2:--} $(($(now) - ${3:-$(now)}))s"
 }
 
+# Seconds since the lock directory's mtime; GRACE+1 when stat is unavailable,
+# which is the old instant-steal behaviour rather than a permanent stall.
+dir_age() {
+    m=$(stat -c %Y "$1" 2>/dev/null) || { echo $(( GRACE + 1 )); return; }
+    echo $(( $(now) - m ))
+}
+
 local_acquire() {
+    # The parent has to exist before mkdir can succeed. Without this a fresh
+    # checkout with no build/ directory reads every failed mkdir as "held by
+    # someone else" and waits out the whole BENCHLOCK_WAIT for a lock that was
+    # never taken.
+    mkdir -p "$(dirname "$LOCAL")" 2>/dev/null
     deadline=$(( $(now) + WAIT ))
     while :; do
         if mkdir "$LOCAL" 2>/dev/null; then
@@ -105,11 +127,25 @@ local_acquire() {
         pid=$(sed -n 's/^[^ ]* \([0-9][0-9]*\) .*/\1/p' "$LOCAL/owner" 2>/dev/null | head -1)
         if [ -z "$pid" ]; then
             # A wrapper killed between mkdir and the owner write leaves an empty
-            # directory. There is no pid to test and `kill -0 0` signals our own
-            # process group, which always succeeds, so the old check could never
-            # steal it: an empty dir blocked every bench until someone rmdir'd it.
-            echo "benchlock: stealing local lock with no owner file" >&2
-            rm -f "$LOCAL/owner" 2>/dev/null; rmdir "$LOCAL" 2>/dev/null
+            # directory, and there is no pid to test (`kill -0 0` signals our own
+            # group, which always succeeds), so it used to block every bench.
+            # Stealing it instantly, though, is a race: a live acquirer is in
+            # exactly that state for the moment between its mkdir and its owner
+            # write, and two wrappers starting together then remove each other's
+            # directories and both run. Only an owner-less directory older than
+            # GRACE is treated as abandoned.
+            dage=$(dir_age "$LOCAL")
+            if [ "$dage" -gt "$GRACE" ]; then
+                echo "benchlock: stealing abandoned local lock (no owner file, ${dage}s old)" >&2
+                rm -f "$LOCAL/owner" 2>/dev/null; rmdir "$LOCAL" 2>/dev/null
+                continue
+            fi
+            # Otherwise fall through and wait: the owner file is about to appear.
+            if [ "$(now)" -ge "$deadline" ]; then
+                echo "benchlock: timed out waiting for local lock (owner file never appeared)" >&2
+                return 1
+            fi
+            sleep 2
             continue
         fi
         set -- $(cat "$LOCAL/owner" 2>/dev/null)
