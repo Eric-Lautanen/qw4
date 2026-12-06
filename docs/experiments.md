@@ -57,7 +57,7 @@ Rules for this file:
 | batching decode's expert reads (read-overlap as prefill has) | moe is 18 GB/s in decode against 34 GB/s streaming, and the clock says expert I/O is the phase | a quiet pair of runs; @tinsel-a's lane, flagged in the room |
 | thread affinity | untested on this box | a pinning API that works on Windows and POSIX |
 | attention at long context | +0.011 ms per context token measured to 1K | 2048/4096 points, in flight |
-| GDN conv silu + delta-rule axpy through the kernel table | 245k `qw4_expf` calls and 8.4M mul-adds a token removed from serial loops; arithmetic says 3–4 ms | a quiet pair of 16-token runs; `2c98850` landed unmeasured because the box hit 100 MB free with foreign processes resident |
+| GDN conv silu + delta-rule axpy through the kernel table | phases moved `mix` 16.4 → 13.3 ms and `attn` 43.4 → 34.8 ms (the two converted loops are the mix; the conv silu is inside attn), so ~12 of 130 ms/token | the first A/B ran old-then-new in every pair and the six runs warmed monotonically — `moe` "improved" 12% too and this change cannot touch it — so the tok/s is unquotable until the alternating-order rerun lands | `2c98850` |
 
 ## Why the numbers here are comparable
 
