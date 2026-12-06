@@ -82,16 +82,25 @@ is ctx 256, 8 threads, `--temp 0`, each file warmed on its own.
 
 ### Decode
 
-Long prompts are what this engine is for. Prefill at ctx 4096 on the f32 slim
-container, 12 threads, `--prompt-file`: 1805 tokens in 197 s, 3610 in 418 s,
-4096 in 477 s — 109–116 ms/token, linear. **Decode does not collapse with
-depth**: differencing two generation lengths at position ~1800 gives
-(6300 − 2400)/32 = 122 ms/token, **8.2 tok/s**, about 6% under the short-context
-rate. The 3.6–5.2 tok/s this file used to quote at 1.8K/3.6K were the *first 16
-tokens after a long prefill*, which measure the page cache recovering. With the
-mapping evicted on a 15.6 GB machine (93 MB free) real tasks run **1.0–2.0
-tok/s** at ctx 512; the cache-resident 8.7 and its thread scaling are regression
-checks in `docs/experiments.md`.
+Long prompts are what this engine is for. Measured on the recommended hc-q8
+container, ctx 4224, `--prefill-batch 64`, 12 threads, two runs per depth:
+
+| prompt | time to first token | decode at that depth |
+|---:|---:|---:|
+| 582 tokens | 56–65 s | 8.4 tok/s |
+| 2022 tokens | 4.3 min | **5.6 tok/s** |
+| 4086 tokens | 8.8–11.5 min | 2.9–3.5 tok/s (unsettled) |
+
+Prefill costs 96–130 ms per prompt token and rises with depth as attention grows;
+the 4086 row's two runs differed by 30% (`moe` 1.13 against 1.56 GiB/s), so its
+decode is a range rather than a number. **Decode at depth is the open question in
+this table**: 5.6 tok/s at 2022 tokens here, against 8.2 tok/s reported on a warm
+slim container at the same depth — the gap tracks page-cache state (`moe`
+1.29–1.59 GiB/s across these runs), not depth, and a warm-up-then-A/B pass is the
+test that would settle it. The 3.6–5.2 tok/s this file used to quote at
+1.8K/3.6K were the *first 16 tokens after a long prefill*, which measure the
+cache recovering. With the mapping evicted (93 MB free) real tasks run 1.0–2.0
+tok/s at ctx 512.
 
 Threads saturate after four — each thread streams its own contiguous row block,
 and four reach the DRAM rate. The planner picks physical×1.5 capped at logical
