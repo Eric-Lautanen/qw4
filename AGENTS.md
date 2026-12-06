@@ -429,6 +429,8 @@ Found by reading the tree and running it, not by guessing. Status as of
 | G15 | `kernels_aarch64.S` | **The ARM64 kernels had never been assembled.** `ldr q, [xN, xM, lsl #2]` is not encodable (a 128-bit access allows only `lsl #0` or `#4`), so every load and store was invalid and the whole file failed to build. Any ARM machine got a build error, not a slow binary. Also `qw4_vec_scale_neon` read `n` from `w2` when AAPCS64 passes it in `w1`. | **fixed** — rewritten with post-indexed pointers |
 | G16 | `kernels_aarch64.S` | `dot_f32` and `dot_q4` used `v8`–`v15` as scratch. **Those are callee-saved on AAPCS64**, so every call silently corrupted the caller's registers. No assembler would ever catch this. | **fixed** — scratch is now confined to `v0`–`v7` and `v16`–`v31` |
 
+| G17 | `sys.c`, `container.c` | The 33 GB container **fails to map** (`cannot map model file`) when free RAM is squeezed by another process: reproducible at 1681 MB and 2727 MB settled free, fine at 7678 MB, and intermittently fine at 1525 MB. It is a commit/section failure, not a RAM threshold — `CreateFileMapping`/`MapViewOfFile` refusing rather than the model being unreadable — and the message names the file rather than the call that failed, so the cause is invisible. Also means "free RAM" is the wrong envelope metric for this engine. | open |
+
 G15/G16 are a standing warning: **an assembly file that has never been
 assembled is not code, it is a plan.** If you touch a `.S` file, assemble it for
 its target even if you cannot run it:
