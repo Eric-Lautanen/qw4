@@ -371,15 +371,45 @@ static int cfg_double(const char *text, const char *key, double *out)
 static int load_config(const char *dir, hf_cfg *c)
 {
     char path[1024];
-    char *text;
-    const char *lt;
-    int i;
+    char *text, *tcbuf = NULL;
+    const char *lt, *tc;
+    int i, depth = 0;
     double prf = 0.0;
 
     memset(c, 0, sizeof(*c));
     snprintf(path, sizeof(path), "%s/config.json", dir);
     text = read_small_file(path, NULL);
     if (!text) { printf("cannot read %s\n", path); return -1; }
+
+    /* Scope every key search to the text_config object. The file also
+     * carries mtp/vision_config objects with same-named keys, and
+     * mtp's num_hidden_layers (=1) appears FIRST in the file: an
+     * unscoped search builds a 1-layer plan and reports the other 39
+     * layers UNMAPPED (kepler review of a98fa1f). */
+    tc = strstr(text, "\"text_config\"");
+    if (!tc) { printf("config has no text_config\n"); free(text); return -1; }
+    tc = strchr(tc, '{');
+    if (!tc) { printf("config text_config not an object\n"); free(text); return -1; }
+    {
+        const char *p = tc;
+        int in_str = 0;
+        while (*p) {
+            if (in_str) {
+                if (*p == '\\') p++;
+                else if (*p == '"') in_str = 0;
+            } else if (*p == '"') in_str = 1;
+            else if (*p == '{') depth++;
+            else if (*p == '}' && --depth == 0) break;
+            p++;
+        }
+        if (depth != 0) { printf("config text_config unbalanced\n"); free(text); return -1; }
+        tcbuf = (char *)malloc((size_t)(p - tc) + 2);
+        if (!tcbuf) { free(text); return -1; }
+        memcpy(tcbuf, tc, (size_t)(p - tc) + 1);
+        tcbuf[p - tc + 1] = 0;
+    }
+    free(text);
+    text = tcbuf;
 
 #define NEED_INT(field, key) do { if (cfg_int(text, key, &c->field) < 0) { printf("config missing %s\n", key); free(text); return -1; } } while (0)
     NEED_INT(n_layer, "num_hidden_layers");
@@ -436,6 +466,14 @@ static int load_config(const char *dir, hf_cfg *c)
         }
         while (*lt == ' ' || *lt == ',') lt++;
         c->is_full[i] = !strcmp(tmp, "full_attention");
+    }
+    /* invariant: num_hidden_layers must equal the layer_types count, or
+     * a mis-scoped key (see above) builds a wrong-sized plan silently */
+    while (*lt == ' ' || *lt == ',') lt++;
+    if (*lt != ']') {
+        printf("config layer_types count != num_hidden_layers (%" PRId64 ")\n", c->n_layer);
+        free(text);
+        return -1;
     }
     free(text);
     return 0;
@@ -647,8 +685,7 @@ static int build_hc_block(int layer, const char *hf_mod, const char *out_up,
     return add_seg(o, s_nm, 0, st_rows(&g_st[s_nm]));
 }
 
-static int build_plan(const hf_cfg *cfg, const recipe_t *rec,
-                      int64_t *ple_mult, int *ple_nmult)
+static int build_plan(const hf_cfg *cfg, const recipe_t *rec, int *ple_nmult)
 {
     char src[256], out[80];
     int L, i, ngdn = 0, nsa = 0;
@@ -665,19 +702,29 @@ static int build_plan(const hf_cfg *cfg, const recipe_t *rec,
     {
         int s_up = must_st("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight");
         int s_dn = must_st("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight");
-        int s_inj = must_st("model.language_model.hyper_connection_mixer.block_inject_weight.weight");
+        /* the head mixer has NO block_inject_weight (only per-layer blocks
+         * do): the engine calls qw4_hc_mix with NULL inject for the head,
+         * so hc_head_down is the 256-row down matrix alone */
+        int s_inj = find_st("model.language_model.hyper_connection_mixer.block_inject_weight.weight");
         int s_nm = must_st("model.language_model.hyper_connection_mixer.hc_norm.weight");
         int o;
-        if (s_up < 0 || s_dn < 0 || s_inj < 0 || s_nm < 0) return -1;
+        if (s_up < 0 || s_dn < 0 || s_nm < 0) return -1;
         o = add_out("hc_head_up.weight", GRP_HC_HEAD, rec, (uint32_t)st_cols(&g_st[s_up]), 0);
         if (o < 0 || add_seg(o, s_up, 0, st_rows(&g_st[s_up])) < 0) return -1;
-        if (st_rows(&g_st[s_dn]) != (uint64_t)cfg->hc_rank ||
-            st_rows(&g_st[s_inj]) != (uint64_t)cfg->hc)
-            return failf("output mixer down/inject rows disagree with config");
         o = add_out("hc_head_down.weight", GRP_HC_HEAD, rec, (uint32_t)st_cols(&g_st[s_dn]), 0);
         if (o < 0) return -1;
-        if (add_seg(o, s_dn, 0, st_rows(&g_st[s_dn])) < 0) return -1;
-        if (add_seg(o, s_inj, 0, st_rows(&g_st[s_inj])) < 0) return -1;
+        if (s_inj >= 0) {
+            if (st_rows(&g_st[s_dn]) != (uint64_t)cfg->hc_rank ||
+                st_rows(&g_st[s_inj]) != (uint64_t)cfg->hc)
+                return failf("output mixer down/inject rows disagree with config");
+            if (add_seg(o, s_dn, 0, st_rows(&g_st[s_dn])) < 0) return -1;
+            if (add_seg(o, s_inj, 0, st_rows(&g_st[s_inj])) < 0) return -1;
+        } else {
+            if (st_rows(&g_st[s_dn]) != (uint64_t)cfg->hc_rank)
+                return failf("output mixer down rows %" PRIu64 ", config rank %" PRId64,
+                             st_rows(&g_st[s_dn]), cfg->hc_rank);
+            if (add_seg(o, s_dn, 0, st_rows(&g_st[s_dn])) < 0) return -1;
+        }
         o = add_out("hc_head_norm.weight", GRP_VEC, rec, (uint32_t)st_cols(&g_st[s_nm]), 0);
         if (o < 0 || add_seg(o, s_nm, 0, st_rows(&g_st[s_nm])) < 0) return -1;
     }
@@ -752,7 +799,7 @@ static int build_plan(const hf_cfg *cfg, const recipe_t *rec,
                 if (add_map2(out, src, alt, GRP_VEC, rec) < 0) return -1;
             }
         } else {
-            int s_q, s_k, s_v, s_iq, o;
+            int s_k, s_v, s_iq, o;
             uint64_t tot, qrows, krows;
             nsa++;
             snprintf(src, sizeof(src), "model.language_model.layers.%d.self_attn.q_proj.weight", L);
@@ -804,7 +851,6 @@ static int build_plan(const hf_cfg *cfg, const recipe_t *rec,
             snprintf(src, sizeof(src), "model.language_model.layers.%d.self_attn.indexer.k_layernorm.weight", L);
             blk_name(out, sizeof(out), L, "sa.idx_k_norm.weight");
             if (add_map(out, src, GRP_VEC, rec) < 0) return -1;
-            (void)s_q;
         }
 
         /* mlp */
@@ -908,15 +954,28 @@ static int build_plan(const hf_cfg *cfg, const recipe_t *rec,
             if (nsh == 0) return failf("no PLE ngram shards found");
             printf("PLE table: %d shards, %" PRIu64 " rows x %u cols\n", nsh, total_rows, g_o[o].cols);
         }
-        /* multipliers are metadata, not a segment; mark consumed here */
+        /* multipliers + head offset/size buffers are metadata, not
+         * segments; mark consumed here (build_meta reads their values
+         * and asserts offsets/sizes against the prime computation) */
         {
             int s = must_st2("model.language_model.layers.1.ple.ple_embedding.layer_multipliers",
                              "model.language_model.layers.1.ple.ple_embedding.layer_multipliers.weight");
+            int so, sv, k;
             if (s < 0) return -1;
             g_consumed[s] = 1;
             *ple_nmult = (int)st_elems(&g_st[s]);
-            /* values are read by build_meta via read_i64_tensor */
-            (void)ple_mult;
+            so = must_st2("model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets",
+                          "model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets.weight");
+            sv = must_st2("model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes",
+                          "model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes.weight");
+            if (so < 0 || sv < 0) return -1;
+            g_consumed[so] = 1;
+            g_consumed[sv] = 1;
+            for (k = 0; k < 2; k++) {
+                int t = k ? sv : so;
+                if (g_st[t].dtype != STD_I64)
+                    return failf("%s dtype %d, expected I64", g_st[t].name, g_st[t].dtype);
+            }
         }
     }
 
@@ -1075,17 +1134,43 @@ static int build_meta(const hf_cfg *cfg, char *buf, size_t cap, size_t *out_len)
     if (mf) return -1;
 
     if (ple_ranges(cfg, off, size, &nh, &padded) < 0) return -1;
-    /* assert against the planned PLE table rows */
+    /* ple_head_dim in the container is the PER-HEAD row width
+     * (ple_embed_dim / ngram_heads = 2048/16 = 128), not ple_embed_dim:
+     * writing 2048 makes the loader stride heads by 2048 with 128 real
+     * values each and PLE silently becomes noise (kepler review S1). */
     {
-        int o = -1;
+        int64_t head_dim = cfg->ple_head_dim / nh;
+        int64_t ck_off[64], ck_size[64];
+        int nck = 0, o = -1, k2;
+        if (cfg->ple_head_dim % nh || head_dim <= 0)
+            return failf("ple_embed_dim %" PRId64 " not divisible by %d heads",
+                         cfg->ple_head_dim, nh);
         for (i = 0; i < g_no; i++)
             if (!strcmp(g_o[i].name, "per_layer_token_embd.weight")) o = i;
         if (o < 0) return failf("PLE table missing from plan");
         if (g_o[o].rows != padded)
             return failf("PLE padded rows %" PRIu64 " != shard row sum %" PRIu64
                          " (prime base or ple_layer_index wrong?)", padded, g_o[o].rows);
-        if (g_o[o].cols != 128)
-            return failf("PLE table cols %u, expect 128", g_o[o].cols);
+        if (g_o[o].cols != (uint32_t)head_dim)
+            return failf("PLE table cols %u, expect ple_head_dim %" PRId64, g_o[o].cols, head_dim);
+        for (i = 0; i < g_no; i++) {
+            if (!strcmp(g_o[i].name, "blk.1.ple.key.weight") &&
+                g_o[i].cols != (uint32_t)(nh * head_dim))
+                return failf("ple.key cols %u, expect nh*head_dim %d", g_o[i].cols, nh * (int)head_dim);
+        }
+        /* checkpoint is the source of truth; primes are the cross-check */
+        if (read_i64_tensor("model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets",
+                            ck_off, 64, &nck) < 0) return -1;
+        if (nck != nh) return failf("checkpoint ngram_heads_offsets count %d, computed %d", nck, nh);
+        for (k2 = 0; k2 < nh; k2++)
+            if (ck_off[k2] < 0 || (uint64_t)ck_off[k2] != off[k2])
+                return failf("checkpoint head offset[%d] %" PRId64 ", prime computation %" PRIu64, k2, ck_off[k2], off[k2]);
+        if (read_i64_tensor("model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes",
+                            ck_size, 64, &nck) < 0) return -1;
+        if (nck != nh) return failf("checkpoint ngram_heads_vocab_sizes count %d, computed %d", nck, nh);
+        for (k2 = 0; k2 < nh; k2++)
+            if (ck_size[k2] < 0 || (uint64_t)ck_size[k2] != size[k2])
+                return failf("checkpoint head size[%d] %" PRId64 ", prime computation %" PRIu64, k2, ck_size[k2], size[k2]);
     }
     if (read_i64_tensor("model.language_model.layers.1.ple.ple_embedding.layer_multipliers",
                         mult, 8, &nmult) < 0) return -1;
@@ -1093,7 +1178,7 @@ static int build_meta(const hf_cfg *cfg, char *buf, size_t cap, size_t *out_len)
     mf = meta_app(buf, cap, &used,
              "ple_layer = 1\nple_ngram = %" PRId64 "\nple_heads = %d\n"
              "ple_head_dim = %" PRId64 "\n",
-             cfg->ple_ngram, nh, cfg->ple_head_dim);
+             cfg->ple_ngram, nh, cfg->ple_head_dim / nh);
     if (!mf) {
         mf = meta_app(buf, cap, &used, "ple_head_ranges = ");
         for (i = 0; i < nh && !mf; i++)
@@ -1616,7 +1701,8 @@ static void usage(void)
     printf("usage:\n"
            "  qw4-safetensors2qw4 --plan <srcdir> [flags]\n"
            "  qw4-safetensors2qw4 --check <srcdir> [flags]\n"
-           "  qw4-safetensors2qw4 --verify <srcdir> <container>\n"
+           "  qw4-safetensors2qw4 --verify <srcdir> <container>  (rebuilds the plan\n"
+           "                                                     from the source tree)\n"
            "  qw4-safetensors2qw4 --synthetic-test\n"
            "  qw4-safetensors2qw4 <srcdir> <out.qw4> --vocab-blob F --merges-blob F [flags]\n"
            "flags: --hc-q8|--hc-q4|--hc-f32 --ple-q4|--ple-q8 --down-q4|--down-q8\n"
@@ -1666,9 +1752,8 @@ int main(int argc, char **argv)
     if (load_shards(pos[0]) < 0) return 1;
     if (load_config(pos[0], &cfg) < 0) return 1;
     {
-        int64_t dummy_mult[8];
         int dummy_nm = 0;
-        if (build_plan(&cfg, &rec, dummy_mult, &dummy_nm) < 0) return 1;
+        if (build_plan(&cfg, &rec, &dummy_nm) < 0) return 1;
     }
     if (build_meta(&cfg, metabuf, sizeof(metabuf), &meta_len) < 0) return 1;
 
