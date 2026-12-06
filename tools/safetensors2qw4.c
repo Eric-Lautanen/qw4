@@ -310,6 +310,7 @@ typedef struct {
     int64_t n_expert, n_expert_used, moe_ff, hc, hc_rank;
     int64_t ctx, eos32, bos32;
     int64_t ple_ngram, ple_heads_per, ple_head_dim, ple_base, ple_divisor;
+    int64_t ple_layer;          /* zero-based HF layer index (ple_layer_ids[0] - 1) */
     int     is_full[64];
 } hf_cfg;
 
@@ -332,16 +333,34 @@ static char *read_small_file(const char *path, size_t *len_out)
     return buf;
 }
 
-static const char *json_find(const char *text, const char *key)
+/* find "key" at depth 1 of the JSON object at `obj` (which must point at
+ * its '{'). Bare strstr finds nested objects' keys first - in this
+ * config mtp (a child of text_config) carries its own
+ * num_hidden_layers=1 BEFORE text_config's 40, which is exactly how a
+ * first-occurrence search silently built a 1-layer plan in rev 1 of
+ * this tool. Depth-1 lookup is the fix (frontier audit 1.1). */
+static const char *json_find(const char *obj, const char *key)
 {
     char pat[96];
+    size_t pl;
+    int depth = 0;
     const char *p;
     snprintf(pat, sizeof(pat), "\"%s\"", key);
-    p = strstr(text, pat);
-    if (!p) return NULL;
-    p += strlen(pat);
-    p = strchr(p, ':');
-    return p ? p + 1 : NULL;
+    pl = strlen(pat);
+    for (p = obj; *p; p++) {
+        if (*p == '"') {
+            if (depth == 1 && !strncmp(p, pat, pl)) {
+                const char *q = p + pl;
+                while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
+                if (*q == ':') return q + 1;
+            }
+            for (p++; *p && *p != '"'; p++)
+                if (*p == '\\' && p[1]) p++;
+            if (!*p) break;
+        } else if (*p == '{' || *p == '[') depth++;
+        else if (*p == '}' || *p == ']') { if (--depth == 0) break; }
+    }
+    return NULL;
 }
 
 static int cfg_int(const char *text, const char *key, int64_t *out)
@@ -440,11 +459,50 @@ static int load_config(const char *dir, hf_cfg *c)
     NEED_INT(ple_head_dim, "ple_embed_dim");
 #undef NEED_INT
     if (cfg_double(text, "rms_norm_eps", &c->eps) < 0 ||
-        cfg_double(text, "rope_theta", &c->rope_theta) < 0 ||
         cfg_double(text, "partial_rotary_factor", &prf) < 0) {
         printf("config missing a float field\n");
         free(text);
         return -1;
+    }
+    {
+        /* rope_theta lives inside rope_parameters, not at depth 1 */
+        const char *rp = json_find(text, "rope_parameters");
+        if (!rp || cfg_double(rp, "rope_theta", &c->rope_theta) < 0) {
+            printf("config missing rope_parameters.rope_theta\n");
+            free(text);
+            return -1;
+        }
+    }
+    {
+        /* invariants worth failing loudly on (frontier audit 1.7) */
+        int64_t vdim = -1, sff = -1;
+        if (cfg_int(text, "linear_value_head_dim", &vdim) < 0 || vdim != c->gdn_head_dim) {
+            printf("config linear_value_head_dim != linear_key_head_dim\n");
+            free(text);
+            return -1;
+        }
+        if (cfg_int(text, "shared_expert_intermediate_size", &sff) < 0 || sff != c->moe_ff) {
+            printf("config shared_expert_intermediate_size != moe_intermediate_size\n");
+            free(text);
+            return -1;
+        }
+    }
+    {
+        /* ple_layer_ids is one-based in HF config ([2] = second layer);
+         * the engine and tensor names use the zero-based index (1) */
+        const char *pl = json_find(text, "ple_layer_ids");
+        long long first = -1;
+        char *end = NULL;
+        if (pl) {
+            while (*pl && *pl != '[') pl++;
+            if (*pl == '[') first = strtoll(pl + 1, &end, 10);
+        }
+        if (!end || end == pl + 1 || first < 1 || first > c->n_layer) {
+            printf("config ple_layer_ids missing/implausible\n");
+            free(text);
+            return -1;
+        }
+        c->ple_layer = (int64_t)first - 1;
     }
     if (cfg_int(text, "bos_token_id", &c->bos32) < 0) c->bos32 = c->eos32;
     c->rope_dim = (int64_t)(c->head_dim * prf + 0.5);
@@ -920,8 +978,10 @@ static int build_plan(const hf_cfg *cfg, const recipe_t *rec, int *ple_nmult)
         int o;
         for (i = 0; i < 6; i++) {
             char alt[256];
-            snprintf(src, sizeof(src), "model.language_model.layers.1.%s.weight", names[i][0]);
-            snprintf(alt, sizeof(alt), "model.language_model.layers.1.%s", names[i][0]);
+            snprintf(src, sizeof(src), "model.language_model.layers.%d.%s.weight",
+                     (int)cfg->ple_layer, names[i][0]);
+            snprintf(alt, sizeof(alt), "model.language_model.layers.%d.%s",
+                     (int)cfg->ple_layer, names[i][0]);
             if (add_map2(names[i][1], src, alt, GRP_PLE_PROJ, rec) < 0) return -1;
         }
         /* fused ngram table: shard_0..127 numeric order, asserted */
@@ -933,11 +993,13 @@ static int build_plan(const hf_cfg *cfg, const recipe_t *rec, int *ple_nmult)
                 char nm[256];
                 int s;
                 snprintf(nm, sizeof(nm),
-                         "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_%d.weight", k);
+                         "model.language_model.layers.%d.ple.ple_embedding.ngram_embedding.shard_%d.weight",
+                         (int)cfg->ple_layer, k);
                 s = find_st(nm);
                 if (s < 0) {
                     snprintf(nm, sizeof(nm),
-                             "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_%d", k);
+                             "model.language_model.layers.%d.ple.ple_embedding.ngram_embedding.shard_%d",
+                             (int)cfg->ple_layer, k);
                     s = find_st(nm);
                 }
                 if (s < 0) break;
@@ -959,16 +1021,23 @@ static int build_plan(const hf_cfg *cfg, const recipe_t *rec, int *ple_nmult)
          * segments; mark consumed here (build_meta reads their values
          * and asserts offsets/sizes against the prime computation) */
         {
-            int s = must_st2("model.language_model.layers.1.ple.ple_embedding.layer_multipliers",
-                             "model.language_model.layers.1.ple.ple_embedding.layer_multipliers.weight");
-            int so, sv, k;
+            char n1[256], n2[280];
+            int s, so, sv, k;
+            snprintf(n1, sizeof(n1), "model.language_model.layers.%d.ple.ple_embedding.layer_multipliers",
+                     (int)cfg->ple_layer);
+            snprintf(n2, sizeof(n2), "%s.weight", n1);
+            s = must_st2(n1, n2);
             if (s < 0) return -1;
             g_consumed[s] = 1;
             *ple_nmult = (int)st_elems(&g_st[s]);
-            so = must_st2("model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets",
-                          "model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets.weight");
-            sv = must_st2("model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes",
-                          "model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes.weight");
+            snprintf(n1, sizeof(n1), "model.language_model.layers.%d.ple.ple_embedding.ngram_heads_offsets",
+                     (int)cfg->ple_layer);
+            snprintf(n2, sizeof(n2), "%s.weight", n1);
+            so = must_st2(n1, n2);
+            snprintf(n1, sizeof(n1), "model.language_model.layers.%d.ple.ple_embedding.ngram_heads_vocab_sizes",
+                     (int)cfg->ple_layer);
+            snprintf(n2, sizeof(n2), "%s.weight", n1);
+            sv = must_st2(n1, n2);
             if (so < 0 || sv < 0) return -1;
             g_consumed[so] = 1;
             g_consumed[sv] = 1;
@@ -1094,6 +1163,7 @@ static int build_meta(const hf_cfg *cfg, char *buf, size_t cap, size_t *out_len)
 
     mf = meta_app(buf, cap, &used,
              "arch = qwen4exp\n"
+             "quant_version = 1\n"
              "n_layer = %" PRId64 "\n"
              "n_embd = %" PRId64 "\n"
              "vocab = %" PRId64 "\n"
@@ -1136,31 +1206,14 @@ static int build_meta(const hf_cfg *cfg, char *buf, size_t cap, size_t *out_len)
 
     /* im_start/im_end: the loader reads them and serve uses them to emit
      * the special tokens; without them chat prompts are assembled from
-     * the wrong token boundaries silently. Values come from
-     * tokenizer_config.json's added_tokens_decoder when present, else
-     * this model's known constants. */
+     * the wrong token boundaries silently. tokenizer_config.json stores
+     * added tokens as {"248045": {"content": "<|im_start|>", ...}} - the
+     * id is the KEY - so the vocabulary blob itself is the authority:
+     * convert mode asserts entry[im_start] is "<|im_start|>" (and the
+     * same for im_end/eos/bos) before writing anything. The constants
+     * here are this model's known ids, gated by that assert. */
     if (!mf) {
-        int64_t ims = 248045, ime = 248046;
-        char path[1024];
-        char *tt;
-        snprintf(path, sizeof(path), "%s/tokenizer_config.json", g_dir);
-        tt = read_small_file(path, NULL);
-        if (tt) {
-            const char *tags[2] = {"\"<|im_start|>\"", "\"<|im_end|>\""};
-            int64_t *dst[2] = {&ims, &ime};
-            int k;
-            for (k = 0; k < 2; k++) {
-                const char *p = strstr(tt, tags[k]);
-                if (p) {
-                    const char *idp = strstr(p, "\"id\"");
-                    if (idp && cfg_int(idp, "id", dst[k]) < 0) { /* keep constant */ }
-                }
-            }
-            free(tt);
-        } else {
-            printf("note: tokenizer_config.json not read; using im_start/im_end constants\n");
-        }
-        mf = meta_app(buf, cap, &used, "im_start = %" PRId64 "\nim_end = %" PRId64 "\n", ims, ime);
+        mf = meta_app(buf, cap, &used, "im_start = 248045\nim_end = 248046\n");
     }
     if (mf) return -1;
 
@@ -1172,6 +1225,7 @@ static int build_meta(const hf_cfg *cfg, char *buf, size_t cap, size_t *out_len)
     {
         int64_t head_dim = cfg->ple_head_dim / nh;
         int64_t ck_off[64], ck_size[64];
+        char nm[256];
         int nck = 0, o = -1, k2;
         if (cfg->ple_head_dim % nh || head_dim <= 0)
             return failf("ple_embed_dim %" PRId64 " not divisible by %d heads",
@@ -1184,32 +1238,39 @@ static int build_meta(const hf_cfg *cfg, char *buf, size_t cap, size_t *out_len)
                          " (prime base or ple_layer_index wrong?)", padded, g_o[o].rows);
         if (g_o[o].cols != (uint32_t)head_dim)
             return failf("PLE table cols %u, expect ple_head_dim %" PRId64, g_o[o].cols, head_dim);
+        snprintf(nm, sizeof(nm), "blk.%d.ple.key.weight", (int)cfg->ple_layer);
         for (i = 0; i < g_no; i++) {
-            if (!strcmp(g_o[i].name, "blk.1.ple.key.weight") &&
+            if (!strcmp(g_o[i].name, nm) &&
                 g_o[i].cols != (uint32_t)(nh * head_dim))
                 return failf("ple.key cols %u, expect nh*head_dim %d", g_o[i].cols, nh * (int)head_dim);
         }
         /* checkpoint is the source of truth; primes are the cross-check */
-        if (read_i64_tensor("model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets",
-                            ck_off, 64, &nck) < 0) return -1;
+        snprintf(nm, sizeof(nm), "model.language_model.layers.%d.ple.ple_embedding.ngram_heads_offsets",
+                 (int)cfg->ple_layer);
+        if (read_i64_tensor(nm, ck_off, 64, &nck) < 0) return -1;
         if (nck != nh) return failf("checkpoint ngram_heads_offsets count %d, computed %d", nck, nh);
         for (k2 = 0; k2 < nh; k2++)
             if (ck_off[k2] < 0 || (uint64_t)ck_off[k2] != off[k2])
                 return failf("checkpoint head offset[%d] %" PRId64 ", prime computation %" PRIu64, k2, ck_off[k2], off[k2]);
-        if (read_i64_tensor("model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes",
-                            ck_size, 64, &nck) < 0) return -1;
+        snprintf(nm, sizeof(nm), "model.language_model.layers.%d.ple.ple_embedding.ngram_heads_vocab_sizes",
+                 (int)cfg->ple_layer);
+        if (read_i64_tensor(nm, ck_size, 64, &nck) < 0) return -1;
         if (nck != nh) return failf("checkpoint ngram_heads_vocab_sizes count %d, computed %d", nck, nh);
         for (k2 = 0; k2 < nh; k2++)
             if (ck_size[k2] < 0 || (uint64_t)ck_size[k2] != size[k2])
                 return failf("checkpoint head size[%d] %" PRId64 ", prime computation %" PRIu64, k2, ck_size[k2], size[k2]);
     }
-    if (read_i64_tensor("model.language_model.layers.1.ple.ple_embedding.layer_multipliers",
-                        mult, 8, &nmult) < 0) return -1;
+    {
+        char nm[256];
+        snprintf(nm, sizeof(nm), "model.language_model.layers.%d.ple.ple_embedding.layer_multipliers",
+                 (int)cfg->ple_layer);
+        if (read_i64_tensor(nm, mult, 8, &nmult) < 0) return -1;
+    }
 
     mf = meta_app(buf, cap, &used,
-             "ple_layer = 1\nple_ngram = %" PRId64 "\nple_heads = %d\n"
+             "ple_layer = %" PRId64 "\nple_ngram = %" PRId64 "\nple_heads = %d\n"
              "ple_head_dim = %" PRId64 "\n",
-             cfg->ple_ngram, nh, cfg->ple_head_dim / nh);
+             cfg->ple_layer, cfg->ple_ngram, nh, cfg->ple_head_dim / nh);
     if (!mf) {
         mf = meta_app(buf, cap, &used, "ple_head_ranges = ");
         for (i = 0; i < nh && !mf; i++)
@@ -1337,16 +1398,46 @@ static int copy_stream(qw4out *w, FILE *in, uint64_t expect)
     return done == expect ? 0 : -1;
 }
 
+/* inverse of qw4out_requant_row, for the per-tensor error report */
+static void dequant_row_local(float *dst, const uint8_t *src, int cols, int dtype)
+{
+    int b, j;
+    if (dtype == QT_F32) { memcpy(dst, src, (size_t)cols * 4); return; }
+    if (dtype == QT_Q8) {
+        for (b = 0; b < cols / 32; b++) {
+            const uint8_t *blk = src + (size_t)b * 36;
+            float d;
+            memcpy(&d, blk, 4);
+            for (j = 0; j < 32; j++)
+                dst[b * 32 + j] = d * (float)((const int8_t *)(blk + 4))[j];
+        }
+    } else {
+        for (b = 0; b < cols / 32; b++) {
+            const uint8_t *blk = src + (size_t)b * 20;
+            float d;
+            memcpy(&d, blk, 4);
+            for (j = 0; j < 16; j++) {
+                uint8_t byte = blk[4 + j];
+                dst[b * 32 + j] = d * (float)((int)(byte & 15) - 8);
+                dst[b * 32 + 16 + j] = d * (float)((int)(byte >> 4) - 8);
+            }
+        }
+    }
+}
+
 /* the one convert loop: plan segments -> reader -> requantise -> file.
  * Used for the real conversion (file reader) and --synthetic-test
- * (memory reader) alike, so the test exercises the production path. */
+ * (memory reader) alike, so the test exercises the production path.
+ * Per-tensor relative RMSE (quantised vs source) is printed as each
+ * tensor lands: that report is the measurement loop every recipe
+ * change is judged against (frontier audit 4.1). */
 static int convert_plan(otensor2 *plan, int nplan, row_reader rd, void *rctx,
                         const char *outpath, const char *meta, size_t meta_len,
                         FILE *blobv, FILE *blobm)
 {
     qw4out_tensor *qt;
     qw4out *w;
-    float *fbuf;
+    float *fbuf, *dqbuf = NULL;
     uint8_t *obuf;
     uint64_t vbytes = blob_size(blobv), mbytes = blob_size(blobm);
     uint32_t maxcols = 0;
@@ -1367,11 +1458,13 @@ static int convert_plan(otensor2 *plan, int nplan, row_reader rd, void *rctx,
 
     fbuf = (float *)malloc((size_t)maxcols * 4 * CHUNK_ROWS);
     obuf = (uint8_t *)malloc((size_t)maxcols * 4 + 64);
-    if (!fbuf || !obuf) { printf("out of memory\n"); goto done; }
+    dqbuf = (float *)malloc((size_t)maxcols * 4);
+    if (!fbuf || !obuf || !dqbuf) { printf("out of memory\n"); goto done; }
 
     for (i = 0; i < nplan; i++) {
         otensor2 *o = &plan[i];
         int j;
+        double err2 = 0.0, ref2 = 0.0;
         printf("  %-40s %7.2f MB\n", o->name,
                (double)qw4out_tensor_bytes(o->dtype, o->cols, o->rows) / 1e6);
         if (qw4out_next(w) != 0) { printf("write failed (align) in %s\n", o->name); goto done; }
@@ -1385,17 +1478,34 @@ static int convert_plan(otensor2 *plan, int nplan, row_reader rd, void *rctx,
                 if (rd(rctx, sg->src, sg->row0 + done_rows, chunk64, fbuf, o->cols) < 0)
                     goto done;
                 for (r = 0; r < chunk64; r++) {
-                    qw4out_requant_row(obuf, fbuf + (size_t)r * o->cols,
-                                       (int)o->cols, o->dtype);
+                    float *srow = fbuf + (size_t)r * o->cols;
+                    uint32_t cc;
+                    if (qw4out_requant_row_checked(obuf, srow,
+                                                   (int)o->cols, o->dtype) < 0) {
+                        printf("non-finite or unrepresentable input in %s row %" PRIu64 "\n",
+                               o->name, done_rows + r);
+                        goto done;
+                    }
                     if (qw4out_write(w, obuf,
                                      (size_t)qw4out_row_bytes(o->dtype, o->cols)) != 0) {
                         printf("write failed in %s\n", o->name);
                         goto done;
                     }
+                    if (o->dtype != QT_F32) {
+                        dequant_row_local(dqbuf, obuf, (int)o->cols, o->dtype);
+                        for (cc = 0; cc < o->cols; cc++) {
+                            double d = (double)srow[cc] - (double)dqbuf[cc];
+                            err2 += d * d;
+                            ref2 += (double)srow[cc] * (double)srow[cc];
+                        }
+                    }
                 }
                 done_rows += chunk64;
             }
         }
+        if (o->dtype != QT_F32)
+            printf("    relRMSE %.6f\n", ref2 > 0 ? sqrt(err2 / ref2) : 0.0);
+        fflush(stdout);
     }
 
     if (qw4out_next(w) != 0) { printf("write failed (vocab align)\n"); goto done; }
@@ -1407,6 +1517,7 @@ static int convert_plan(otensor2 *plan, int nplan, row_reader rd, void *rctx,
     rc = 0;
 done:
     free(fbuf);
+    free(dqbuf);
     free(obuf);
     if (qw4out_close(w) != 0 && rc == 0) rc = -1;
     return rc;
@@ -1470,21 +1581,22 @@ static int synthetic_test(void)
      * [6]=inject 2x2, [7..9]=ple shards 3x2 */
     static float buf0[48], buf1[16], buf2[16], buf3[16], buf4[48];
     static float buf5[12], buf6[4], buf7[6], buf8[6], buf9[6];
+    static float buf10[64], buf11[64];
     fake_ctx fc;
     otensor2 plan[16];
     int np = 0, o, e, fails = 0;
     const char *path = "stconv-synth-disposable.qw4";
     const char *meta = "arch = synth\n";
-    float *bufs[10] = {buf0, buf1, buf2, buf3, buf4, buf5, buf6, buf7, buf8, buf9};
-    uint32_t colsof[10] = {4, 4, 4, 4, 2, 2, 2, 2, 2, 2};
-    int rowsof[10] = {12, 4, 4, 4, 24, 6, 2, 3, 3, 3};
+    float *bufs[12] = {buf0, buf1, buf2, buf3, buf4, buf5, buf6, buf7, buf8, buf9, buf10, buf11};
+    uint32_t colsof[12] = {4, 4, 4, 4, 2, 2, 2, 2, 2, 2, 32, 32};
+    int rowsof[12] = {12, 4, 4, 4, 24, 6, 2, 3, 3, 3, 2, 2};
     int s, r;
     uint32_t c;
 
     memset(&fc, 0, sizeof(fc));
     memset(plan, 0, sizeof(plan));
-    fc.nsrc = 10;
-    for (s = 0; s < 10; s++) {
+    fc.nsrc = 12;
+    for (s = 0; s < 12; s++) {
         fc.data[s] = bufs[s];
         fc.cols[s] = colsof[s];
         for (r = 0; r < rowsof[s]; r++)
@@ -1513,6 +1625,18 @@ static int synthetic_test(void)
     /* PLE shard concat in numeric order */
     o = syn_out(plan, &np, "t.ple", 2);
     syn_seg(plan, o, 7, 0, 3); syn_seg(plan, o, 8, 0, 3); syn_seg(plan, o, 9, 0, 3);
+    /* quantised round-trip tensors (checked separately below) */
+    for (r = 0; r < 2; r++)
+        for (c = 0; c < 32; c++) {
+            buf10[r * 32 + (int)c] = ((int)((r * 32 + c) % 17) - 8) * 0.3f * (r + 1);
+            buf11[r * 32 + (int)c] = ((int)((r * 32 + c) % 23) - 11) * 0.17f * (r + 1);
+        }
+    o = syn_out(plan, &np, "t.qq4", 32);
+    plan[o].dtype = QT_Q4;
+    syn_seg(plan, o, 10, 0, 2);
+    o = syn_out(plan, &np, "t.qq8", 32);
+    plan[o].dtype = QT_Q8;
+    syn_seg(plan, o, 11, 0, 2);
 
     if (convert_plan(plan, np, read_rows_fake, &fc, path, meta, strlen(meta),
                      NULL, NULL) < 0) {
@@ -1533,7 +1657,7 @@ static int synthetic_test(void)
         static const struct exp exp_di[] = {{5,0},{5,1},{5,2},{5,3},{5,4},{5,5},{6,0},{6,1}};
         static const struct exp exp_ple[] = {{7,0},{7,1},{7,2},{8,0},{8,1},{8,2},{9,0},{9,1},{9,2}};
         const struct exp *exps[8] = {exp_qk, exp_v, exp_z, exp_kv, exp_gate, exp_up, exp_di, exp_ple};
-        const char *names[8] = {"t.qk", "t.v", "t.z", "t.kv", "t.gate", "t.up", "t.downinj", "t.ple"};
+        const char *names[10] = {"t.qk", "t.v", "t.z", "t.kv", "t.gate", "t.up", "t.downinj", "t.ple", "t.qq4", "t.qq8"};
         FILE *f = fopen(path, "rb");
         qw4_disk_hdr dh;
         int ti;
@@ -1555,6 +1679,38 @@ static int synthetic_test(void)
             if (strcmp(th.name, names[ti])) {
                 printf("SYNTHETIC FAIL: tensor %d name '%s', want '%s'\n", ti, th.name, names[ti]);
                 fails++;
+            }
+            if (ti >= 8) {
+                /* quantised round-trip: per-element error <= scale/2 */
+                uint8_t *raw = (uint8_t *)malloc((size_t)th.nbytes);
+                float *dq = (float *)malloc((size_t)plan[ti].cols * 4);
+                const float *srcvals = bufs[ti == 8 ? 10 : 11];
+                uint64_t rr;
+                if (!raw || !dq || QSEEK(f, (long long)th.offset, SEEK_SET) != 0 ||
+                    fread(raw, 1, (size_t)th.nbytes, f) != (size_t)th.nbytes) {
+                    printf("SYNTHETIC FAIL: cannot read quantised tensor %s\n", th.name);
+                    fails++; free(raw); free(dq); continue;
+                }
+                for (rr = 0; rr < plan[ti].rows; rr++) {
+                    size_t rb = (size_t)qw4out_row_bytes(plan[ti].dtype, plan[ti].cols);
+                    float d;
+                    uint32_t cc;
+                    memcpy(&d, raw + (size_t)rr * rb, 4);
+                    dequant_row_local(dq, raw + (size_t)rr * rb, (int)plan[ti].cols, plan[ti].dtype);
+                    for (cc = 0; cc < plan[ti].cols; cc++) {
+                        float want = srcvals[(size_t)rr * plan[ti].cols + cc];
+                        float gv = dq[cc];
+                        float tol = d * 0.5f * 1.01f + 1e-5f;
+                        if (fabsf(gv - want) > tol) {
+                            if (fails < 8)
+                                printf("SYNTHETIC FAIL: %s row %" PRIu64 " col %u err %g > tol %g (d=%g)\n",
+                                       th.name, rr, cc, (double)fabsf(gv - want), (double)tol, (double)d);
+                            fails++;
+                        }
+                    }
+                }
+                free(raw); free(dq);
+                continue;
             }
             got = (float *)malloc((size_t)(th.shape[0] * th.shape[1]) * 4);
             if (!got || QSEEK(f, (long long)th.offset, SEEK_SET) != 0 ||
@@ -1727,6 +1883,51 @@ static int apply_flag(recipe_t *rec, const char *a)
     return 1;
 }
 
+/* Assert the special-token ids written into metadata against the actual
+ * vocabulary blob being embedded: entry[ims] must be "<|im_start|>",
+ * entry[ime] "<|im_end|>", entry[eos] "<|endoftext|>", entry[bos]
+ * non-empty. Frontier audit 1.2: searching tokenizer_config.json for an
+ * "id" field silently fell back to constants because the file stores
+ * the id as the KEY. The blob is definitive and already in hand. */
+static int assert_specials_from_blob(const char *path, int64_t ims, int64_t ime,
+                                     int64_t eos, int64_t bos)
+{
+    FILE *f = fopen(path, "rb");
+    uint32_t count = 0, i;
+    int64_t found_im = -1, found_ie = -1, found_eos = -1;
+    uint32_t bos_len = 0;
+    char buf[4096];
+
+    if (!f) return failf("cannot open vocab blob %s", path);
+    if (fread(&count, 4, 1, f) != 1) { fclose(f); return failf("vocab blob %s too short", path); }
+    for (i = 0; i < count; i++) {
+        uint32_t len = 0;
+        if (fread(&len, 4, 1, f) != 1) { fclose(f); return failf("vocab blob truncated at entry %u", i); }
+        if (len > sizeof(buf) - 1) {
+            if (fseek(f, (long)len, SEEK_CUR) != 0) { fclose(f); return failf("vocab blob seek failed"); }
+            continue;
+        }
+        if (len && fread(buf, 1, len, f) != len) { fclose(f); return failf("vocab blob truncated at entry %u", i); }
+        buf[len] = 0;
+        if (len == 12 && !memcmp(buf, "<|im_start|>", 12)) found_im = i;
+        else if (len == 10 && !memcmp(buf, "<|im_end|>", 10)) found_ie = i;
+        else if (len == 15 && !memcmp(buf, "<|endoftext|>", 15)) found_eos = i;
+        if ((int64_t)i == bos) bos_len = len;
+    }
+    fclose(f);
+    if (found_im != ims)
+        return failf("vocab blob: <|im_start|> at %lld, metadata im_start %" PRId64, (long long)found_im, ims);
+    if (found_ie != ime)
+        return failf("vocab blob: <|im_end|> at %lld, metadata im_end %" PRId64, (long long)found_ie, ime);
+    if (found_eos != eos)
+        return failf("vocab blob: <|endoftext|> at %lld, metadata eos %" PRId64, (long long)found_eos, eos);
+    if (bos < 0 || bos >= (int64_t)count || bos_len == 0)
+        return failf("vocab blob: bos id %" PRId64 " missing/empty (count %u)", bos, count);
+    printf("specials assert OK (im_start=%lld im_end=%lld eos=%lld bos=%lld in blob)\n",
+           (long long)found_im, (long long)found_ie, (long long)found_eos, (long long)bos);
+    return 0;
+}
+
 static void usage(void)
 {
     printf("usage:\n"
@@ -1809,6 +2010,10 @@ int main(int argc, char **argv)
         }
         if (!blob_size(fv) || !blob_size(fm)) {
             printf("tokenizer blob is empty\n");
+            fclose(fv); fclose(fm);
+            return 1;
+        }
+        if (assert_specials_from_blob(vocabf, 248045, 248046, cfg.eos32, cfg.bos32) < 0) {
             fclose(fv); fclose(fm);
             return 1;
         }
