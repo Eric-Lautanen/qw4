@@ -51,6 +51,13 @@ different number): 48-token decode wall 4.74 and
 16-token outlier at 8625 ms voids pair-2 differencing), prefill
 685 tokens in 94–117 s. The 2.2273 baseline is protocol-depth
 only; do not price a 3-bit delta against it without this depth point.
+At usable context prefill and decode run at nearly the same speed
+(prefill 5.9–7.3 tok/s at 685 tokens vs decode 4.7–5.0), so
+prefill-side gains are worth real seconds: a hypothetical +40%
+prefill *throughput* is 1.4x, i.e. ~29% less time (≈105 s → ≈75 s,
+~30 s saved, not 40 s — that figure would be +67%), against ~3 s
+on a 200-token answer at −7% decode; break-even is ~87 generated
+tokens, so short prompts with long answers can lose the trade.
 The BF16 converter needed three
 value transforms the GGUF path had folded in earlier — RMSNorm `1+w`,
 `A_log = -exp(A_log)`, and the GDN grouped→tiled v-head reorder — now
