@@ -332,7 +332,7 @@ The engine selects an expert by *row*, not by column:
 
 So the container is already expert-major in the only sense that matters: the
 proposed layout change does not exist, and the 33 GB conversion it implied would
-have been wasted. The stale line above claiming `qw4_matvec_multi(..., col,
+have been wasted. The stale line in the earlier revision claiming `qw4_matvec_multi(..., col,
 col + ff)` "selects expert *e* as columns" was mine; those arguments are row
 indices.
 
