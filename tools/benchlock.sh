@@ -99,7 +99,13 @@ local_acquire() {
         fi
         set -- $(cat "$LOCAL/owner" 2>/dev/null)
         age=$(( $(now) - ${3:-$(now)} ))
-        if [ "$age" -gt "$TTL" ] && ! kill -0 "${2:-0}" 2>/dev/null; then
+        # A dead pid is proof the holder is gone, so steal at once: waiting out
+        # the TTL first blocks the machine for half an hour after any wrapper
+        # that was killed (a tool timeout, a closed terminal), which is exactly
+        # when someone is watching the clock. The TTL is the fallback for an
+        # owner file that names a pid that has been recycled onto a live but
+        # unrelated process.
+        if [ "$age" -gt "$TTL" ] || ! kill -0 "${2:-0}" 2>/dev/null; then
             echo "benchlock: stealing stale local lock from $1 (${age}s, pid $2 gone)" >&2
             rm -f "$LOCAL/owner" 2>/dev/null; rmdir "$LOCAL" 2>/dev/null
             continue
