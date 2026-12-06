@@ -222,8 +222,12 @@ of 1.06–1.11. So the chunking costs about 10%, not the 40% this section briefl
 claimed: that 40% came from a window in which another agent was reading the same
 container, and it is the reason the probe now times both shapes in one window
 and prints the ratio it measured rather than one it remembers. Request size is
-not where the cold time goes; a lone 1.88 MiB fill at ~30% below the sweep is
-closer to it, because that is the size the cache actually asks for.
+not where the cold time goes across 484 MiB. It does go somewhere on a single
+fill: the slab timed at both thread counts reads 0.99-1.22 GB/s at one thread
+against a serial sweep's 1.32-1.45, ~20% below, and the same slab split over 8
+threads collapses to 0.31. That is a request-size effect, and it says the cache
+should fill a slab whole and parallelise across experts - which is what
+`prefetch_many` already does with a token's routed set.
 
 What the direct number adds here is the warm/cold split: 480 MiB of expert
 traffic per token is ~330 ms of device time against a ~9.4 GB/s cached read,

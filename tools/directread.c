@@ -25,10 +25,14 @@
  * states - 1.86 and 3.98 GB/s across two windows on the same bytes - so it
  * measures what else has been read recently, not the drive. Its buffered read
  * still happens, as the reference the unbuffered bytes are compared against.
- * What the slab timing is for: it prices one fill against the sweep, and on a
- * quiet box a lone 1.88 MiB read runs at 1.05-1.08 GB/s against the sweep's
- * 1.45-1.52 - small reads cost about 30%. That is the size the expert cache
- * fills with, so it belongs next to the sweep rather than inside it.
+ * What the slab timing is for: it prices one fill against the sweep at the same
+ * thread count, and the slab is timed at both counts for that reason - an
+ * earlier version compared a serial slab against the 8-thread sweep and read a
+ * 30% "fill size" penalty that was mostly one thread against eight. Held
+ * constant, at one thread the slab runs 0.99-1.22 GB/s against the sweep's
+ * 1.32-1.45, so a single fill is ~20% below it; spread over 8 threads the same
+ * slab collapses to 0.31, which prices request size rather than fill size and
+ * says a slab should be filled whole, with parallelism spent on other experts.
  *
  *   qw4-directread <container.qw4> [--layer N] [--threads N] [--reps N]
  *                  [--large] [--dry-run]
@@ -189,7 +193,7 @@ int main(int argc, char **argv)
     size_t span, aspan, slab_len, slab_span;
     uint8_t *bvia, *dvia;
     dread_t d;
-    double tb[16], td[16], tld[16], sd[16];
+    double tb[16], td[16], tld[16], sd[16], sdp[16];
 
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--dry-run")) dry = 1;
@@ -346,21 +350,39 @@ int main(int argc, char **argv)
             d.big = 0;
         }
 
+        /* The slab at both thread counts. The cache fills one expert serially,
+         * so that is the serial figure; the sweep runs at `threads`, so a like
+         * for like comparison needs the slab at `threads` too. Comparing a
+         * serial slab against a parallel sweep once produced a 30% "fill size"
+         * penalty that was really one thread against eight. */
         t0 = qw4_time_ms();
         d.off = slab_aoff; d.total = slab_span; d.nt = 1;
         if (!dread_run(&d)) return 1;
         sd[r] = qw4_time_ms() - t0;
-        d.nt = threads;
+
+        t0 = qw4_time_ms();
+        d.off = slab_aoff; d.total = slab_span; d.nt = threads;
+        if (!dread_run(&d)) return 1;
+        sdp[r] = qw4_time_ms() - t0;
     }
 
     {
         double mb = (double)aspan / 1048576.0;
+        double mb1 = (double)slab_span / 1048576.0;
         double b = median(tb, reps), dd = median(td, reps), d1 = median(sd, reps);
+        double dp = median(sdp, reps);
         double rate = gbs(mb, dd);
         printf("\n  span, buffered qw4_pread_parallel   %7.1f MiB %9.1f ms  %.2f GB/s\n", mb, b, gbs(mb, b));
         printf("  span, unbuffered %d threads        %7.1f MiB %9.1f ms  %.2f GB/s\n", threads, mb, dd, rate);
-        printf("  slab, unbuffered serial            %7.2f MiB %9.3f ms  %.2f GB/s\n",
+        printf("  slab, unbuffered 1 thread          %7.2f MiB %9.3f ms  %.2f GB/s\n",
                (double)slab_span / 1048576.0, d1, gbs((double)slab_span / 1048576.0, d1));
+        if (threads > 1)
+            printf("  slab, unbuffered %d threads         %7.2f MiB %9.3f ms  %.2f GB/s\n",
+                   threads, (double)slab_span / 1048576.0, dp,
+                   gbs((double)slab_span / 1048576.0, dp));
+        printf("  like for like at %d thread%s: slab %.2f against sweep %.2f GB/s\n",
+               threads, threads == 1 ? "" : "s",
+               threads == 1 ? gbs(mb1, d1) : gbs(mb1, dp), rate);
         if (large) {
             double dl = median(tld, reps);
             printf("  span, unbuffered %d threads, 1 req each %7.1f MiB %9.1f ms  %.2f GB/s\n",

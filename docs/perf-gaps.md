@@ -395,8 +395,13 @@ What it settles:
   NO_BUFFERING, byte-compared against the buffered read before it reports
   anything), the same 484 MiB runs at **1.45-1.52 GB/s** at 4, 8, 16 and 32
   threads, against 7.5-9.0 GB/s buffered in the same windows, and a lone
-  1.88 MiB slab at **1.05-1.08** - a single fill is ~30% below the sweep, so
-  fill size is part of the cost. One large request per thread reads the span at
+  1.88 MiB slab at **0.99-1.22 against a serial sweep's 1.32-1.45** - held at
+  one thread, because comparing the serial slab against the 8-thread sweep put
+  one thread against eight and reported a 30% penalty that was mostly that. A
+  single fill is ~20% below the sweep at equal threads, and splitting the same
+  slab over 8 threads collapses it to 0.31 GB/s: the cost is request size, so a
+  slab is filled whole and parallelism is spent on other experts. One large
+  request per thread reads the span at
   1.57-1.65, only 1.06-1.11x the chunked path, so the 1 MiB chunking in
   `qw4_pread_at` costs about 10% and is not worth a change on its own. An
   earlier window showed a 40% gap there and was wrong: another agent was
