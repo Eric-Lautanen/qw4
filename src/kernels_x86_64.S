@@ -183,7 +183,6 @@ FUNC(qw4_dot_q4_avx2, .-qw4_dot_q4_avx2)
     prefetcht0 [rsi + r10 + 384]
     mov     r9, rax
     shl     r9, 7
-    vbroadcastss ymm1, [rsi + r10]
     /* first eight packed bytes -> elements 0..7 and 16..23 */
     vpmovzxbd ymm4, qword ptr [rsi + r10 + 4]
     vpand   ymm5, ymm4, ymm2
@@ -195,7 +194,7 @@ FUNC(qw4_dot_q4_avx2, .-qw4_dot_q4_avx2)
     vmulps  ymm5, ymm5, [rdi + r9 + 0]
     vmulps  ymm4, ymm4, [rdi + r9 + 64]
     vaddps  ymm5, ymm5, ymm4
-    vfmadd231ps ymm0, ymm5, ymm1
+    vmovaps ymm1, ymm5              /* first-half partial, unscaled */
     /* next eight packed bytes -> elements 8..15 and 24..31 */
     vpmovzxbd ymm4, qword ptr [rsi + r10 + 12]
     vpand   ymm5, ymm4, ymm2
@@ -207,7 +206,9 @@ FUNC(qw4_dot_q4_avx2, .-qw4_dot_q4_avx2)
     vmulps  ymm5, ymm5, [rdi + r9 + 32]
     vmulps  ymm4, ymm4, [rdi + r9 + 96]
     vaddps  ymm5, ymm5, ymm4
-    vfmadd231ps ymm0, ymm5, ymm1
+    vaddps  ymm5, ymm5, ymm1        /* both halves, still unscaled */
+    vbroadcastss ymm4, dword ptr [rsi + r10]   /* d, loaded last */
+    vfmadd231ps ymm0, ymm5, ymm4    /* ONE FMA on the loop-carried chain */
     inc     eax
     cmp     eax, r11d
     jb      .Ldq4_loop
