@@ -776,6 +776,12 @@ static void sa_recur(qw4_state *s, int l)
             if (t1 > n_tok) t1 = n_tok;
             if (kpool > 0) {
                 int j, qh;
+                /* the pooled branch SUMS over heads (see above), so it must
+                 * start from 0: starting from -1e30f made every block score
+                 * -1e30f in f32 and the heap kept the first blocks regardless
+                 * of content -- silent attention corruption above 2048 tokens,
+                 * invisible below (the indexer is bypassed there). */
+                best = 0.0f;
                 float inv = 1.0f / (float)(t1 - t0);
                 memset(s->idx_pool, 0, (size_t)idim * 4);
                 for (t = t0; t < t1; t++) {
