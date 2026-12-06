@@ -89,8 +89,13 @@ that source rather than by tuning:
    engine exponentiated it again, turning fast decay into none.
 4. **GDN q unscaled.** The delta rule scales `q` by `1/sqrt(dk)` after the L2
    norm; without it every linear layer wrote ~11x too much into the residual.
-5. **PLE injected twice.** The gated value is the conv's input, not a residual
-   term; adding both put an unnormalised copy into the residual.
+5. **PLE gated value dropped (and later misremembered as "injected twice").**
+   The reference adds both terms: `output = gated_value +
+   silu(conv(normed gated_value))` (HF `Qwen4MoeTextPLELayer.forward`;
+   llama.cpp qwen4exp returns `hidden + gated + conv_out`). The engine
+   originally added only the conv term. Corrected 2026-12-06 after the
+   BF16-sourced container exposed it; every pre-fix ppcheck/NLL baseline
+   was measured with the term missing (see docs/experiments.md).
 
 6. **Wrong key head per value head.** With 16 key heads and 32 value heads the
    delta rule has to choose a pairing. The engine paired value head `h` with key
@@ -99,6 +104,14 @@ that source rather than by tuning:
    index was the difference between prompt echo and output: "The capital of
    France is" went from "capital of capital of ..." to "Paris.", and "One two
    three four" from fragments to "five six seven eight nine ten".
+
+   The container-side half of that fix, found 2026-12-06: HF stores v heads
+   grouped by k head (`[G0_v0, G0_v1, G1_v0, ...]`), so an HF-sourced
+   container must reorder v heads to tiled order at conversion
+   (`safetensors2qw4.c` now does, for v/z/a/b rows, A_log/dt_bias, conv
+   v-channels and out_proj columns), exactly as llama.cpp's conversion
+   does for GGUF. Skipping the reorder left 15 of 16 value heads reading
+   the wrong key again, by the opposite route.
 
 That last fix is what made the model work. It writes fluent, on-topic English
 now, and it is a reminder that the pairing choice is not cosmetic: 15 of 16

@@ -1294,10 +1294,12 @@ static void ple_apply(qw4_state *s, int l)
         for (j = 0; j < 4; j++)
             acc += L->ple_conv1d[(size_t)i * 4 + (size_t)(3 - j)] *
                    s->ple_hist[(size_t)(j * ngram) * hd + i];
-        /* only the conv output reaches the residual: the gated value is the
-         * conv's input, and adding it here as well would inject an
-         * unnormalised copy the reference does not have */
-        s->res[i] += silu(acc);
+        /* the reference adds BOTH terms: output = gated_value +
+         * silu(conv(normed gated_value)) (HF Qwen4MoeTextPLELayer.forward;
+         * llama.cpp qwen4exp returns hidden + gated + conv_out). Dropping
+         * the gated value was worth a wrong PLE contribution on every
+         * token the PLE layer touches. */
+        s->res[i] += s->ple_g[i] + silu(acc);
     }
 }
 

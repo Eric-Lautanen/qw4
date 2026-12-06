@@ -315,7 +315,7 @@ same NLL at any width), so one run is the measurement and the tolerance is the
 only judgement call. 224 scored tokens of `README.md`, 12 threads, same text as
 every previous comparison.
 
-| outcome | ΔNLL vs the q4-expert container (5.2789 on hc-q8) | decision |
+| outcome | ΔNLL vs the q4-expert container (5.2789 on hc-q8 — **void**: measured before the PLE gated-value fix, 2026-12-06; reconverted-container baseline on this protocol is now 2.2273, see docs/experiments.md) | decision |
 |---|---|---|
 | ≤ +0.03 nats (≈ +0.6% PPL) | ship behind `--expert-q3`, propose as default |
 | +0.03 … +0.06 | ship as a flag, document the cost, never default |

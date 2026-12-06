@@ -28,6 +28,23 @@ Rules for this file:
 | union-wide batched expert prefetch (`QW4_PREFETCH=union`) | one 512-token prefill, same binary, order A,B,B,A (position-balanced): wall **63.9 → 50.5 s (−21.0%)**, `moe` **89.8 → 63.2 ms/token (−29.6%)**; both adjacent comparisons agree (−24.3%, −17.2%). Against the instrumented 96.9 MiB/token (82.5 experts/layer/chunk) that is **1.05 → 1.50 GiB/s**, and the drive unbuffered is 1.54 GiB/s (1.65 GB/s): the phase now runs at that ceiling | `prefetch_union` in `src/model.c`, `qw4_prefetch_many` in `src/sys.c`; **default on Windows** after the low-RAM pair below, lookahead stays default on POSIX (there union is ~250 sequential `madvise` calls a layer a chunk, untimed) |
 | prefill phase clock (who reads `QW4_PHASE` next) | 512-token prefill, hc-q8: moe 118.9 (80.4%), proj 11.8 (8.0%), recur 7.5 (5.0%), hc 5.3 (3.6%), out 4.3 (2.9%) of 147.8 ms/token | `85a2a93` |
 
+**Correction 2026-12-06 (PLE gated term + BF16 converter transforms).**
+`ple_apply` dropped the gated-value residual term (`hidden + gated +
+conv_out` in both HF and llama.cpp); every number measured against an
+engine without it is externally wrong, however internally consistent:
+the NLL 5.2789 / 5.3457 ppcheck baselines in the `--hc-q8` row above and
+in `docs/q3-expert-slabs.md`, the depth points, and the 3-bit KLD figures.
+Re-measure before quoting any of them against a fixed engine. New
+baseline on the reconverted BF16-sourced container (same slim-hcq8
+recipe dtypes), historical protocol (`qw4-ppcheck <container>
+README.md 240 12`, 224 scored tokens): **mean NLL 2.2273, perplexity
+9.275**, against the voided 5.2789. The BF16 converter needed three
+value transforms the GGUF path had folded in earlier — RMSNorm `1+w`,
+`A_log = -exp(A_log)`, and the GDN grouped→tiled v-head reorder — now
+in `tools/safetensors2qw4.c` as write-time xforms with synthetic-test
+coverage; generation on the reconverted container: "The capital of
+France is" → "Paris. The capital of Germany is Berlin. …".
+
 ## Rejected, with the number that rejected it
 
 | experiment | result | why it failed | ref |

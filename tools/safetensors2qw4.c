@@ -554,6 +554,26 @@ static int load_config(const char *dir, hf_cfg *c)
 /* output plan                                                        */
 /* ------------------------------------------------------------------ */
 typedef struct { int src; uint64_t row0; uint64_t nrows; } seg_t;
+
+/* Value transforms applied to a row after reading, before requantising.
+ * HF storage differs from the engine's container contract in exactly
+ * three places, all of which the GGUF conversion folds in (llama.cpp
+ * conversion/qwen4exp.py and _LinearAttentionVReorderBase in qwen.py);
+ * copying HF values raw is faithful bytes for a different model:
+ *   XF_PLUS1   Qwen4MoeTextRMSNorm stores (gamma - 1) and computes with
+ *              (1 + weight); the engine's rmsnorm takes gamma directly.
+ *              Every plain RMSNorm gets this. The exception is the GDN
+ *              gated norm (RMSNormGated multiplies by the weight as-is).
+ *   XF_NEGEXP  HF A_log is log(A); the engine's decay is
+ *              exp(a_log * softplus(...)) with a_log already -A.
+ *   XF_COLPERM GDN out_proj input columns are grouped by v head in HF;
+ *              the engine reads them in tiled v-head order (see the
+ *              row permutation in build_plan), so column blocks permute
+ *              identically. With block=1 it is the same permutation on
+ *              the one-row-per-layer scalars (dt_bias; A_log combines
+ *              it with the neg-exp as XF_NEGEXP_PERM). */
+enum { XF_NONE = 0, XF_PLUS1, XF_NEGEXP, XF_COLPERM, XF_NEGEXP_PERM };
+
 typedef struct {
     char     name[QW4_NAME_MAX];
     int      dtype;
@@ -562,7 +582,22 @@ typedef struct {
     int      nseg, segcap;
     uint64_t rows;
     int      group;
+    int      xform;      /* XF_* */
+    int      xf_block;   /* XF_COLPERM: values per head block */
+    int      xf_blocks;  /* XF_COLPERM: number of head blocks */
+    int      xf_ratio;   /* XF_COLPERM: v heads per qk head */
 } otensor2;
+
+/* Tiled v-head order: new (container) head h holds HF (grouped) head
+ * (h % nqk) * r + h / nqk, r = nv / nqk. HF pairs value head h with key
+ * head h / r (repeat_interleave); the engine pairs container head h
+ * with key head h % nqk (ggml_repeat tiling). Under this map both
+ * pairings name the same HF key head for every h. */
+static int gdn_v_head(int h, int nv, int nqk)
+{
+    int r = nv / nqk;
+    return (h % nqk) * r + h / nqk;
+}
 
 static otensor2 g_o[MAX_OT];
 static int      g_no;
@@ -685,7 +720,8 @@ static int add_seg(int oidx, int src, uint64_t row0, uint64_t nrows)
 }
 
 /* whole source tensor -> one output (segment = everything) */
-static int add_map(const char *outname, const char *srcname, int group, const recipe_t *rec)
+static int add_map_f(const char *outname, const char *srcname, int group, const recipe_t *rec,
+                     int xf, int xf_block, int xf_blocks, int xf_ratio)
 {
     int s = must_st(srcname);
     int o;
@@ -694,10 +730,20 @@ static int add_map(const char *outname, const char *srcname, int group, const re
         return failf("%s dtype %d cannot be represented (expect BF16/F32)", srcname, g_st[s].dtype);
     o = add_out(outname, group, rec, (uint32_t)st_cols(&g_st[s]), 0);
     if (o < 0) return -1;
+    g_o[o].xform = xf;
+    g_o[o].xf_block = xf_block;
+    g_o[o].xf_blocks = xf_blocks;
+    g_o[o].xf_ratio = xf_ratio;
     return add_seg(o, s, 0, st_rows(&g_st[s]));
 }
 
-static int add_map2(const char *outname, const char *src_a, const char *src_b, int group, const recipe_t *rec)
+static int add_map(const char *outname, const char *srcname, int group, const recipe_t *rec)
+{
+    return add_map_f(outname, srcname, group, rec, XF_NONE, 0, 0, 0);
+}
+
+static int add_map2_f(const char *outname, const char *src_a, const char *src_b, int group, const recipe_t *rec,
+                      int xf, int xf_block, int xf_blocks, int xf_ratio)
 {
     int s = must_st2(src_a, src_b);
     int o;
@@ -706,7 +752,16 @@ static int add_map2(const char *outname, const char *src_a, const char *src_b, i
         return failf("%s dtype %d cannot be represented (expect BF16/F32)", g_st[s].name, g_st[s].dtype);
     o = add_out(outname, group, rec, (uint32_t)st_cols(&g_st[s]), 0);
     if (o < 0) return -1;
+    g_o[o].xform = xf;
+    g_o[o].xf_block = xf_block;
+    g_o[o].xf_blocks = xf_blocks;
+    g_o[o].xf_ratio = xf_ratio;
     return add_seg(o, s, 0, st_rows(&g_st[s]));
+}
+
+static int add_map2(const char *outname, const char *src_a, const char *src_b, int group, const recipe_t *rec)
+{
+    return add_map2_f(outname, src_a, src_b, group, rec, XF_NONE, 0, 0, 0);
 }
 
 /* keyed by layer: blk.<L>.<suffix> */
@@ -753,6 +808,7 @@ static int build_hc_block(int layer, const char *hf_mod, const char *out_up,
     blk_name(out, sizeof(out), layer, out_norm);
     o = add_out(out, GRP_VEC, rec, (uint32_t)st_cols(&g_st[s_nm]), 0);
     if (o < 0) return -1;
+    g_o[o].xform = XF_PLUS1;   /* Qwen4MoeTextRMSNorm: gamma = 1 + weight */
     return add_seg(o, s_nm, 0, st_rows(&g_st[s_nm]));
 }
 
@@ -797,7 +853,9 @@ static int build_plan(const hf_cfg *cfg, const recipe_t *rec, int *ple_nmult)
             if (add_seg(o, s_dn, 0, st_rows(&g_st[s_dn])) < 0) return -1;
         }
         o = add_out("hc_head_norm.weight", GRP_VEC, rec, (uint32_t)st_cols(&g_st[s_nm]), 0);
-        if (o < 0 || add_seg(o, s_nm, 0, st_rows(&g_st[s_nm])) < 0) return -1;
+        if (o < 0) return -1;
+        g_o[o].xform = XF_PLUS1;   /* Qwen4MoeTextRMSNorm: gamma = 1 + weight */
+        if (add_seg(o, s_nm, 0, st_rows(&g_st[s_nm])) < 0) return -1;
     }
 
     for (L = 0; L < cfg->n_layer; L++) {
@@ -828,12 +886,26 @@ static int build_plan(const hf_cfg *cfg, const recipe_t *rec, int *ple_nmult)
             if (o < 0) return -1;
             if (add_seg(o, s_qkv, 0, qk_each) < 0) return -1;
             if (add_seg(o, s_qkv, qk_each, qk_each) < 0) return -1;
-            blk_name(out, sizeof(out), L, "gdn.v.weight");
-            o = add_out(out, GRP_GDN_QKVZ, rec, (uint32_t)st_cols(&g_st[s_qkv]), 0);
-            if (o < 0 || add_seg(o, s_qkv, 2 * qk_each, vrows) < 0) return -1;
-            blk_name(out, sizeof(out), L, "gdn.z.weight");
-            o = add_out(out, GRP_GDN_QKVZ, rec, (uint32_t)st_cols(&g_st[s_z]), 0);
-            if (o < 0 || add_seg(o, s_z, 0, vrows) < 0) return -1;
+            /* V-head reorder, grouped -> tiled (gdn_v_head): every
+             * per-v-head tensor permutes identically. q/k rows never move. */
+            if (cfg->gdn_v <= 0 || cfg->gdn_qk <= 0 || cfg->gdn_v % cfg->gdn_qk)
+                return failf("layer %d gdn v/qk heads %d/%d not a whole ratio",
+                             L, (int)cfg->gdn_v, (int)cfg->gdn_qk);
+            {
+                int nv = (int)cfg->gdn_v, nqk = (int)cfg->gdn_qk, dk = (int)cfg->gdn_head_dim, h;
+                if ((uint64_t)nv * (uint64_t)dk != vrows)
+                    return failf("layer %d gdn v rows %" PRIu64 " != v_heads*dim %d", L, vrows, nv * dk);
+                blk_name(out, sizeof(out), L, "gdn.v.weight");
+                o = add_out(out, GRP_GDN_QKVZ, rec, (uint32_t)st_cols(&g_st[s_qkv]), 0);
+                if (o < 0) return -1;
+                for (h = 0; h < nv; h++)
+                    if (add_seg(o, s_qkv, 2 * qk_each + (uint64_t)gdn_v_head(h, nv, nqk) * dk, dk) < 0) return -1;
+                blk_name(out, sizeof(out), L, "gdn.z.weight");
+                o = add_out(out, GRP_GDN_QKVZ, rec, (uint32_t)st_cols(&g_st[s_z]), 0);
+                if (o < 0) return -1;
+                for (h = 0; h < nv; h++)
+                    if (add_seg(o, s_z, (uint64_t)gdn_v_head(h, nv, nqk) * dk, dk) < 0) return -1;
+            }
 
             snprintf(src, sizeof(src), "model.language_model.layers.%d.linear_attn.in_proj_a.weight", L);
             s_a = must_st(src);
@@ -842,32 +914,93 @@ static int build_plan(const hf_cfg *cfg, const recipe_t *rec, int *ple_nmult)
             if (s_a < 0 || s_b < 0) return -1;
             if (st_elems(&g_st[s_a]) != st_elems(&g_st[s_b]))
                 return failf("layer %d in_proj_a/b shapes differ", L);
-            blk_name(out, sizeof(out), L, "gdn.a.weight");
-            o = add_out(out, GRP_GDN_AB, rec, (uint32_t)st_cols(&g_st[s_a]), 0);
-            if (o < 0 || add_seg(o, s_a, 0, st_rows(&g_st[s_a])) < 0) return -1;
-            blk_name(out, sizeof(out), L, "gdn.b.weight");
-            o = add_out(out, GRP_GDN_AB, rec, (uint32_t)st_cols(&g_st[s_b]), 0);
-            if (o < 0 || add_seg(o, s_b, 0, st_rows(&g_st[s_b])) < 0) return -1;
+            {
+                int nv = (int)cfg->gdn_v, nqk = (int)cfg->gdn_qk, h;
+                blk_name(out, sizeof(out), L, "gdn.a.weight");
+                o = add_out(out, GRP_GDN_AB, rec, (uint32_t)st_cols(&g_st[s_a]), 0);
+                if (o < 0) return -1;
+                for (h = 0; h < nv; h++)
+                    if (add_seg(o, s_a, (uint64_t)gdn_v_head(h, nv, nqk), 1) < 0) return -1;
+                blk_name(out, sizeof(out), L, "gdn.b.weight");
+                o = add_out(out, GRP_GDN_AB, rec, (uint32_t)st_cols(&g_st[s_b]), 0);
+                if (o < 0) return -1;
+                for (h = 0; h < nv; h++)
+                    if (add_seg(o, s_b, (uint64_t)gdn_v_head(h, nv, nqk), 1) < 0) return -1;
+            }
 
             snprintf(src, sizeof(src), "model.language_model.layers.%d.linear_attn.out_proj.weight", L);
+            {
+                int s_out = must_st(src);
+                if (s_out < 0) return -1;
+                /* the colperm apply loop is in bounds only if the head
+                 * blocks tile the row exactly; assert it where the
+                 * parameters are chosen, not after a silent overwrite */
+                if (st_cols(&g_st[s_out]) != (uint32_t)((uint64_t)cfg->gdn_v * (uint64_t)cfg->gdn_head_dim))
+                    return failf("layer %d out_proj cols %u != v_heads*head_dim %" PRId64,
+                                 L, (unsigned)st_cols(&g_st[s_out]),
+                                 cfg->gdn_v * cfg->gdn_head_dim);
+            }
             blk_name(out, sizeof(out), L, "gdn.out.weight");
-            if (add_map(out, src, GRP_GDN_OUT, rec) < 0) return -1;
+            if (add_map_f(out, src, GRP_GDN_OUT, rec, XF_COLPERM,
+                          (int)cfg->gdn_head_dim, (int)cfg->gdn_v,
+                          (int)(cfg->gdn_v / cfg->gdn_qk)) < 0) return -1;
             snprintf(src, sizeof(src), "model.language_model.layers.%d.linear_attn.conv1d.weight", L);
-            blk_name(out, sizeof(out), L, "gdn.conv.weight");
-            if (add_map(out, src, GRP_VEC, rec) < 0) return -1;
+            {
+                int s_conv = must_st(src);
+                int nv = (int)cfg->gdn_v, nqk = (int)cfg->gdn_qk, dk = (int)cfg->gdn_head_dim, h;
+                uint64_t qk_ch;
+                if (s_conv < 0) return -1;
+                qk_ch = 2 * qk_each;   /* conv channels: q|k first, then v */
+                if (st_rows(&g_st[s_conv]) != qk_ch + (uint64_t)nv * dk)
+                    return failf("layer %d conv1d rows %" PRIu64 " != qk+v channels %" PRIu64,
+                                 L, st_rows(&g_st[s_conv]), qk_ch + (uint64_t)nv * dk);
+                blk_name(out, sizeof(out), L, "gdn.conv.weight");
+                o = add_out(out, GRP_VEC, rec, (uint32_t)st_cols(&g_st[s_conv]), 0);
+                if (o < 0) return -1;
+                if (add_seg(o, s_conv, 0, qk_ch) < 0) return -1;
+                for (h = 0; h < nv; h++)
+                    if (add_seg(o, s_conv, qk_ch + (uint64_t)gdn_v_head(h, nv, nqk) * dk, dk) < 0) return -1;
+            }
             snprintf(src, sizeof(src), "model.language_model.layers.%d.linear_attn.norm.weight", L);
             blk_name(out, sizeof(out), L, "gdn.norm.weight");
             if (add_map(out, src, GRP_VEC, rec) < 0) return -1;
             {
+                /* Per-v-head scalars stored as ONE row of nv values, so
+                 * the permutation is an element permute at write time
+                 * (XF_COLPERM with block=1), not row segments. A_log
+                 * additionally negates+exps (XF_NEGEXP_PERM). */
                 char alt[256];
+                int nv = (int)cfg->gdn_v, s_v;
                 snprintf(src, sizeof(src), "model.language_model.layers.%d.linear_attn.A_log", L);
                 snprintf(alt, sizeof(alt), "model.language_model.layers.%d.linear_attn.A_log.weight", L);
+                s_v = must_st2(src, alt);
+                if (s_v < 0) return -1;
+                if ((int)st_cols(&g_st[s_v]) != nv)
+                    return failf("layer %d A_log cols %u != v heads %d", L,
+                                 (unsigned)st_cols(&g_st[s_v]), nv);
                 blk_name(out, sizeof(out), L, "gdn.a_log");
-                if (add_map2(out, src, alt, GRP_VEC, rec) < 0) return -1;
+                o = add_out(out, GRP_VEC, rec, (uint32_t)st_cols(&g_st[s_v]), 0);
+                if (o < 0) return -1;
+                g_o[o].xform = XF_NEGEXP_PERM;
+                g_o[o].xf_block = 1;
+                g_o[o].xf_blocks = nv;
+                g_o[o].xf_ratio = nv / (int)cfg->gdn_qk;
+                if (add_seg(o, s_v, 0, st_rows(&g_st[s_v])) < 0) return -1;
                 snprintf(src, sizeof(src), "model.language_model.layers.%d.linear_attn.dt_bias", L);
                 snprintf(alt, sizeof(alt), "model.language_model.layers.%d.linear_attn.dt_bias.weight", L);
+                s_v = must_st2(src, alt);
+                if (s_v < 0) return -1;
+                if ((int)st_cols(&g_st[s_v]) != nv)
+                    return failf("layer %d dt_bias cols %u != v heads %d", L,
+                                 (unsigned)st_cols(&g_st[s_v]), nv);
                 blk_name(out, sizeof(out), L, "gdn.dt.bias");
-                if (add_map2(out, src, alt, GRP_VEC, rec) < 0) return -1;
+                o = add_out(out, GRP_VEC, rec, (uint32_t)st_cols(&g_st[s_v]), 0);
+                if (o < 0) return -1;
+                g_o[o].xform = XF_COLPERM;
+                g_o[o].xf_block = 1;
+                g_o[o].xf_blocks = nv;
+                g_o[o].xf_ratio = nv / (int)cfg->gdn_qk;
+                if (add_seg(o, s_v, 0, st_rows(&g_st[s_v])) < 0) return -1;
             }
         } else {
             int s_k, s_v, s_iq, o;
@@ -895,10 +1028,10 @@ static int build_plan(const hf_cfg *cfg, const recipe_t *rec, int *ple_nmult)
             if (add_map(out, src, GRP_SA_O, rec) < 0) return -1;
             snprintf(src, sizeof(src), "model.language_model.layers.%d.self_attn.q_norm.weight", L);
             blk_name(out, sizeof(out), L, "sa.q_norm.weight");
-            if (add_map(out, src, GRP_VEC, rec) < 0) return -1;
+            if (add_map_f(out, src, GRP_VEC, rec, XF_PLUS1, 0, 0, 0) < 0) return -1;
             snprintf(src, sizeof(src), "model.language_model.layers.%d.self_attn.k_norm.weight", L);
             blk_name(out, sizeof(out), L, "sa.k_norm.weight");
-            if (add_map(out, src, GRP_VEC, rec) < 0) return -1;
+            if (add_map_f(out, src, GRP_VEC, rec, XF_PLUS1, 0, 0, 0) < 0) return -1;
 
             snprintf(src, sizeof(src), "model.language_model.layers.%d.self_attn.indexer.index_qk_proj.weight", L);
             s_iq = must_st(src);
@@ -918,10 +1051,10 @@ static int build_plan(const hf_cfg *cfg, const recipe_t *rec, int *ple_nmult)
             if (o < 0 || add_seg(o, s_iq, qrows, krows) < 0) return -1;
             snprintf(src, sizeof(src), "model.language_model.layers.%d.self_attn.indexer.q_layernorm.weight", L);
             blk_name(out, sizeof(out), L, "sa.idx_q_norm.weight");
-            if (add_map(out, src, GRP_VEC, rec) < 0) return -1;
+            if (add_map_f(out, src, GRP_VEC, rec, XF_PLUS1, 0, 0, 0) < 0) return -1;
             snprintf(src, sizeof(src), "model.language_model.layers.%d.self_attn.indexer.k_layernorm.weight", L);
             blk_name(out, sizeof(out), L, "sa.idx_k_norm.weight");
-            if (add_map(out, src, GRP_VEC, rec) < 0) return -1;
+            if (add_map_f(out, src, GRP_VEC, rec, XF_PLUS1, 0, 0, 0) < 0) return -1;
         }
 
         /* mlp */
@@ -977,24 +1110,29 @@ static int build_plan(const hf_cfg *cfg, const recipe_t *rec, int *ple_nmult)
     if (ngdn + nsa != (int)cfg->n_layer)
         return failf("layer type counts %d GDN + %d SA != %d layers", ngdn, nsa, (int)cfg->n_layer);
 
-    /* PLE on layer 1 (engine index; HF layers.1) */
+    /* PLE tensors (dst names exactly as container.c need()s them) */
     {
-        const char *names[][2] = {
-            {"ple.key_proj", "blk.1.ple.key.weight"},
-            {"ple.value_proj", "blk.1.ple.value.weight"},
-            {"ple.norm_key", "blk.1.ple.norm_key.weight"},
-            {"ple.norm_query", "blk.1.ple.norm_query.weight"},
-            {"ple.norm_conv", "blk.1.ple.norm_conv.weight"},
-            {"ple.conv1d", "blk.1.ple.conv.weight"},
+        static const char *srcs[6] = {
+            "ple.key_proj", "ple.value_proj", "ple.norm_key",
+            "ple.norm_query", "ple.norm_conv", "ple.conv1d",
         };
+        static const char *dsts[6] = {
+            "ple.key.weight", "ple.value.weight", "ple.norm_key.weight",
+            "ple.norm_query.weight", "ple.norm_conv.weight", "ple.conv1d.weight",
+        };
+        char dstnm[80];
         int o;
         for (i = 0; i < 6; i++) {
             char alt[256];
+            snprintf(dstnm, sizeof(dstnm), "blk.%d.%s", (int)cfg->ple_layer, dsts[i]);
             snprintf(src, sizeof(src), "model.language_model.layers.%d.%s.weight",
-                     (int)cfg->ple_layer, names[i][0]);
+                     (int)cfg->ple_layer, srcs[i]);
             snprintf(alt, sizeof(alt), "model.language_model.layers.%d.%s",
-                     (int)cfg->ple_layer, names[i][0]);
-            if (add_map2(names[i][1], src, alt, GRP_PLE_PROJ, rec) < 0) return -1;
+                     (int)cfg->ple_layer, srcs[i]);
+            /* indices 2..4 are the three PLE RMSNorms: gamma = 1 + weight */
+            if (i >= 2 && i <= 4) {
+                if (add_map2_f(dstnm, src, alt, GRP_PLE_PROJ, rec, XF_PLUS1, 0, 0, 0) < 0) return -1;
+            } else if (add_map2(dstnm, src, alt, GRP_PLE_PROJ, rec) < 0) return -1;
         }
         /* fused ngram table: shard_0..127 numeric order, asserted */
         {
@@ -1518,6 +1656,12 @@ static int convert_plan(otensor2 *plan, int nplan, row_reader rd, void *rctx,
         double err2 = 0.0, ref2 = 0.0;
         printf("  %-40s %7.2f MB\n", o->name,
                (double)qw4out_tensor_bytes(o->dtype, o->cols, o->rows) / 1e6);
+        if ((o->xform == XF_COLPERM || o->xform == XF_NEGEXP_PERM) &&
+            o->xf_blocks * o->xf_block != (int)o->cols) {
+            printf("REFUSE %s: xf_blocks*xf_block (%d*%d) != cols %u\n",
+                   o->name, o->xf_blocks, o->xf_block, o->cols);
+            goto done;
+        }
         if (qw4out_next(w) != 0) { printf("write failed (align) in %s\n", o->name); goto done; }
         for (j = 0; j < o->nseg; j++) {
             seg_t *sg = &o->seg[j];
@@ -1531,6 +1675,28 @@ static int convert_plan(otensor2 *plan, int nplan, row_reader rd, void *rctx,
                 for (r = 0; r < chunk64; r++) {
                     float *srow = fbuf + (size_t)r * o->cols;
                     uint32_t cc;
+                    if (o->xform == XF_PLUS1) {
+                        for (cc = 0; cc < o->cols; cc++) srow[cc] += 1.0f;
+                    } else if (o->xform == XF_NEGEXP) {
+                        for (cc = 0; cc < o->cols; cc++) srow[cc] = -expf(srow[cc]);
+                    } else if (o->xform == XF_NEGEXP_PERM) {
+                        int nb = o->xf_blocks, blk = o->xf_block, hb;
+                        int nqk = nb / o->xf_ratio;
+                        for (hb = 0; hb < nb; hb++)
+                            memcpy(dqbuf + (size_t)hb * blk,
+                                   srow + (size_t)gdn_v_head(hb, nb, nqk) * blk,
+                                   (size_t)blk * 4);
+                        memcpy(srow, dqbuf, (size_t)o->cols * 4);
+                        for (cc = 0; cc < o->cols; cc++) srow[cc] = -expf(srow[cc]);
+                    } else if (o->xform == XF_COLPERM) {
+                        int nb = o->xf_blocks, blk = o->xf_block, hb;
+                        int nqk = nb / o->xf_ratio;
+                        for (hb = 0; hb < nb; hb++)
+                            memcpy(dqbuf + (size_t)hb * blk,
+                                   srow + (size_t)gdn_v_head(hb, nb, nqk) * blk,
+                                   (size_t)blk * 4);
+                        memcpy(srow, dqbuf, (size_t)o->cols * 4);
+                    }
                     if (qw4out_requant_row_checked(obuf, srow,
                                                    (int)o->cols, o->dtype) < 0) {
                         printf("non-finite or unrepresentable input in %s row %" PRIu64 "\n",
@@ -1633,21 +1799,23 @@ static int synthetic_test(void)
     static float buf0[48], buf1[16], buf2[16], buf3[16], buf4[48];
     static float buf5[12], buf6[4], buf7[6], buf8[6], buf9[6];
     static float buf10[64], buf11[64];
+    static float buf12[8], buf13[8], buf14[32];
     fake_ctx fc;
-    otensor2 plan[16];
+    otensor2 plan[20];
     int np = 0, o, e, fails = 0;
     const char *path = "stconv-synth-disposable.qw4";
     const char *meta = "arch = synth\n";
-    float *bufs[12] = {buf0, buf1, buf2, buf3, buf4, buf5, buf6, buf7, buf8, buf9, buf10, buf11};
-    uint32_t colsof[12] = {4, 4, 4, 4, 2, 2, 2, 2, 2, 2, 32, 32};
-    int rowsof[12] = {12, 4, 4, 4, 24, 6, 2, 3, 3, 3, 2, 2};
+    float *bufs[15] = {buf0, buf1, buf2, buf3, buf4, buf5, buf6, buf7, buf8, buf9, buf10, buf11,
+                       buf12, buf13, buf14};
+    uint32_t colsof[15] = {4, 4, 4, 4, 2, 2, 2, 2, 2, 2, 32, 32, 4, 8, 16};
+    int rowsof[15] = {12, 4, 4, 4, 24, 6, 2, 3, 3, 3, 2, 2, 2, 1, 2};
     int s, r;
     uint32_t c;
 
     memset(&fc, 0, sizeof(fc));
     memset(plan, 0, sizeof(plan));
-    fc.nsrc = 12;
-    for (s = 0; s < 12; s++) {
+    fc.nsrc = 15;
+    for (s = 0; s < 15; s++) {
         fc.data[s] = bufs[s];
         fc.cols[s] = colsof[s];
         for (r = 0; r < rowsof[s]; r++)
@@ -1688,6 +1856,21 @@ static int synthetic_test(void)
     o = syn_out(plan, &np, "t.qq8", 32);
     plan[o].dtype = QT_Q8;
     syn_seg(plan, o, 11, 0, 2);
+    /* value transforms: expectations are written by hand below, never
+     * derived from gdn_v_head or the plan fields under test */
+    buf13[0] = 0.5f; buf13[1] = -1.0f; buf13[2] = 2.0f; buf13[3] = 0.25f;
+    buf13[4] = 0.125f; buf13[5] = 1.5f; buf13[6] = -0.75f; buf13[7] = 3.0f;
+    o = syn_out(plan, &np, "t.norm", 4);
+    plan[o].xform = XF_PLUS1;
+    syn_seg(plan, o, 12, 0, 2);
+    o = syn_out(plan, &np, "t.alog", 8);
+    plan[o].xform = XF_NEGEXP_PERM;
+    plan[o].xf_block = 1; plan[o].xf_blocks = 8; plan[o].xf_ratio = 2;
+    syn_seg(plan, o, 13, 0, 1);
+    o = syn_out(plan, &np, "t.out", 16);
+    plan[o].xform = XF_COLPERM;
+    plan[o].xf_block = 2; plan[o].xf_blocks = 8; plan[o].xf_ratio = 2;
+    syn_seg(plan, o, 14, 0, 2);
 
     if (convert_plan(plan, np, read_rows_fake, &fc, path, meta, strlen(meta),
                      NULL, NULL) < 0) {
@@ -1708,7 +1891,8 @@ static int synthetic_test(void)
         static const struct exp exp_di[] = {{5,0},{5,1},{5,2},{5,3},{5,4},{5,5},{6,0},{6,1}};
         static const struct exp exp_ple[] = {{7,0},{7,1},{7,2},{8,0},{8,1},{8,2},{9,0},{9,1},{9,2}};
         const struct exp *exps[8] = {exp_qk, exp_v, exp_z, exp_kv, exp_gate, exp_up, exp_di, exp_ple};
-        const char *names[10] = {"t.qk", "t.v", "t.z", "t.kv", "t.gate", "t.up", "t.downinj", "t.ple", "t.qq4", "t.qq8"};
+        const char *names[13] = {"t.qk", "t.v", "t.z", "t.kv", "t.gate", "t.up", "t.downinj", "t.ple", "t.qq4", "t.qq8",
+                                 "t.norm", "t.alog", "t.out"};
         FILE *f = fopen(path, "rb");
         qw4_disk_hdr dh;
         int ti;
@@ -1730,6 +1914,44 @@ static int synthetic_test(void)
             if (strcmp(th.name, names[ti])) {
                 printf("SYNTHETIC FAIL: tensor %d name '%s', want '%s'\n", ti, th.name, names[ti]);
                 fails++;
+            }
+            if (ti >= 10) {
+                /* xform tensors: hand-written expectations.
+                 * t.norm: tag+1. t.alog: -exp(src[[0,2,4,6,1,3,5,7]]).
+                 * t.out: block perm [0,2,4,6,1,3,5,7] over 2-wide blocks. */
+                static const int blkperm[8] = {0, 2, 4, 6, 1, 3, 5, 7};
+                static const float alog_src[8] = {0.5f, -1.0f, 2.0f, 0.25f,
+                                                  0.125f, 1.5f, -0.75f, 3.0f};
+                static const int alog_perm[8] = {0, 2, 4, 6, 1, 3, 5, 7};
+                float *xgot = (float *)malloc((size_t)(th.shape[0] * th.shape[1]) * 4);
+                int ri2;
+                if (!xgot || QSEEK(f, (long long)th.offset, SEEK_SET) != 0 ||
+                    fread(xgot, 4, (size_t)(th.shape[0] * th.shape[1]), f) != (size_t)(th.shape[0] * th.shape[1])) {
+                    printf("SYNTHETIC FAIL: cannot read xform tensor %s\n", th.name);
+                    fails++; free(xgot); continue;
+                }
+                for (ri2 = 0; (uint64_t)ri2 < plan[ti].rows; ri2++) {
+                    uint32_t cc2;
+                    for (cc2 = 0; cc2 < plan[ti].cols; cc2++) {
+                        float want, gv = xgot[(size_t)ri2 * plan[ti].cols + cc2];
+                        if (ti == 10) {
+                            want = tag_val(12, (uint64_t)ri2, cc2) + 1.0f;
+                        } else if (ti == 11) {
+                            want = -expf(alog_src[alog_perm[cc2]]);
+                        } else {
+                            uint32_t oc = (uint32_t)(blkperm[cc2 / 2] * 2 + (int)(cc2 % 2));
+                            want = tag_val(14, (uint64_t)ri2, oc);
+                        }
+                        if (fabsf(gv - want) > 1e-5f + 1e-5f * fabsf(want)) {
+                            if (fails < 8)
+                                printf("SYNTHETIC FAIL: %s row %d col %u got %g want %g\n",
+                                       th.name, ri2, cc2, (double)gv, (double)want);
+                            fails++;
+                        }
+                    }
+                }
+                free(xgot);
+                continue;
             }
             if (ti >= 8) {
                 /* quantised round-trip: per-element error <= scale/2 */
@@ -1962,7 +2184,7 @@ static int assert_specials_from_blob(const char *path, int64_t ims, int64_t ime,
         buf[len] = 0;
         if (len == 12 && !memcmp(buf, "<|im_start|>", 12)) found_im = i;
         else if (len == 10 && !memcmp(buf, "<|im_end|>", 10)) found_ie = i;
-        else if (len == 15 && !memcmp(buf, "<|endoftext|>", 15)) found_eos = i;
+        else if (len == 13 && !memcmp(buf, "<|endoftext|>", 13)) found_eos = i;
         if ((int64_t)i == bos) bos_len = len;
     }
     fclose(f);
