@@ -423,6 +423,10 @@ ik_llama.cpp's MoE-specific kernels (+74% decode, 3x prefill on a machine where
 the model mostly fits). The local thread scaling says warm decode here is
 kernel-bound, not bandwidth-bound, so the VNNI work should lift it too.
 
+`docs/experiments.md` is the reverse index: what has already been tried, what it
+measured, and why it was rejected. Read it before proposing a lever — most of the
+obvious ones are in that table with the number that killed them.
+
 ## Repository
 
 ```
@@ -431,8 +435,12 @@ src/          engine: loader, kernels (.S), model, planner, server, CLI
   kernels_x86_fallback.S SSE2 and AVX2-without-FMA rungs
   kernels_aarch64.S     NEON
   kernels_scalar.c      the oracle selftest compares against
-tools/        gguf2qw4 (converter), mkfixture (toy models)
-docs/         qwen4exp-arch.md — the checkpoint, confirmed tensor by tensor
+tools/        gguf2qw4 (converter), mkfixture (toy models), ppcheck (NLL gate),
+              benchrun (plateau runner), benchlock.sh (one bencher at a time)
+docs/         experiments.md — every change tried, with its number and verdict
+              perf-gaps.md — what the fastest CPU engines do that we do not
+              perf-roofline.md — measured ceilings, and the hypotheses they killed
+              qwen4exp-arch.md — the checkpoint, confirmed tensor by tensor
 AGENTS.md     engineering rules, measurement discipline, known gaps
 ```
 
