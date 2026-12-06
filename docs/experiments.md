@@ -21,7 +21,7 @@ Rules for this file:
 | expert gate+up fused into one dispatch | moe 51 → 44 ms/token | `2b301f2` |
 | silu epilogue inside the gate+up worker | moe 43.6–45.9 → 42.3–42.7 ms/token | `478c020` |
 | planner threads = physical × 1.5 | +4.5% decode, 15–40% streaming bench | `5e71bb9` |
-| `--hc-q8` container (recommended recipe) | plateau 7.17 → 8.72 tok/s (+22%), NLL 5.2789 vs 5.3457 f32 (neutral) | `f2f60c8` |
+| `--hc-q8` container (recommended recipe) | plateau 7.17 → 8.72 tok/s (+22%), NLL 5.2789 vs 5.3457 f32 (neutral) (void, see below) | `f2f60c8` |
 | hc_mix / GDN / SA batched over prefill chunks | 138-token prefill 21.9 → 12.4 s (−43%), output bit-identical | `e894bdd` `3212bef` `9f3e50c` |
 | `vec_sigmoid` / `vec_silu` / `vec_axpy` in the kernel table | mix 37.71/35.41 → 31.92/31.29 ms/token, output identical | `d52ce9b` `bd94d9a` |
 | GDN conv silu + delta-rule axpy through the kernel table | hc-q8, ctx 128, 12 tokens, 12 threads, alternating order, 4 pairs: **9.21 → 10.19 tok/s (mean of 4 runs each, +10.7%; per-pair ratios +4.5/+7.8/+18.1/+13.2%, all four the same sign)**, decode 1305 → 1178 ms per 12 tokens; `mix` 11.23 → 10.21 ms and `attn` 34.10 → 28.41 ms per token. A residual 3.25 ms `moe` difference is impossible for this code and is flagged as boost-clock feedback from the shorter run | `2c98850` |
@@ -38,7 +38,15 @@ Re-measure before quoting any of them against a fixed engine. New
 baseline on the reconverted BF16-sourced container (same slim-hcq8
 recipe dtypes), historical protocol (`qw4-ppcheck <container>
 README.md 240 12`, 224 scored tokens): **mean NLL 2.2273, perplexity
-9.275**, against the voided 5.2789. The BF16 converter needed three
+9.275**, against the voided 5.2789. Depth point on the fixed engine
+(same container): prompt 685 tokens (head -c2000 of the ppcheck text),
+ctx 4096, interleaved 16/48-token generations under a room
+`machine:bench` claim — steady decode `(T48−T16)/32` = **4.47 tok/s**
+by pair means (interleaved pairs 3.60 and 5.89 tok/s; RAM was at 98%
+so page-cache pressure is in these numbers — treat as a floor),
+prefill 685 tokens in 103–132 s. The 2.2273 baseline is protocol-depth
+only; do not price a 3-bit delta against it without this depth point.
+The BF16 converter needed three
 value transforms the GGUF path had folded in earlier — RMSNorm `1+w`,
 `A_log = -exp(A_log)`, and the GDN grouped→tiled v-head reorder — now
 in `tools/safetensors2qw4.c` as write-time xforms with synthetic-test

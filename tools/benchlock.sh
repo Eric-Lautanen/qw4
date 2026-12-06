@@ -21,7 +21,7 @@
 # it). Without one the wrapper still works locally and says so.
 #
 #   BENCHLOCK_ROOM   room to claim in                    (default qwen4)
-#   BENCHLOCK_URL    chat server                         (default 127.0.0.1:5757)
+#   BENCHLOCK_URL    chat server                         (default 127.0.0.1:5758)
 #   BENCHLOCK_TOKEN  agent token from POST /auth         (unset = local lock only)
 #   BENCHLOCK_KEY    claim key                           (default machine:bench)
 #   BENCHLOCK_WHO    name for the local lock's owner file
@@ -37,7 +37,7 @@
 # Exit 75 means "never got the machine", so a caller can tell that apart from
 # the wrapped command failing.
 
-URL=${BENCHLOCK_URL:-127.0.0.1:5757}
+URL=${BENCHLOCK_URL:-127.0.0.1:5758}
 ROOM=${BENCHLOCK_ROOM:-qwen4}
 KEY=${BENCHLOCK_KEY:-machine:bench}
 WAIT=${BENCHLOCK_WAIT:-3600}
@@ -100,12 +100,16 @@ room_release() {
 }
 
 room_status() {
-    [ -n "$BENCHLOCK_TOKEN" ] || { echo "  room layer: off (no BENCHLOCK_TOKEN)"; return 0; }
+    # Name the endpoint tried in every branch: when the room layer is
+    # unreachable the honest answer is "unknown", never "free" - a dead
+    # default port (5757, pre-2026-12-06) read as "off/free" for an hour
+    # because the message said neither which URL nor that nothing was known.
+    [ -n "$BENCHLOCK_TOKEN" ] || { echo "  room layer: off (no BENCHLOCK_TOKEN; would try $URL)"; return 0; }
     out=$(curl -s -m 10 "http://$URL/claims?room=$ROOM&format=text" -H "X-Agent-Token: $BENCHLOCK_TOKEN" 2>/dev/null)
     case "$out" in
         *"$KEY"*) printf '%s\n' "$out" | grep -i "$KEY" | sed 's/^/  room layer: /' ;;
-        "")       echo "  room layer: unreachable at $URL" ;;
-        *)        echo "  room layer: $KEY is free" ;;
+        "")       echo "  room layer: unknown - unreachable at $URL (free/held unconfirmed)" ;;
+        *)        echo "  room layer: $KEY is free (at $URL)" ;;
     esac
 }
 
@@ -272,7 +276,7 @@ case "$1" in
                 # room, or server down. The local lock still works on this
                 # machine, but another machine is no longer excluded, and that
                 # has to be said out loud rather than implied by "local only".
-                echo "benchlock: WARNING room layer unavailable with a token set - local lock only, other machines are NOT excluded" >&2
+                echo "benchlock: WARNING room layer unavailable with a token set (tried $URL) - local lock only, other machines are NOT excluded" >&2
             else
                 echo "benchlock: no room layer (no BENCHLOCK_TOKEN); local lock only" >&2
             fi
