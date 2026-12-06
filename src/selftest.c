@@ -10,6 +10,14 @@
  * container guarantees it. The lengths below respect that; the f32 and
  * elementwise paths are tested on odd lengths too, because those kernels
  * handle a tail.
+ *
+ * Comparisons are tolerance-based, NOT bit-exact: cmp_rel/cmp_arr allow
+ * 1e-4 relative to |want| with a 1e-4 absolute floor. That tolerance is
+ * part of the contract, not slack: the quantised dots tree-sum their four
+ * per-block products and apply the block scale once, so their rounding
+ * differs from the scalar oracle at ulp level (worst observed: 9.2e-05
+ * absolute on AVX-512 dots at n=1024). Tightening a kernel's summation
+ * order must stay inside this bound consciously, not by loosening it.
  */
 #define QW4_MATH_IMPL 1
 #include "qw4.h"

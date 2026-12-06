@@ -7,9 +7,11 @@
  * Each entry point moves its arguments into the SysV registers on Windows, so
  * the bodies below are shared.
  *
- * IMPORTANT: only xmm0-5 / ymm0-5 are used. xmm6-15 are callee-saved on Win64,
- * so touching them would corrupt the caller. r10 and r11 are scratch on both
- * ABIs (all other GPRs used here are argument registers or caller-saved).
+ * IMPORTANT: the AVX2/SSE2 paths use only xmm0-5 / ymm0-5. xmm6-15 are
+ * callee-saved on Win64, so touching them would corrupt the caller; the
+ * AVX-512 section additionally uses zmm16-17 (volatile on both ABIs) for
+ * the q4 mask/bias instead of spilling xmm6-15. r10 and r11 are scratch on
+ * both ABIs (all other GPRs used here are argument registers or caller-saved).
  */
 #ifdef __APPLE__
 #  define SYM(x) _##x

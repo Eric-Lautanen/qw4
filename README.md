@@ -206,6 +206,14 @@ the compute path, not the streaming that dominates inference:
 | q8 | 26.0 GFLOP/s | 98.5 GFLOP/s (55.4 GB/s) |
 | f32 | — | 30.1 GFLOP/s (60.2 GB/s) |
 
+**Numerics note.** The quantised dot kernels sum each 32-element block by
+tree-summing its four 8-wide products and applying the block scale once,
+instead of scaling each product and accumulating serially. Results therefore
+differ from the scalar oracle at ulp level (worst observed selftest error
+9.2e-05, AVX-512 q-dots at n=1024). The selftest contract is tolerance-based,
+not bit-exact: 1e-4 relative to |want| with a 1e-4 absolute floor
+(`cmp_rel`/`cmp_arr` in `src/selftest.c`).
+
 ## What it runs, and how
 
 Everything in the checkpoint is implemented: hyper-connections (4 × 2048 residual
