@@ -25,12 +25,23 @@
  * states - 1.86 and 3.98 GB/s across two windows on the same bytes - so it
  * measures what else has been read recently, not the drive. Its buffered read
  * still happens, as the reference the unbuffered bytes are compared against.
- * What the slab timing is for: a 1.88 MiB fill at 0.94-0.97 GB/s against the
- * 484 MiB sweep at 0.96-0.98 says the fill size is not what costs the cold
- * path. If it ever separates from the sweep, the cache's fill is the problem.
+ * What the slab timing is for: it prices one fill against the sweep, and on a
+ * quiet box a lone 1.88 MiB read runs at 1.05-1.08 GB/s against the sweep's
+ * 1.45-1.52 - small reads cost about 30%. That is the size the expert cache
+ * fills with, so it belongs next to the sweep rather than inside it.
  *
  *   qw4-directread <container.qw4> [--layer N] [--threads N] [--reps N]
- *                  [--dry-run]
+ *                  [--large] [--dry-run]
+ *
+ * --large adds a second unbuffered read of the same span, one request per
+ * thread instead of qw4_pread_at's 1 MiB chunks. The two shapes differ by
+ * 1.06-1.11x on a quiet box (1.45-1.52 chunked against 1.57-1.65), and an
+ * earlier window showed a 40% gap that turned out to be another agent reading
+ * the same container - which is why both shapes are timed in one window rather
+ * than compared across runs, and why this tool prints the measured ratio
+ * instead of a remembered one. qw4_pread_at cannot express the large shape, so
+ * the flag carries its own single-shot read, tool-local on purpose: src/ does
+ * not need an export for a probe's read shape.
  *
  * Reads the container, writes nothing, starts nothing. Take the bench lock:
  * a 480 MiB sweep evicts whatever another agent had warm.
@@ -50,6 +61,7 @@ typedef struct {
     uint64_t off;       /* aligned file offset of base */
     size_t   total;     /* aligned byte count */
     int      nt;
+    int      big;       /* 1: one request per task, not qw4_pread_at's chunks */
     int      err;
 } dread_t;
 
@@ -71,6 +83,27 @@ static intptr_t direct_open(const char *path)
                            OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, NULL);
     return h == INVALID_HANDLE_VALUE ? (intptr_t)-1 : (intptr_t)h;
 }
+
+/* One request for the whole slice. The event is per thread for the reason
+ * sys.c documents: a shared handle event cannot tell two threads' operations
+ * apart. */
+static int big_read(intptr_t fd, uint64_t off, void *dst, size_t n)
+{
+    static __thread HANDLE ev;
+    OVERLAPPED ov;
+    DWORD got = 0;
+    if (!ev) ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (!ev) return 0;
+    memset(&ov, 0, sizeof ov);
+    ov.Offset = (DWORD)(off & 0xffffffffu);
+    ov.OffsetHigh = (DWORD)(off >> 32);
+    ov.hEvent = ev;
+    ResetEvent(ev);
+    if (!ReadFile((HANDLE)fd, dst, (DWORD)n, NULL, &ov) &&
+        GetLastError() != ERROR_IO_PENDING)
+        return 0;
+    return GetOverlappedResult((HANDLE)fd, &ov, &got, TRUE) && got == (DWORD)n;
+}
 #else
 #include <fcntl.h>
 #include <unistd.h>
@@ -85,6 +118,19 @@ static intptr_t direct_open(const char *path)
 {
     return open(path, O_RDONLY | O_DIRECT);
 }
+
+/* One pread for the whole slice; a short return is legal, and at these sizes it
+ * comes back whole, which is the point of the shape. */
+static int big_read(intptr_t fd, uint64_t off, void *dst, size_t n)
+{
+    uint8_t *p = (uint8_t *)dst;
+    while (n) {
+        ssize_t r = pread((int)fd, p, n, (off_t)off);
+        if (r <= 0) return 0;
+        p += r; off += (uint64_t)r; n -= (size_t)r;
+    }
+    return 1;
+}
 #endif
 
 /* Each task reads one sector-aligned slice through qw4_pread_at, the same call
@@ -97,7 +143,11 @@ static void dread_worker(void *ctx, int t)
     size_t beg = (size_t)t * chunk;
     size_t len = (t == d->nt - 1) ? d->total - beg : chunk;
     if (beg >= d->total) return;
-    if (!qw4_pread_at(d->fd, d->off + beg, d->base + beg, len)) d->err = 1;
+    if (d->big) {
+        if (!big_read(d->fd, d->off + beg, d->base + beg, len)) d->err = 1;
+    } else if (!qw4_pread_at(d->fd, d->off + beg, d->base + beg, len)) {
+        d->err = 1;
+    }
 }
 
 static int dread_run(dread_t *d)
@@ -131,7 +181,7 @@ static double median(double *v, int n)
 int main(int argc, char **argv)
 {
     const char *path = NULL;
-    int layer = 0, threads = 8, reps = 5, dry = 0, i, r;
+    int layer = 0, threads = 8, reps = 5, dry = 0, large = 0, i, r;
     qw4_model m;
     char err[256] = {0};
     intptr_t bfd, dfd;
@@ -139,10 +189,11 @@ int main(int argc, char **argv)
     size_t span, aspan, slab_len, slab_span;
     uint8_t *bvia, *dvia;
     dread_t d;
-    double tb[16], td[16], sd[16];
+    double tb[16], td[16], tld[16], sd[16];
 
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--dry-run")) dry = 1;
+        else if (!strcmp(argv[i], "--large")) large = 1;
         else if (!strcmp(argv[i], "--layer") && i + 1 < argc) layer = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--threads") && i + 1 < argc) threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--reps") && i + 1 < argc) reps = atoi(argv[++i]);
@@ -150,8 +201,8 @@ int main(int argc, char **argv)
         else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
     }
     if (!path) {
-        fprintf(stderr, "usage: qw4-directread <container.qw4> [--layer N]"
-                        " [--threads N] [--reps N] [--dry-run]\n");
+                    fprintf(stderr, "usage: qw4-directread <container.qw4> [--layer N]"
+                        " [--threads N] [--reps N] [--large] [--dry-run]\n");
         return 2;
     }
     if (reps < 1) reps = 1;
@@ -235,7 +286,11 @@ int main(int argc, char **argv)
     memset(&d, 0, sizeof d);
     d.fd = dfd; d.base = dvia; d.off = aoff; d.total = aspan; d.nt = threads;
 
-    /* Reference pass: buffered bytes first, then unbuffered, compared. */
+    /* Reference pass: buffered bytes first, then each unbuffered shape, compared
+     * before anything is timed. The slab check runs last because it refills the
+     * head of bvia with slab bytes, and a span comparison after it would be
+     * comparing two different regions - which is what the first version of this
+     * ordering did. */
     if (qw4_pread_parallel(bfd, aoff, bvia, aspan) != 1) {
         fprintf(stderr, "buffered read of the span failed\n");
         return 1;
@@ -245,6 +300,17 @@ int main(int argc, char **argv)
         fprintf(stderr, "MISMATCH: unbuffered bytes differ from the buffered read;"
                         " no rate from this run is usable\n");
         return 1;
+    }
+    printf("  verify: span, chunked unbuffered identical to the buffered read\n");
+    if (large) {
+        d.off = aoff; d.total = aspan; d.big = 1;
+        if (!dread_run(&d)) { fprintf(stderr, "large-request read of the span failed\n"); return 1; }
+        d.big = 0;
+        if (memcmp(bvia, dvia, aspan) != 0) {
+            fprintf(stderr, "MISMATCH: large-request bytes differ from the buffered read\n");
+            return 1;
+        }
+        printf("  verify: span, one request per thread identical too\n");
     }
     if (qw4_pread_at(bfd, slab_aoff, bvia, slab_span) != 1) {
         fprintf(stderr, "buffered read of the slab failed\n");
@@ -260,7 +326,7 @@ int main(int argc, char **argv)
         }
         d.nt = threads;
     }
-    printf("  verify: unbuffered bytes identical to the buffered read (span and slab)\n");
+    printf("  verify: slab identical between the two paths\n");
 
     for (r = 0; r < reps; r++) {
         double t0 = qw4_time_ms();
@@ -271,6 +337,14 @@ int main(int argc, char **argv)
         d.off = aoff; d.total = aspan;
         if (!dread_run(&d)) return 1;
         td[r] = qw4_time_ms() - t0;
+
+        if (large) {
+            t0 = qw4_time_ms();
+            d.off = aoff; d.total = aspan; d.big = 1;
+            if (!dread_run(&d)) return 1;
+            tld[r] = qw4_time_ms() - t0;
+            d.big = 0;
+        }
 
         t0 = qw4_time_ms();
         d.off = slab_aoff; d.total = slab_span; d.nt = 1;
@@ -287,6 +361,13 @@ int main(int argc, char **argv)
         printf("  span, unbuffered %d threads        %7.1f MiB %9.1f ms  %.2f GB/s\n", threads, mb, dd, rate);
         printf("  slab, unbuffered serial            %7.2f MiB %9.3f ms  %.2f GB/s\n",
                (double)slab_span / 1048576.0, d1, gbs((double)slab_span / 1048576.0, d1));
+        if (large) {
+            double dl = median(tld, reps);
+            printf("  span, unbuffered %d threads, 1 req each %7.1f MiB %9.1f ms  %.2f GB/s\n",
+                   threads, mb, dl, gbs(mb, dl));
+            printf("  large-request/engine ratio: %.2fx\n",
+                   gbs(mb, dd) > 0.0 ? gbs(mb, dl) / gbs(mb, dd) : 0.0);
+        }
         printf("\n  buffered/device ratio on the span: %.2fx  (%.2f GB/s against %.2f)\n",
                rate > 0.0 ? gbs(mb, b) / rate : 0.0, gbs(mb, b), rate);
         printf("  one token's fill at the device rate: %.0f ms of moe (480 MiB)\n",

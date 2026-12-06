@@ -211,21 +211,23 @@ slabs. That amendment was wrong, and the unbuffered probe is what settled it.
 `qw4-directread` opens the container with `FILE_FLAG_NO_BUFFERING`, reads the
 same 484 MiB the engine reads (one layer's three expert tensors) through the
 engine's own `qw4_pread_at`, compares those bytes against a buffered read of the
-same span before it prints anything, and reports **0.96–0.98 GB/s** at 8, 16 and
-32 threads, with a single 1.88 MiB slab at 0.94–0.97. The buffered path reads
-the same bytes in the same window at 8.0–8.7 GB/s, which is the page cache, not
-the drive — and so were the 5.6–7.8 GB/s fill figures.
+same span before it prints anything, and reports **1.45–1.52 GB/s** on a quiet
+box at 4, 8, 16 and 32 threads, with a lone 1.88 MiB slab at 1.05–1.08. The
+buffered path reads the same bytes in the same windows at 7.5–9.0 GB/s, which is
+the page cache, not the drive — and so were the 5.6–7.8 GB/s fill figures.
 
-A third number fell out of it: the same probe, with one large unbuffered request
-per thread instead of the 1 MiB chunks `qw4_pread_at` cuts and waits on,
-measured **1.54–1.58 GB/s** on the same bytes. More threads do not close that
-gap — 8, 16 and 32 are the same rate — so the engine's read path is paying about
-40% for request size. That is a candidate for `sys.c` with its own measurement,
-not a conclusion: it has not been tried on the fill path.
+A third number fell out of it: one large unbuffered request per thread instead
+of the 1 MiB chunks `qw4_pread_at` cuts and waits on reaches 1.57–1.65, a ratio
+of 1.06–1.11. So the chunking costs about 10%, not the 40% this section briefly
+claimed: that 40% came from a window in which another agent was reading the same
+container, and it is the reason the probe now times both shapes in one window
+and prints the ratio it measured rather than one it remembers. Request size is
+not where the cold time goes; a lone 1.88 MiB fill at ~30% below the sweep is
+closer to it, because that is the size the cache actually asks for.
 
 What the direct number adds here is the warm/cold split: 480 MiB of expert
-traffic per token is ~480 ms of device time against a ~9.4 GB/s cached read,
-i.e. ~1 tok/s streaming against 9.5 when the slabs are already in RAM. The
+traffic per token is ~330 ms of device time against a ~9.4 GB/s cached read,
+i.e. ~1.4 tok/s streaming against 9.5 when the slabs are already in RAM. The
 conclusion stands as written: no I/O headroom, and only fewer bytes per token
 moves it.
 
@@ -239,10 +241,10 @@ only a measurement if the state it was taken in is the state you claim.
 
 Cold decode cannot exceed ~1.8 tok/s with 4-bit experts on this drive, whatever
 the CPU does. The unbuffered probe in §7 brackets that 1.38 GB/s from both
-sides: the engine's own `qw4_pread_at` path reaches 0.96–0.98 GB/s and the same
-bytes with one large request per thread reach 1.54–1.58, so the drive is ~1.5
-and the engine's cold read path is running ~30% below it. Moving the number
-requires fewer bytes per token, or a fill that asks the drive for larger reads:
+sides: the engine's own `qw4_pread_at` path reaches 1.45–1.52 GB/s and one large
+request per thread reaches 1.57–1.65, so the drive is ~1.5 GB/s and the engine's
+path is within 10% of it — request size is not where the cold time goes. Moving
+the number requires fewer bytes per token:
 
 | expert width | per-token expert bytes | cold ceiling |
 |---|---:|---:|

@@ -393,16 +393,18 @@ What it settles:
   **But those fill rates were page-cache assisted.** Through an unbuffered
   handle driven by the engine's own `qw4_pread_at` (`qw4-directread`,
   NO_BUFFERING, byte-compared against the buffered read before it reports
-  anything), the same 484 MiB runs at **0.96-0.98 GB/s** at 8, 16 and 32
-  threads, against 8.0-8.7 GB/s buffered in the same window, and a single
-  1.88 MiB slab at 0.94-0.97 - the fill size is not the penalty, the device is.
-  The drive does reach **1.54-1.58 GB/s** when each thread issues one large
-  request instead of the 1 MiB chunks `qw4_pread_at` cuts and waits on, and the
-  gap does not close with more threads: that is a request-size loss in the read
-  path worth ~40% of the cold fill, and it needs its own measurement before any
-  change to `sys.c`. What is already settled: a decode that misses its slabs is
-  bounded by the drive at ~1 tok/s, not by the CPU, and the 51-61 ms `moe`
-  above is a page-cache-warm figure rather than a streaming one.
+  anything), the same 484 MiB runs at **1.45-1.52 GB/s** at 4, 8, 16 and 32
+  threads, against 7.5-9.0 GB/s buffered in the same windows, and a lone
+  1.88 MiB slab at **1.05-1.08** - a single fill is ~30% below the sweep, so
+  fill size is part of the cost. One large request per thread reads the span at
+  1.57-1.65, only 1.06-1.11x the chunked path, so the 1 MiB chunking in
+  `qw4_pread_at` costs about 10% and is not worth a change on its own. An
+  earlier window showed a 40% gap there and was wrong: another agent was
+  reading the same container, and a disk rate has to be quoted with the state
+  of the box beside it. Settled: 480 MiB of expert traffic per token is ~330 ms
+  of device time, a decode that misses its slabs is bounded at ~1.4 tok/s by
+  the drive rather than the CPU, and the 51-61 ms `moe` above is a
+  page-cache-warm figure, not a streaming one.
 - **The ceiling, if every routed slab were resident:** B x 40 = 18.4 ms/token,
   so `moe` 61 -> ~18 ms would take a 183 ms token to ~140 ms, about **+30%**
   decode. That was the largest single number left on the table; the next
