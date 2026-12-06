@@ -300,7 +300,12 @@ correct.
   earlier. Claim `machine:bench` for prefills, ppcheck runs and conversions too.
   `tools/benchlock.sh` claims
   `machine:bench` in the coordination room (the server answers a second agent
-  with 409) and holds a local directory lock underneath, so a run either has
+  with 409) and holds a local directory lock underneath. **On Windows, killing
+  the wrapper does not kill the child**: a stopped `benchlock.sh` leaves its
+  `qw4.exe` running at full memory while the lock reports free, and that cost
+  nine minutes of a contended box before anyone spotted it. Kill the tree
+  (`taskkill /T /F /PID <pid>`) and check `Get-CimInstance Win32_Process` for a
+  live child before reporting yourself stopped, so a run either has
   the machine or waits for it. Wrap every bench, ppcheck and conversion:
 
   ```sh
