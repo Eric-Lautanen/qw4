@@ -100,20 +100,32 @@ Within noise in both directions, in a state where the whole engine was running a
 the next. The KV cache does grow — 22.5 MB at ctx 512, 180 MB at 4096, 1.26 GB at
 28,672 — but it is allocated, not scanned, so it costs nothing per token.
 
-**Prefill is the binding constraint, not context.** Measured on the same 160-ish
-token prompt: 52.8 s (3.1 tok/s) with the machine contended, 17.1 s for 134
-tokens (8.1 tok/s) warm. At 3–8 tok/s, time to first token is:
+**Prefill is the binding constraint, not context, and prefill is not a rate.**
+Each 64-token chunk re-reads the union of the experts it routes to, so the cost
+per chunk is roughly constant and a short prompt pays that fixed cost over very
+few tokens. Measured at t12 on slim+hc-q8: 504 tokens in 47.2 s (10.7 tok/s),
+1009 tokens in 89.4 s (11.3 tok/s) — about 5.6–5.9 s per chunk. The same engine
+with nothing resident took 52.8 s for a 162-token prompt (3.1 tok/s), which is
+the same arithmetic with every chunk paying disk. Quoting one "prefill tok/s"
+across prompt lengths is what makes two people's numbers disagree by 3.5x.
 
-| prompt | 3.1 tok/s (contended) | 8.1 tok/s (warm) |
+Time to first token, from those two states:
+
+| prompt | warm, weights resident | contended, nothing resident |
 |---:|---:|---:|
-| 1K tokens | 5.5 min | 2 min |
-| 4K tokens | 22 min | 8 min |
-| 32K tokens | 3 h | 1.1 h |
+| 162 tokens | 18 s | 53 s |
+| 1K tokens | 1.5 min | 5.5 min |
+| 4K tokens | 6 min | 22 min |
+| 32K tokens | 48 min | 3 h |
 
-So the usable ceiling for pasting a real file today is about 1–2K tokens. 4K and
-32K are not blocked by the context window, the planner will allocate them — they
-are blocked by prefill throughput, which is the VNNI/GEMM work in
-[`docs/perf-gaps.md`](docs/perf-gaps.md), not by anything about context length.
+Attention is the only phase that grows with context: 39.9 ms at 5 tokens, 54.9 at
+504, 60.4 at 1009 — about +0.011 ms per context token, so ~+45 ms at 4K on top of
+a 183 ms plateau. Real, but an order of magnitude below what prefill costs.
+
+So the usable ceiling is set by patience, not by the context window: 1–2K tokens
+is comfortable, 4K is a six-minute wait warm, 32K is an hour. The planner will
+allocate all of them; raising the practical limit is the VNNI/GEMM prefill work in
+[`docs/perf-gaps.md`](docs/perf-gaps.md), not a larger window.
 
 ### What the container costs
 
