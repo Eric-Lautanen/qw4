@@ -303,7 +303,11 @@ int main(int argc, char **argv)
 {
     builder b;
     int vocab, l, dtype = QT_F32;
-    const char *path = argc > 1 ? argv[1] : "fixture.qw4";
+    /* No argument means build/fixture.qw4, not ./fixture.qw4: this tool is
+     * easy to run bare while testing something else, and the default used to
+     * drop a container into the source tree, which R1 forbids and nobody
+     * notices until `git status`. */
+    const char *path = argc > 1 ? argv[1] : "build/fixture.qw4";
     const char *preset = argc > 2 ? argv[2] : "tiny";
     const char *dt = argc > 3 ? argv[3] : "f32";
     char meta[2048];

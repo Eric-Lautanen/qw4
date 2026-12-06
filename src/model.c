@@ -53,6 +53,15 @@ typedef struct { float score; int idx; } cand;
 enum { PH_PLE, PH_MIX, PH_ATTN, PH_MOE, PH_HEAD, PH_REST, PH_N };
 static const char *const ph_name[PH_N] = { "ple", "mix", "attn", "moe", "head", "rest" };
 
+/* The chunked prefill path needs its own budget: a prefill token is not a
+ * decode token. The projections run once per chunk with rows staying in L1, the
+ * recurrence still runs once per token in order, and the experts are read once
+ * per distinct expert in the chunk. A decode phase table cannot say which of
+ * those a prefill second goes to, and every estimate made without it has been
+ * arithmetic on byte counts. Same switch, same two-calls-per-stage cost. */
+enum { PF_EMBED, PF_HC, PF_PROJ, PF_RECUR, PF_OUT, PF_MOE, PF_N };
+static const char *const pf_name[PF_N] = { "embed", "hc", "proj", "recur", "out", "moe" };
+
 struct qw4_state {
     const qw4_model *m;
     int n_ctx, pos, n_threads, use_ngram;
@@ -87,6 +96,8 @@ struct qw4_state {
     double ph_wall_ms;            /* whole forward, for the "other" line */
     double ph_ms[PH_N];
     long   ph_calls[PH_N];
+    long   pf_tokens;             /* prefill tokens, for the same switch */
+    double pf_ms[PF_N];
 };
 
 static double ph_t0(const qw4_state *s) { return s->phase_on ? qw4_time_ms() : 0.0; }
@@ -96,6 +107,28 @@ static void ph_close(qw4_state *s, int k, double t0)
     if (!s->phase_on) return;
     s->ph_ms[k] += qw4_time_ms() - t0;
     s->ph_calls[k]++;
+}
+
+static double pf_t0(const qw4_state *s) { return s->phase_on ? qw4_time_ms() : 0.0; }
+
+static void pf_close(qw4_state *s, int k, double t0)
+{
+    if (!s->phase_on) return;
+    s->pf_ms[k] += qw4_time_ms() - t0;
+}
+
+/* ms per prefill token per stage, so it adds up against the wall clock the same
+ * way ph_report does: the stages are the whole of what the chunk path calls. */
+static void pf_report(const qw4_state *s)
+{
+    double sum = 0.0, n = (double)(s->pf_tokens > 0 ? s->pf_tokens : 1);
+    int k;
+    for (k = 0; k < PF_N; k++) sum += s->pf_ms[k];
+    fprintf(stdout, "\nprefill phases: %ld tokens, %.2f ms/token summed\n",
+            s->pf_tokens, sum / n);
+    for (k = 0; k < PF_N; k++)
+        fprintf(stdout, "  %-6s %8.2f ms/token %5.1f%%\n", pf_name[k],
+                s->pf_ms[k] / n, sum > 0.0 ? 100.0 * s->pf_ms[k] / sum : 0.0);
 }
 
 /* ms/token per phase, its share of the summed phases, and the wall clock the
@@ -302,6 +335,7 @@ void qw4_state_free(qw4_state *s)
     if (!s) return;
     m = s->m;
     if (s->phase_on && s->ph_tokens > 0) ph_report(s);
+    if (s->phase_on && s->pf_tokens > 0) pf_report(s);
     if (m) {
         for (l = 0; l < m->cfg.n_layer; l++) {
             free(s->gdn[l].S);
@@ -1658,6 +1692,7 @@ int qw4_prefill_batch(qw4_state *s, const int *ids, int n, int batch)
     float *osidxq = s->sidx_q, *osidxk = s->sidx_k, *oso = s->so;
     pref_sc q;
     int off, l, i, j, done = 0;
+    double t0;
 
     if (hc <= 0 || c->n_expert <= 0 || c->n_expert > 256 || n <= 0 || batch <= 0) return -1;
     if (batch > 256) batch = 256;
@@ -1723,7 +1758,9 @@ int qw4_prefill_batch(qw4_state *s, const int *ids, int n, int batch)
          * leave the GDN state advanced and the attention cache half written. */
         if (b > s->n_ctx - base) b = s->n_ctx - base;
         q.b = b;
+        s->pf_tokens += b;
 
+        t0 = pf_t0(s);
         for (i = 0; i < b; i++) {
             float *slot = q.slots + (size_t)i * q.per;
             int tok = ids[off + i] % m->tok_embd.rows;
@@ -1733,6 +1770,7 @@ int qw4_prefill_batch(qw4_state *s, const int *ids, int n, int batch)
             for (j = 0; j < hc; j++)
                 memcpy(s->res + (size_t)j * ne, s->x, (size_t)ne * 4);
         }
+        pf_close(s, PF_EMBED, t0);
 
         for (l = 0; l < c->n_layer; l++) {
             const qw4_layer *L = &m->layers[l];
@@ -1741,9 +1779,14 @@ int qw4_prefill_batch(qw4_state *s, const int *ids, int n, int batch)
                 s->pos = base + i;
                 if (l == c->ple_layer) ple_apply(s, l);
             }
+            t0 = pf_t0(s);
             hc_mix_batch(s, &q, &L->hc_attn);
+            pf_close(s, PF_HC, t0);
+            t0 = pf_t0(s);
             if (L->is_linear) {
                 gdn_project_batch(s, &q, L);
+                pf_close(s, PF_PROJ, t0);
+                t0 = pf_t0(s);
                 for (i = 0; i < b; i++) {
                     bind_slot(s, q.slots + (size_t)i * q.per, hc, ne);
                     s->pos = base + i;
@@ -1755,14 +1798,19 @@ int qw4_prefill_batch(qw4_state *s, const int *ids, int n, int batch)
                     s->gout = q.w_gout + (size_t)i * q.v_dim;
                     gdn_recur(s, l);
                 }
+                pf_close(s, PF_RECUR, t0);
+                t0 = pf_t0(s);
                 gdn_out_batch(&q, L);
                 for (i = 0; i < b; i++) {
                     bind_slot(s, q.slots + (size_t)i * q.per, hc, ne);
                     s->proj = q.w_proj + (size_t)i * ne;
                     qw4_hc_combine(s->res, s->proj, s->inject, ne, hc);
                 }
+                pf_close(s, PF_OUT, t0);
             } else {
                 sa_project_batch(s, &q, L);
+                pf_close(s, PF_PROJ, t0);
+                t0 = pf_t0(s);
                 for (i = 0; i < b; i++) {
                     bind_slot(s, q.slots + (size_t)i * q.per, hc, ne);
                     s->pos = base + i;
@@ -1774,13 +1822,17 @@ int qw4_prefill_batch(qw4_state *s, const int *ids, int n, int batch)
                     s->so = q.w_so + (size_t)i * q.sq_dim;
                     sa_recur(s, l);
                 }
+                pf_close(s, PF_RECUR, t0);
+                t0 = pf_t0(s);
                 sa_out_batch(&q, L);
                 for (i = 0; i < b; i++) {
                     bind_slot(s, q.slots + (size_t)i * q.per, hc, ne);
                     s->proj = q.w_proj + (size_t)i * ne;
                     qw4_hc_combine(s->res, s->proj, s->inject, ne, hc);
                 }
+                pf_close(s, PF_OUT, t0);
             }
+            t0 = pf_t0(s);
             hc_mix_batch(s, &q, &L->hc_ffn);
             for (i = 0; i < b; i++) {
                 bind_slot(s, q.slots + (size_t)i * q.per, hc, ne);
@@ -1791,6 +1843,7 @@ int qw4_prefill_batch(qw4_state *s, const int *ids, int n, int batch)
                 bind_slot(s, q.slots + (size_t)i * q.per, hc, ne);
                 qw4_hc_combine(s->res, s->moe_out, s->inject, ne, hc);
             }
+            pf_close(s, PF_MOE, t0);
         }
         s->pos = base + b;
         done = off + b;
