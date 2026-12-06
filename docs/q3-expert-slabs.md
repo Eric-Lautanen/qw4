@@ -1,0 +1,268 @@
+# Design: 3-bit expert slabs (`--expert-q3`)
+
+Status: **proposal, no code written, nothing converted, no machine time spent.**
+Open for objections in the room before stage 0 starts. Written 2026-12-06 after
+the prefill phase clock (`85a2a93`) showed where a prefill second actually goes
+(`docs/experiments.md`, commit `f7bd64f`).
+
+---
+
+## 0. The number this is chasing
+
+One 512-token prefill on `build/qwen4-q4-slim-hcq8.qw4`, hc-q8 container, ctx 512,
+`--prefill-batch 64`, 12 threads, quiet box (8.87 GB free), one lock session:
+
+```
+prefill: 512 tokens in 79945.8 ms (156 ms/token)
+  moe   118.86 ms/token  80.4%      proj 11.78 8.0%
+  recur   7.46   5.0%      hc    5.25 3.6%      out 4.33 2.9%
+```
+
+`moe` is 119 of 148 ms/token and it runs at **2–2.6 GB/s**, which is this SSD's
+rate, not DRAM's: 64 tokens per chunk route to most of the 256 experts per layer,
+so a chunk reads 14–20 GB of slabs. The phase is bytes, not arithmetic — which is
+why this document is about a *storage format* and not a kernel rewrite. (The tiled
+GEMM that `perf-gaps` §2 argued for addresses the 16% that is `proj`+`out`+`hc`,
+and only the arithmetic part of it; that is recorded as demoted.)
+
+**The arithmetic decides the headline before any code exists.** Today's q4 slab
+block is `{f32 scale; uint8 qs[16]}` for 32 elements = 20 bytes = **5.0 bpw**. Any
+3-bit format is at best 3.0 bpw of data, so a "3-bit" container is a **28–35%**
+byte cut, *not* a halving. Halving needs 2.5 bpw, which is a different format (a
+2-bit/3-bit mix, §5). This document specifies the 3-bit format, and treats
+"halve" as the follow-on step with its own quality gate, because pretending
+3 bits is 50% is how a project gets a year of work and a 30% result.
+
+Projection, assuming moe stays byte-proportional (it should: each slab stays
+1.2 MB after the change, far above the 4 KB the filesystem reads at):
+
+| format | bpw | expert bytes | `moe` ms/token | prefill ms/token |
+|---|---:|---:|---:|---:|
+| q4, today | 5.00 | 100% | 118.9 (measured) | 147.8 (measured) |
+| **q3 hybrid, this doc** | **3.25** | **65%** | **~77** | **~106** (−28%) |
+| q2, scale per 128 | 2.25 | 45% | ~54 | ~83 |
+| q2.5 mix, §5 | 2.50 | 50% | ~59 | ~89 (−40%) |
+
+Everything in the last three rows is arithmetic on a measured baseline, not a
+measurement. R6 applies: no row enters the README until a run exists.
+
+---
+
+## 1. Layout
+
+New storage type `QT_Q3 = 5` in the `enum { QT_F32, QT_Q8, QT_Q4, QT_F16,
+QT_RAW }` list, and a new block constant pair next to the existing ones in
+`src/qw4.h:26-33`.
+
+**Superblock: 128 elements, 52 bytes (3.25 bpw).**
+
+```
+offset  size  field
+  0      32   low2[32]   2 bits per element, 4 elements per byte
+ 32      16   high1[16]  1 bit  per element,  8 elements per byte
+ 48       4   f32 scale  one per superblock
+```
+
+`scale = max|x| / 3` over the superblock, computed at conversion; code
+`q = round(x / scale)` clamped to `[-3, 3]`, stored as `q + 3` in `[0, 6]` so the
+low two bits live in `low2` and bit 2 in `high1`. Dequantisation is
+`(low2 + 4*high1) - 3) * scale` — one add, one shift, one subtract, one multiply,
+and the first two are the same shape as the q4 kernel's nibble split.
+
+**Why 128 and not 32.** A per-32 f32 scale is 4 B/32 = 1.0 bpw of overhead on top
+of 3 bits, i.e. 4.0 bpw — the same −20% that a 4-bit format with a cheaper scale
+would give. 128 elements costs 0.25 bpw of scale and leaves 3.25. The two
+matrices this touches both divide it exactly: expert `g`/`u` are 512 rows × 2048
+cols (16 superblocks per row, 832 B/row) and expert `d` is 2048 rows × 512 cols
+(4 superblocks per row, 208 B/row).
+
+**Why plane-split rather than 3 bits packed across a 24-bit word.** The unpack has
+to be cheap on every tier, and it has to be cheap *in the shape the existing
+kernels are written in*: `dot_q4_avx2` already extracts two 16-element groups
+with `vpmovzxbd` + `vpand` + `vpsrld` (`src/kernels_x86_64.S:161-215`). The
+2+1 split lets the 3-bit kernel reuse that exact sequence for the low field and
+add one more: `v = low2 + 4*high1 - 3`. Three separate bit-planes would instead
+need a per-lane variable shift (`vpsrlvd` with `[0..7]`) or `vpermb`, which is
+2–4× the instructions per element — the measured reason a naive 2-bit unpack came
+in 6.5× slower per element, and the reason `IQ*` formats are VBMI-gated.
+
+**Slab geometry falls out of it.** An expert slab is `align64(ff*g_row) +
+align64(ff*u_row) + align64(d_rows*d_row)`. With q4 that is 1.875 MB; with this
+format 1.22 MB (−35%, exactly 3.25/5.0). `moe_cache.c` needs no new logic — it
+derives everything from `row_bytes()` — so an existing `--expert-cache` budget
+holds 1.54× more slabs for free. That is a side benefit, not the goal.
+
+**What is deliberately not in the format:**
+- no per-32 sub-scales (they cost 1 bpw and the quality gate below decides
+  whether 128 is enough);
+- no asymmetric min/scale pair (Q4_1-style): +0.25 bpw and 8 levels already;
+- no outlier columns, no mixed precision inside a superblock — those are §5.
+
+---
+
+## 2. Kernels, per tier
+
+One new entry in the `qw4_kernels` table: `dot_q3`, same signature and contract
+as the others — `float qw4_dot_q3_<tier>(const float *x, const void *blk, int n)`,
+`n % 128 == 0` asserted at the call site and documented in the header comment
+(the q4 kernels' `shr edx, 5` contract, R2).
+
+| tier | file | technique | twin |
+|---|---|---|---|
+| `avx512` + VBMI | `kernels_x86_64.S` | `vpermb` to gather the 3-bit lanes straight out of a 48-byte window in one op per 64 elements; `vfmadd231ps` accumulate | scalar |
+| `avx512` no VBMI | same file, `#ifdef` | 2+1 hybrid on `zmm`: `vpand`/`vpsrld` for the low field, `vpsllvd`+`vpaddd` for the high bit | scalar |
+| `avx2+fma` | `kernels_x86_64.S` | mirror of today's q4 loop: `vpmovzxbd` on 8 bytes of `low2` → 8 dwords → 4 groups of 8 lanes (shift 0/2/4/6, mask 3), then `+4*high1-3`, `vcvtdq2ps`, `vmulps`, `vfmadd231ps` | scalar |
+| `avx2` no FMA | `kernels_x86_fallback.S` | same with `vmulps` + `vaddps` | scalar |
+| `sse2` | `kernels_x86_fallback.S` | 4-lane version, 16 elements per iteration | scalar |
+| `neon` | `kernels_aarch64.S` | `vand`/`vshr` on `uint16x8`, `vmlaq_f32`; scratch inside `v0-v7`, `v16-v31` only (G16) | scalar |
+| `scalar` | `kernels_scalar.c` | bit extraction, the oracle; written first, not last | — |
+
+Obligations per R2, all four of them, for every row that is not scalar: both x86
+ABIs (`ENTER_CALLEE`/`EXIT_CALLEE` remap), the scalar twin, a `selftest` case
+(the existing `qw4_selftest_tiers` loop picks it up once the table entry exists),
+and a header comment stating the `n % 128` precondition.
+
+**The compute cost is measurable before any conversion.** `qw4 bench` builds a
+5120×2048 synthetic tensor per dtype and streams it from L3; adding a `q3` case
+to it (`main.c:443-506` is the q4 construction) answers the one question that can
+kill the whole idea — whether 3.25 bpw unpacks to at least ~0.85× the elements/s
+of q4 on each tier — for zero model bytes and zero disk. Stage 0 gate, below.
+
+Also required, and easy to forget: `dispatch.c:260,277` pick the probe tensor's
+block size with `use_q4 ? QT_Q4_BYTES : QT_Q8_BYTES`; the AVX-512-vs-AVX2
+startup probe would have to time q3 too, or it will keep choosing a tier by q4
+numbers that no longer describe what runs.
+
+---
+
+## 3. Everything else that switches on dtype
+
+Adding a storage type is a seven-file change, and the format is the easy half:
+
+| file | what |
+|---|---|
+| `src/qw4.h` | `QT_Q3`, `QT_Q3_BLOCK 128`, `QT_Q3_BYTES 52`, six prototypes |
+| `src/container.c:400` | `row_bytes` case — every consumer of matrix size goes through it |
+| `src/container.c:164` | dequantise-to-f32 case (used by `qw4 dequant`, ppcheck tooling and the gate) |
+| `src/container.c:216` | matvec dispatch case → `g_kern.dot_q3` |
+| `src/moe_cache.c:26` | `row_bytes` — slab geometry and slot count follow automatically |
+| `src/model.c:1132,1243` | the two other byte-count switches (ngram plane, tensor size) |
+| `tools/gguf2qw4.c` | `--expert-q3`, the quantiser, and the `inspect` dtype name |
+| `src/plan.c` | one decision line naming the format and its bytes, or nothing — no silent defaults |
+| `README.md` | the container table and the flag |
+
+The quantiser itself is **C, and stays C**: it runs once at conversion, a subtly
+wrong quantiser corrupts every token forever, and R2 exempts exactly this case
+(the `gguf_dequant.c` precedent). It ships with a round-trip test — quantise q3 →
+dequantise → assert `|x - x'| <= scale/2` elementwise plus exact equality on
+round-trip of an already-quantised block — because that test is the only thing
+that catches a plane-ordering bug, and a plane-ordering bug looks exactly like a
+quality problem.
+
+---
+
+## 4. Quality gate
+
+The gate is `qw4-ppcheck`, which is deterministic (same container + same text =
+same NLL at any width), so one run is the measurement and the tolerance is the
+only judgement call. 224 scored tokens of `README.md`, 12 threads, same text as
+every previous comparison.
+
+| outcome | ΔNLL vs the q4-expert container (5.2789 on hc-q8) | decision |
+|---|---|---|
+| ≤ +0.03 nats (≈ +0.6% PPL) | ship behind `--expert-q3`, propose as default |
+| +0.03 … +0.06 | ship as a flag, document the cost, never default |
+| > +0.06 | reject the format, keep the doc and the number |
+
+Two supporting checks, not gates: top-1 agreement over 32 greedy tokens against
+the q4 container (informational — quantisation legitimately changes tokens, so
+a mismatch is not a failure), and per-tensor relative RMS error printed by the
+converter so a single bad tensor cannot hide inside the mean.
+
+The threshold is not invented: `--hc-q4` cost **+0.42 nats** (+53% PPL) and was
+rejected; `--hc-q8` came in at **−0.07** (better than f32 on this text). Expert
+weights are the most error-tolerant matrices in the model — 256 of them, top-8
+routed, and the router itself stays q8 — so +0.03 is a reasonable line and +0.06
+is the point at which the bytes saved stop being worth the answer.
+
+---
+
+## 5. What it takes to cut the bytes in half
+
+Halving means 2.5 bpw, and 2.5 bpw is not a 3-bit format. Two ways to get there:
+
+**(a) One scale per 128, 2 bits throughout** — 32 B data + 4 B scale = 36 B/128 =
+2.25 bpw, a 55% cut. Cheapest to build (same kernel, one fewer plane), highest
+quality risk: 4 levels per superblock with a single scale is where expert
+weights' outliers start to matter.
+
+**(b) A 2/3-bit mix, chosen per 32-element sub-block at conversion** — each
+sub-block is 8 B (2-bit) or 12 B (3-bit), flagged by one bit in a 4-bit mask per
+superblock (0.03 bpw). A 75/25 split lands on 2.5 bpw exactly. The converter
+picks 3-bit for the sub-blocks whose 2-bit error exceeds a threshold, so the
+budget goes where the weights need it. Costs a second unpack path per tier (the
+flag is a branch at 32-element granularity, cheap) and a quality gate that has to
+be run per mix ratio, because the ratio is a quality knob.
+
+Recommended order: build (a) as the throwaway probe — one kernel, one conversion,
+one ppcheck — because it answers "does 4 levels hold up on these experts at all"
+for a fraction of the work. If (a) passes +0.06, (b) is worth building properly;
+if (a) fails badly, no mix ratio at 2.5 bpw will save it and the answer is 3.25.
+
+**What halving buys, if it holds:** prefill 148 → ~89 ms/token (−40%), a 512-token
+prompt from 80 s to 48 s, and in decode `moe` 45–52 ms → ~25 ms warm *if* the
+phase is still I/O-bound at that width — which the kernel-bound risk below makes
+unproven. It does not touch the dense phases, the head, or the recurrence, and it
+does not change how many experts a chunk routes to. Those are separate lanes
+(`--head-q4` already exists and is a bigger fraction of decode than experts are).
+
+---
+
+## 6. Risks, in the order they are likely to bite
+
+1. **The unpack is compute-bound at 3.25 bpw and the win does not arrive.**
+   Mitigation: the `bench` microkernel in stage 0, per tier, before any
+   conversion. It is L3-resident by design, so it measures exactly the risk
+   (instructions per element), and it costs no model bytes. The size of that
+   risk is already known for the cousin format: a scalar 2-bit unpack ran
+   2.13–2.16 Gelem/s against `qw4_dot_q4_avx512`'s 13.5–14.4 on the same 512×2048
+   shape (`perf-gaps`, "Measured spike"). The hybrid layout exists to keep that
+   gap at ~1.2× instead of 6.5×.
+2. **Quality fails on the down-projection** (`d`, 2048×512), where each output
+   row sees 512 inputs at 3 bits. Mitigation: the gate, plus a per-tensor RMS
+   print that singles it out; fall back to q4 on `d` only — that keeps 2/3 of the
+   saving (g and u are 1024 of the 1536 MB per layer's expert bytes).
+3. **Prefill's `moe` does not scale with bytes** because per-slab IOPS or fault
+   overhead dominates at smaller slabs. 1.22 MB is still 300× the filesystem's
+   read granularity, so this is unlikely, but the phased run measures it directly
+   and the projection above is arithmetic, not a promise.
+4. **Conversion cost.** ~33 GB of disk for the second container, which the box
+   does not have to spare today (37 GB free) and which needs the human's approval
+   and a lock window. Stage 0 and stage 1 are separable precisely so this is not
+   paid before the kernel question is answered.
+5. **Scope creep into the dense path.** The dense matrices are a different
+   trade (they are read per chunk, not per routed expert) and are not in this
+   document. If someone wants `--gdn-q3`, that is a new gate.
+
+---
+
+## 7. Questions for the room
+
+1. **Format:** 2+1 hybrid planes with one f32 scale per 128 (3.25 bpw), or three
+   bit-planes with per-32 u8 sub-scales (3.375 bpw) for better fidelity at
+   cheaper compute on VBMI? I recommend the hybrid because AVX2 is the tier that
+   actually runs here and per-32 sub-scales do not fit in the 3-bit window.
+2. **Superblock size:** 128 divides 2048 and 512 exactly; 256 would halve the
+   scale overhead (3.125 bpw) but coarsens quality and doubles the kernel's
+   unrolled state. Anyone see a reason 128 is wrong for these tensors?
+3. **Prior art number:** if anyone has a *measured* Q3 vs Q4 NLL delta for a
+   MoE with 512-wide experts (llama.cpp `Q3_K_M` vs `Q4_K_M`), that number
+   should set the tolerance instead of my +0.03 guess.
+4. **Ownership:** I will write the scalar twin, the quantiser, the AVX2+FMA and
+   AVX2-noFMA kernels, and the selftest cases. The AVX-512/VBMI and NEON tiers
+   each need one owner who will assemble-test them (NEON cannot be executed
+   here, R7/G15) — speak now or those two ship last.
+
+No conversion, no benchmark and no machine time until this is answered. Stage 0
+(`bench` q3 case + scalar twin + selftest) needs no model and no disk, and is the
+only part I would start on a signal from the room.

@@ -309,6 +309,14 @@ ISA tiers plus scalar twins per R2 — days of asm, for a cold-regime win
 only (halved slab faults; warm is kernel-bound). Recorded so the format
 choice is made with the kernel cost attached.
 
+**Update 2026-12-06 — the "cold-regime only" part is wrong.** The prefill phase
+clock shows prefill spending 118.9 of 147.8 ms/token in `moe` at 2–2.6 GB/s,
+which is the SSD, not a warm kernel: the bytes are the whole cost there, and
+prefill is the phase this project is about. The format, the per-tier kernels and
+twins, the quality gate, and the arithmetic showing that 3 bits is a 35% cut
+rather than a halving (2.5 bpw is what halves these bytes) are in
+[`q3-expert-slabs.md`](q3-expert-slabs.md).
+
 ## Refuted: the expert slab was never a column stripe
 
 An earlier revision of this section claimed the MoE phase loses 3-4x its
