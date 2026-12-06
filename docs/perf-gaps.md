@@ -390,9 +390,58 @@ What it settles:
   `prefetch_experts` overlap is credited. C (no overlap, no hits) is 102 ms.
 - **The ceiling, if every routed slab were resident:** B x 40 = 18.4 ms/token,
   so `moe` 61 -> ~18 ms would take a 183 ms token to ~140 ms, about **+30%**
-  decode. That is the largest single number left on the table and it needs no
-  kernel: it needs hit rate (arena size) and overlap (prefetch, `O_DIRECT`).
+  decode. That was the largest single number left on the table; the next
+  section measures the hit-rate half of it away and finds the ceiling is not
+  reachable by arena sizing on this box.
 
 Run it: `qw4-expertwalk <container.qw4> --experts 8 --reps 9` under the bench
 lock (add `--experts 32` for the past-L3 case); `qw4-expertwalk <c> --dry-run`
 resolves the geometry without reading a byte of weights.
+
+## Measured: the arena cannot buy that hit rate (cache on/off, warm plateau)
+
+The ceiling above assumed the routed slabs could be *held*. They can be stored:
+one token routes to 8 experts x 3 matrices in each of 40 layers, 320 slabs of
+1.875 MiB, 600 MB - so `--expert-cache 600` is exactly that size, and it reports
+`8 of 256 experts per layer (600 MB)`. Sizing the arena to it is also the flaw:
+the next token routes somewhere else, so the arena spends its memory holding the
+previous token's set.
+
+hc-q8 container, France prompt, 16 tokens, ctx 128, 12 threads, `--temp 0`,
+`QW4_PHASE=1`, under `tools/benchlock.sh` with `qw4` at zero and 9.2 GiB free
+(the first rep of any window pays a cold page cache and is excluded):
+
+| config | decode tok/s | moe ms/token | slab hit rate | read per 16 tokens |
+|---|---:|---:|---:|---:|
+| cache off, warm | 9.46, 9.48, 9.52 | 51.1, 51.3, 50.8 | - | page cache |
+| 600 MB, 8 experts/layer | 7.15, 6.92, 5.88 | 81.7, 85.5, 102.0 | 26.9% | 10.32 GB |
+| 4800 MB, 64 experts/layer | 4.48, 5.13 | 149.9, 125.5 | 63.0% | 4.30 GB |
+
+Hit rate against size, counted (so contention cannot touch it; identical across
+runs to 0.1 point): 8/layer 25.6-26.9%, 24/layer 54.4%, 64/layer 60.1-63.0%.
+
+What it settles:
+
+- **A token's routed set is not reuse.** 26.9% hit rate, so 73% of the traffic
+  is still a miss and the arena adds a pread and a copy per slab on top. The
+  size the ceiling assumed is the wrong size by construction, not by tuning.
+- **Hit rate saturates near 60%.** 8x the memory (600 -> 4800 MB) buys +36
+  points and then stops, because 256 experts x 40 layers is 186 GB of slabs and
+  a 4.8 GB arena holds 64 of 256 per layer - a quarter of the box's RAM spent
+  on a quarter of the set.
+- **Both sizes lose, and the bigger one loses more:** -27% decode at 600 MB,
+  -53% at 4800 MB, against 9.48 tok/s warm with the cache off. Lower bytes read
+  and slower at the same time is the mechanism, not a contradiction: the arena
+  takes RAM the page cache was using, and its misses become real disk reads
+  where the OS had been serving the same 1.875 MiB slabs at 9.4 GB/s.
+- **The +30% ceiling is withdrawn for this box.** It needed hit rate, hit rate
+  is not tunable here, and the earlier cold-regime measurement in "Why the
+  expert cache stays off by default" (2.93-3.04 against 3.81-3.98 tok/s) is the
+  same effect in the other regime. Shrinking the slab (q3, 1.22 MB) does not
+  raise the hit rate either - the same 256 experts per layer are still routed -
+  it shrinks bytes moved, which is the lever `docs/q3-expert-slabs.md` takes.
+
+A six-rep set taken earlier was void and is not quoted: another agent's `qw4`
+was in flight (load 71, 0.45 GiB free) and identical flags gave 3.13/5.69/4.52
+tok/s. The table above is the quiet-box rerun, and the hit rates were the same
+in both windows, which is what counted instrumentation is for.
