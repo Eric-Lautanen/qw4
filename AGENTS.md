@@ -73,14 +73,15 @@ Current measured state, so nobody has to guess:
 
 | | lines | share |
 |---|---|---|
-| assembly (`kernels_x86_64.S` 794 + `kernels_x86_fallback.S` 957 + `kernels_aarch64.S` 610) | 2361 | 14.5% |
-| C in `src/` (`*.c` incl. the `kernels_scalar.c` twin + `qw4.h`) | 10560 | 64.8% |
-| C tooling (`tools/*.c`) | 3366 | 20.7% |
+| assembly (`kernels_x86_64.S` 776 + `kernels_x86_fallback.S` 954 + `kernels_aarch64.S` 617) | 2347 | 12.0% |
+| C in `src/` (`*.c` incl. the `kernels_scalar.c` twin + `qw4.h`) | 10701 | 54.6% |
+| C tooling (`tools/*.c`) | 6174 | 31.5% |
+| build scripts (`build.sh` + `Makefile`) | 363 | 1.9% |
 
-Measured with `wc -l` on the tree at 16,287 lines total (2026-12-06); within
-`src/` alone, assembly is 2361 of 12,921 lines, 18.3%. So: **the math is 100%
-assembly; the program is 16% assembly by line count** — the fallback rung alone
-is 957 lines, because four ISA tiers each have to be spelled out.
+Measured with `wc -l` on the tree at 19,585 lines total (2026-12-06); within
+`src/` alone, assembly is 2347 of 13,048 lines, 18.0%. So: **the math is 100%
+assembly; the program is 12% assembly by line count** — the fallback rung alone
+is 954 lines, because four ISA tiers each have to be spelled out.
 Do not describe it as "assembly-only" — that is false today. The README states
 the measured split in its summary table; keep it that way.
 
@@ -419,7 +420,7 @@ Found by reading the tree and running it, not by guessing. Status as of
 | G4 | `dispatch.c` | no SSE2 tier. SSE2 is guaranteed on x86-64, so this tier alone removes the scalar cliff for every x86-64 machine. | **fixed** — `sse2` tier wired; `selftest` exercises all five rungs against the scalar oracle |
 | G5 | `hw.c` | `hw_disk_mbps` timed a read of the *model file* and reported the file's size as disk speed (74 MB/s on a 753 KB fixture), feeding `plan.c`'s residency decision. | **fixed** — returns "unknown" when the file is smaller than the probe window |
 | G6 | `plan.c` | two no-op tuning branches (`threads = threads`, `mmap_weights = 1` when already 1). | **fixed** |
-| G7 | `dispatch.c` | AVX-512 kernels existed but were never auto-selected. **Resolved by measurement, not by a switch**: dispatch times AVX-512 against AVX2+FMA interleaved over a 32 MB stream past L3 and keeps AVX-512 only if it wins by >5%. On this Zen 4 part it wins ~20% at 8 threads, because the q4 kernel is load-bound and 512-bit halves the memory ops. | **fixed** |
+| G7 | `dispatch.c` | AVX-512 kernels existed but were never auto-selected. **Resolved by measurement, not by a switch**: `pick_by_measurement` times AVX-512 against AVX2+FMA interleaved (order flips each round, 4 rounds × q4/q8) over a 32–128 MB buffer past L3 and keeps AVX-512 only if it wins by >5%. The timing loop runs on the calling thread, so it picks for the single-thread regime; the README's "wash at 8, slower at 1" applies — `bench --avx512 --threads N` is the check at the real thread count. | **fixed** |
 | G8 | `build.sh` | a missing `tools/convert.c` was skipped silently, so it looked like a successful build. | **fixed** |
 | G9 | `src/` | No FTZ/DAZ, no huge pages, no affinity, no `O_DIRECT`. See R5. | open |
 | G10 | repo | No git repository — nothing can be reverted. | **fixed** — 31 commits on `main`, pushed to `origin` |

@@ -11,7 +11,7 @@ needs, and degrades by measured ISA tier from AVX-512 down to scalar C.
 | Container | **33.0 GiB** `.qw4` (hc-q8) from a 33.5 GiB GGUF; 962 tensors |
 | Decode | **8.2 tok/s** at 1.8K context (steady state, 12 threads); 1.0–2.0 on real tasks at ctx 512 with the mapping evicted |
 | Prefill | 512 tokens in **46.9 s** (10.9 tok/s) on the same container |
-| Source | 16,287 lines, 14.5% of them assembly (`wc -l`); every weight×activation operation is assembly |
+| Source | 19,585 lines, 12.0% of them assembly (`wc -l`); every weight×activation operation is assembly |
 | Verified | every ISA tier checked against a scalar oracle; output byte-identical at 1–8 threads |
 
 Every number below is from **Ryzen 7 8840HS** (Zen 4, 8C/16T, 16 MB L3),
@@ -23,6 +23,10 @@ Sizes and rates are **GiB** (2^30), the units `qw4 inspect` prints, except the
 drive figure, which is quoted in GB/s as it was measured. Context 128 appears
 nowhere in this file: it is a cache-resident regression check and lives in
 `docs/experiments.md`.
+
+Container format is fixed from commit `8fe1122`: the merge table is now a
+self-delimiting pair record, so a `.qw4` built before it will not tokenize
+correctly. Rebuild containers; do not A/B against an old one.
 
 ## Build and run
 
@@ -199,7 +203,8 @@ any variant.
 ### Kernels
 
 `./build/qw4 bench --threads N` — a 5120×2048 matvec, L3-resident, so it measures
-the compute path, not the streaming that dominates inference:
+the compute path, not the streaming that dominates inference (`--large` streams a
+working set past L3, which is the regime real decode runs in):
 
 | dtype | 1 thread | 8 threads |
 |---|---:|---:|
@@ -305,6 +310,8 @@ tools/        safetensors2qw4 (the converter), qw4tok (tokenizer blobs), gguf2qw
               (the GGUF path, reference only), mkfixture, ppcheck (NLL gate),
               benchrun (plateau runner), expertwalk (MoE residency probe),
               directread (uncached drive rate), benchlock.sh (one bencher at a time)
+              qw4tok <hfdir> build/buffy-tok/vocab.bin build/buffy-tok/merges.bin
+              regenerates the tokenizer blobs from the HF mirror
 docs/         experiments.md — everything tried, with its number and verdict
               perf-gaps.md — what the fastest CPU engines do that we do not
               perf-roofline.md — measured ceilings and the hypotheses they killed

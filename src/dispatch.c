@@ -31,6 +31,9 @@ qw4_kernels g_kern;
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
 #define QW4_X86_HOST 1
 #include <cpuid.h>
+#if defined(__GNUC__) || defined(__clang__)
+#include <xmmintrin.h>
+#endif
 #endif
 
 #if defined(QW4_HAVE_ASM_X86) && defined(QW4_X86_HOST)
@@ -320,6 +323,13 @@ static int pick_by_measurement(void)
 void qw4_kernels_init(void)
 {
     int tier = T_SCALAR;
+
+#if defined(QW4_X86_HOST) && (defined(__GNUC__) || defined(__clang__))
+    /* FTZ (bit 15) + DAZ (bit 6): the residual path accumulates f32 values that
+     * can underflow to denormals, and every one of those costs a microcode trap
+     * on this class of core. Set once here, before any kernel runs. */
+    _mm_setcsr(_mm_getcsr() | 0x8040);
+#endif
 
     g_kern.dot_f32   = qw4_dot_f32_scalar;
     g_kern.dot_q8    = qw4_dot_q8_scalar;
