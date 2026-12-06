@@ -11,9 +11,10 @@ and degrades by measured ISA tier from AVX-512 down to scalar C.
 | Model | Qwen4-35B-A3B, 40 layers (30 Gated DeltaNet + 10 attention), 256 experts top-8 |
 | Weights | 34.5 GB `.qw4` from a 34 GB GGUF; 964 tensors — 34.7 GB without
 `--head-q4`, 47.1 GB with the reference conversion |
-| Throughput | **~8.2 tok/s** decode, 8 threads, hot page cache — 2.8 tok/s with the
-mapping evicted (blocked row partitioning + gate/up fusion; the previous
-strided, unfused assignment measured 5.5 warm and 1.5 cold on the same prompt) |
+| Throughput | **~8.7 tok/s** decode, 12 threads (planner default here), hot page
+cache — 2.8 tok/s with the mapping evicted (blocked row partitioning +
+gate/up fusion; the previous strided, unfused assignment at 8 threads
+measured 5.5 warm and 1.5 cold on the same prompt) |
 | Source | 12.9k lines, 14% of it assembly; `cc` is the whole build system |
 | Verified | every ISA tier checked against a scalar oracle; byte-identical output at 1…8 threads |
 
@@ -51,13 +52,17 @@ median of three passes. This run measured the **saturated** state: Windows had
 | thread scaling, 16 tokens, slim, ctx 128 | 1 | 2.61 |
 | | 2 | 4.15 |
 | | 4 | 6.90 |
-| | 8 | **8.15** |
+| | 8 | 8.15 |
+| | 12 | **8.68** |
 
 Warm runs (second of two consecutive, same prompt), blocked row partitioning
 and gate/up fusion (both now default; the strided, unfused assignment
-measured 5.50 tok/s at 8 threads in the same session). Scaling saturates
-after 4 threads — blocked streams reach the DRAM rate there. The gap
-between 8.15 and the saturated table above is not the engine changing —
+measured 5.50 tok/s at 8 threads in the same session). 16 threads lose to
+8 (7.4 tok/s). The planner defaults to physical×1.5 capped at logical —
+12 here — which interleaved runs confirm beats 8 by ~4.5% on decode and by
+15–40% on the streaming bench. Scaling saturates after 4 threads — blocked
+streams reach the DRAM rate there. The gap between 8.68 and the saturated
+table above is not the engine changing —
 it is 3.4 GB of weights per token against 15.6 GB of RAM. A machine that
 holds the hot set sees the upper row.
 

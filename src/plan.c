@@ -32,11 +32,18 @@ void qw4_plan_make(const qw4_hw *hw, const qw4_model *m, uint64_t file_bytes, qw
     memset(p, 0, sizeof(*p));
     if (!m) return;
 
-    /* --- threads: physical cores ---
-     * SMT siblings do not help a bandwidth-bound matvec and they halve the
-     * private cache per thread, so the default is one thread per physical core.
-     * A caller can still override with --threads. */
-    threads = hw->n_physical > 0 ? hw->n_physical : hw->n_logical;
+    /* --- threads: physical cores plus half the SMT siblings ---
+     * Measured on the 8840HS (8C/16T) with blocked row partitioning: 12
+     * threads beat 8 interleaved on warm decode (+4.5%), on the L3-resident
+     * bench q4 (+15-20%) and on streaming bench q4 (+20%), while all 16
+     * logical threads lose to 8 on decode (-11%). The extra siblings add
+     * memory-level parallelism the blocked streams can use; the rest is
+     * oversubscription. physical*3/2 capped at logical gives 12 here and
+     * exactly physical on a machine without SMT. A caller can still
+     * override with --threads. */
+    threads = hw->n_physical > 0 ? hw->n_physical + hw->n_physical / 2
+                                 : hw->n_logical;
+    if (hw->n_logical > 0 && threads > hw->n_logical) threads = hw->n_logical;
     threads = clampi(threads, 1, 64);
     if (hw->ram_total_mb < 4096) threads = clampi(threads, 1, 4);
     p->threads = threads;
