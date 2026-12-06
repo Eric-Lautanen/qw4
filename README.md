@@ -116,7 +116,7 @@ tokens shares them: route the chunk first, then run the MoE expert by expert.
 
 ```
 prefill: 512 tokens in 46.9 s (10.9 tok/s)
-moe: 55.8 ms/token, 82.5 distinct experts/layer, 96.9 MB/token, 1.69 GiB/s
+moe: 55.8 ms/token, 82.5 distinct experts/layer, 96.9 MiB/token, 1.69 GiB/s
 ```
 
 The drive reads that span at **1.65 GB/s (1.54 GiB/s)** unbuffered with one
@@ -139,7 +139,7 @@ a token because hot experts repeat, at worse device efficiency.
 | `--prefill-batch` | 32 | 64 | 96 | 128 |
 |---|---:|---:|---:|---:|
 | prefill 512 tokens | 51.7 s | **46.9 s** | 47.7 s | 57.0 s |
-| MB/token | 142.3 | 96.9 | 79.3 | 63.4 |
+| MiB/token | 142.3 | 96.9 | 79.3 | 63.4 |
 | `moe` GiB/s | 2.12 | 1.69 | 1.36 | 0.86 |
 
 64 is the knee and the default. (2.12 above the device rate at chunk 32 is the

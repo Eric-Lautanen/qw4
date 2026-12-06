@@ -312,7 +312,7 @@ choice is made with the kernel cost attached.
 
 **Update 2026-12-06 — the "cold-regime only" part is wrong.** The prefill phase
 clock shows prefill spending 80% of its time in `moe`, and with the byte count
-instrumented (82.5 distinct experts a layer per chunk, 96.9 MB/token — not the
+instrumented (82.5 distinct experts a layer per chunk, 96.9 MiB/token — not the
 272 MB a uniform-routing guess gives) that phase runs at **1.26–1.62 GiB/s
 against a 1.54 GiB/s (1.65 GB/s) unbuffered device**. It is at the drive, so the bytes are
 the whole cost there and the read path has nothing left to give. The format, the per-tier kernels and
@@ -415,7 +415,7 @@ byte-verified: 603 MiB at K=8 reads **0.83 GB/s** at 8 threads and 0.81 at 32;
 4.8 GiB at K=64 reads 0.83 and 0.86. A routed set costs about half the
 contiguous sweep, and queue depth does not recover it. Prefill's own instrument
 agrees on the magnitude and beats that naive pattern: "moe reads: 39.4
-experts/layer/chunk, 49.3 MB/token, 1.44 GiB/s" on a 660-token prompt (1.62 on an
+experts/layer/chunk, 49.3 MiB/token, 1.44 GiB/s" on a 660-token prompt (1.62 on an
 identical second run), ~1.8x what a cold scattered read achieves and at the
 contiguous rate - which is `prefetch_many` earning its keep. Neither pattern
 reaches the 2-2.6 GB/s this tree used to quote for prefill: that came from

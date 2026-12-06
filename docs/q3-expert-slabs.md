@@ -21,15 +21,15 @@ prefill: 512 tokens in 79945.8 ms (156 ms/token)
 `moe` is 119 of 148 ms/token — and the byte count behind that was an estimate
 until it was instrumented. It is not the 272 MB/token a uniform-routing guess
 gives: 64 tokens per chunk route to **82.5 distinct experts per layer** (96.9
-MB/token, ~6.5 GB per chunk), because the router repeats hot experts across the
+MiB/token, ~6.5 GB per chunk), because the router repeats hot experts across the
 chunk. Against those real bytes the phase runs at **1.26–1.62 GiB/s**, and the
 drive's own unbuffered rate, measured on the engine's own span, is **1.65 GB/s
 = 1.54 GiB/s** with one request per thread, **1.48–1.52 GB/s** chunked at the
 1 MiB the engine uses.
 
-One qualifier on that byte count, measured later: 96.9 MB/token is a **chunk-size**
+One qualifier on that byte count, measured later: 96.9 MiB/token is a **chunk-size**
 property as much as a model property. At 128 tokens per chunk it falls to 63.4
-MB/token (108.0 distinct experts a layer) — but device efficiency falls with it,
+MiB/token (108.0 distinct experts a layer) — but device efficiency falls with it,
 1.69 → 0.86 GiB/s, and the prefill gets *slower*: 46.9 s at 64 against 57.0 s at
 128 (32: 51.7 s, 96: 47.7 s). The slabs stay hot across a bigger chunk's tokens
 while the reads that fill it get less sequential. Everything below is computed at
@@ -72,7 +72,7 @@ Three measurements, all on 512-token prefills of the hc-q8 container:
 
 - union-wide batched prefetch, same binary, order A,B,B,A: wall **63.9 → 50.5 s**,
   `moe` **89.8 → 63.2 ms/token**, i.e. 1.08 → 1.53 GiB/s;
-- the instrumented byte count: 82.5 experts/layer/chunk, **96.9 MB/token**;
+- the instrumented byte count: 82.5 experts/layer/chunk, **96.9 MiB/token**;
 - the drive unbuffered on the engine's own span: **1.65 GB/s = 1.54 GiB/s** with
   one request per thread (1.62 / 1.59 / 1.54 at 8 / 16 / 32), **1.48–1.52 GB/s**
   chunked at 1 MiB, 1.04–1.11 GB/s on a lone 1.88 MiB slab, with the buffered
@@ -91,7 +91,7 @@ drive in both states. O_DIRECT would trade a page-cached path for the same
 arena was measured as a net loss twice (−27% decode at 600 MB, −53% at 4800 MB).
 **So the read path is closed as a lever.**
 
-What that does to the format: `moe` is now 58.7 ms/token warm on 96.9 MB/token, so
+What that does to the format: `moe` is now 58.7 ms/token warm on 96.9 MiB/token, so
 a −35% byte cut lands the phase at ~38 ms and a 512-token prefill at **~33 s
 against 47.9 s** — which makes the format the largest single lever left in
 prefill, precisely because the phase is device-bound and bytes are the only thing

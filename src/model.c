@@ -138,7 +138,7 @@ static void pf_report(const qw4_state *s)
         double gb = s->pf_union_bytes / 1073741824.0;
         double sec = s->pf_ms[PF_MOE] / 1000.0;
         fprintf(stdout,
-                "  moe reads: %.1f experts/layer/chunk, %.1f MB/token, "
+                "  moe reads: %.1f experts/layer/chunk, %.1f MiB/token, "
                 "%.2f GiB/s over the moe phase\n",
                 (double)s->pf_union / (double)s->pf_layers,
                 s->pf_union_bytes / (1048576.0 * n), sec > 0.0 ? gb / sec : 0.0);
