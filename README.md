@@ -120,14 +120,14 @@ monotonically — the point is that both are well under the short-context rate, 
 which is faster. So "usable context" today is about 1–2K tokens: 4K is a coffee
 break plus half speed.
 
-**Chunk size is not the lever.** `--prefill-batch` 64 / 128 / 256 measure 7.7 /
-8.1 / 7.4 tok/s on a 486-token prompt — flat. A chunk does re-read the expert
-union, but 256 experts is ~490 MB and eight chunks is ~4 GB against a 63 s
-prefill; the bulk is per-token traffic. After the stage 1–3 batching, ~0.4 GB per
-token remains (shared expert 199 MB, GDN `out`/`a`/`b`/`conv` 165 MB, router), so
-prefill costs 130 ms/token against decode's 122. The lever is a tiled GEMM over
-those projections ([`docs/perf-gaps.md`](docs/perf-gaps.md) §2), not a bigger
-chunk.
+**Chunk size is not the lever, and neither is a faster dequantiser.** The phase
+clock on a 512-token prefill splits 147.8 ms/token as moe 118.9, proj 11.8, recur
+7.5, hc 5.3, out 4.3 — 80% in the experts, running at 2–2.6 GB/s, which is the
+SSD. So prefill is reading expert slabs per token, from disk; a tiled GEMM
+addresses 16% of the time and only the arithmetic inside it, which is why
+`--prefill-batch` 64 / 128 / 256 measure 7.7 / 8.1 / 7.4 tok/s on a 486-token
+prompt — flat. The lever is bytes per expert: the 2-bit/3-bit slab work in
+[`docs/perf-gaps.md`](docs/perf-gaps.md), not the chunk size and not the kernel.
 
 Attention is the only phase that grows with context: 39.9 ms at 5 tokens, 54.9 at
 504, 60.4 at 1009 — about +0.011 ms per context token in the phase clock, though
