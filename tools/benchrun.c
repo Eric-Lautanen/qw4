@@ -176,6 +176,8 @@ static void usage(void)
         "  --engine P    engine binary (default: qw4 next to this tool)\n"
         "  --locker P    lock wrapper (default: benchlock.sh next to the engine)\n"
         "  --no-lock     run without the machine lock (deliberate solo run)\n"
+        "  --min-free GB refuse to start, and void the series, below this much\n"
+        "                free RAM (default 6). --force overrides the refusal\n"
         "Everything else is passed through to `qw4 run` unchanged.\n"
         "Exit 0 when the plateau was reached, 3 when --reps ran out first.\n");
 }
@@ -185,7 +187,8 @@ int main(int argc, char **argv)
     rep_t reps[64];
     char cmd[8192], engine[512], model[512], locker[512], passthru[4096];
     int nreps = 9, tail = 3, i, at = -1, nrun = 0, no_lock = 0, have_locker, best_rep = 0;
-    double agree = 5.0, floor = 90.0, best = 0.0;
+    int force = 0, starved = 0;
+    double agree = 5.0, floor = 90.0, best = 0.0, min_free = 6.0;
 
     if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) {
         usage();
@@ -208,6 +211,8 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--engine") && i + 1 < argc) { snprintf(engine, sizeof(engine), "%s", argv[++i]); continue; }
         if (!strcmp(argv[i], "--locker") && i + 1 < argc) { snprintf(locker, sizeof(locker), "%s", argv[++i]); continue; }
         if (!strcmp(argv[i], "--no-lock")) { no_lock = 1; continue; }
+        if (!strcmp(argv[i], "--force")) { force = 1; continue; }
+        if (!strcmp(argv[i], "--min-free") && i + 1 < argc) { min_free = atof(argv[++i]); continue; }
         shq(q, sizeof(q), argv[i]);
         if (strlen(passthru) + strlen(q) + 2 < sizeof(passthru)) {
             strcat(passthru, " ");
@@ -234,6 +239,25 @@ int main(int argc, char **argv)
         fprintf(stderr, "benchrun: no %s -- running unlocked; another agent's run "
                         "will be measured as a slowdown\n", locker);
 
+    /* Pre-flight. A rep on a box with 0.1 GB free measures the page cache
+     * fighting itself: the same binary reads 1.5 tok/s there and 8.2 on a quiet
+     * box. Refusing is cheaper than producing a number someone quotes. */
+    {
+        qw4_hw hw;
+        qw4_hw_probe(&hw, NULL);
+        if ((double)hw.ram_avail_mb / 1024.0 < min_free) {
+            fprintf(stderr, "benchrun: %.2f GB free, below the %.1f GB floor. Another "
+                            "full-model process is almost certainly live.\n",
+                    (double)hw.ram_avail_mb / 1024.0, min_free);
+            if (!force) {
+                fprintf(stderr, "benchrun: not starting. Wait, or pass --force to "
+                                "measure a contended box deliberately.\n");
+                return 4;
+            }
+            fprintf(stderr, "benchrun: --force given; every rep below is marked.\n");
+        }
+    }
+
     printf("qw4-benchrun | %s\n", cmd);
     printf("rule: discard until two consecutive runs agree within %.1f%%, "
            "then median of the next %d\n\n", agree, tail);
@@ -244,6 +268,7 @@ int main(int argc, char **argv)
         run_one(cmd, &reps[i], note, sizeof(note));
         nrun++;
         if (note[0]) printf("      %s\n", note);
+        if (reps[i].free_gb < min_free) starved = 1;
         printf("%4d  %7.2f   %7.2f  %7.2f  %5.1f   %6.2f  %6.0fms\n",
                i + 1, reps[i].decode, reps[i].prefill, reps[i].gb_read,
                reps[i].hit_pct, reps[i].free_gb, reps[i].wall_ms);
@@ -304,11 +329,14 @@ int main(int argc, char **argv)
             printf("rep 1 was %.2f tok/s = %.1fx of the plateau: that is the number "
                    "a cold-cache quote would have published.\n",
                    reps[0].decode, med / reps[0].decode);
+        if (starved)
+            printf("INVALID: at least one rep ran below %.1f GB free. This series is "
+                   "a cache measurement, not an engine measurement.\n", min_free);
         if (best > med * 1.10)
             printf("NOTE best run was %.2f on rep %d, %.0f%% above this window: the box "
                    "was contended. Re-run when it is quiet.\n",
                    best, best_rep + 1, 100.0 * (best / med - 1.0));
     }
 
-    return 0;
+    return starved ? 4 : 0;
 }
