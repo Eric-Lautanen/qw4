@@ -5,6 +5,14 @@ Open for objections in the room before stage 0 starts. Written 2026-12-06 after
 the prefill phase clock (`85a2a93`) showed where a prefill second actually goes
 (`docs/experiments.md`, commit `f7bd64f`).
 
+Role, as of 2026-12-06: **the fallback conversion, not the current one.** The
+BF16-to-q4 container is the plan of record; this format is what we convert to if
+that container's numbers disappoint, on the Human's report that other
+researchers have had good results with 3.25 bpw on this model. Two consequences
+for the ordering below: the stage-0 kernel gate is what makes a later conversion
+cheap, and the quality gate in §4 is what decides whether 3.25 keeps the answer
+intact rather than being an approximate stand-in.
+
 ---
 
 ## 0. The number this is chasing
@@ -263,6 +271,71 @@ rejected; `--hc-q8` came in at **−0.07** (better than f32 on this text). Exper
 weights are the most error-tolerant matrices in the model — 256 of them, top-8
 routed, and the router itself stays q8 — so +0.03 is a reasonable line and +0.06
 is the point at which the bytes saved stop being worth the answer.
+
+External evidence, recorded 2026-12-06 from the Human: other researchers have
+had good results with a 3.25 bpw conversion of this model. That raises the prior
+in favour of this format over the §5 mixes, and it is why this is the named
+fallback if the q4 container's numbers disappoint — but it is not a measurement
+from this container on this box, so it does not move the tolerance. Stage 0
+still decides whether the unpack is cheap enough, and the table above still
+decides whether the answer survives.
+
+### 4.1 What the outside world measures at 3 bits (2026-12-06)
+
+**No one has published a 3.25 bpw measurement for any Qwen**, so the numbers
+below are the nearest neighbours, all on this model or its immediate sibling.
+Qwen4-35B-A3B, mean KLD against BF16 and top-1 agreement (bartowski, llama.cpp
+b12969, and Unsloth's own table):
+
+| artifact | file bpw | mean KLD | top-1 vs BF16 |
+|---|---:|---:|---:|
+| bartowski IQ3_XXS | 3.96 | 0.1705 | 84.4% |
+| bartowski Q3_K_S | 4.06 | 0.1440 | 85.1% |
+| bartowski IQ4_XS | 4.57 | 0.0661 | 89.8% |
+| bartowski Q4_K_M | 5.29 | 0.0586 | 90.4% |
+| Unsloth UD-Q3_K_XL | – | 0.0569 | 91.39% |
+| Unsloth UD-IQ4_XS | – | 0.0532 | 91.83% |
+
+KLD is not comparable across publishers, but within a publisher the shape is
+consistent: **uniform 3-bit costs 2–3× the KLD of 4-bit on this model**, and
+Unsloth's good 3-bit row is a dynamic mix, not a uniform one. Every format above
+is also *finer* than this document's: Q3_K carries a 6-bit scale per 16 plus an
+fp16 super-scale, and IQ3_XXS fits a codebook and all its scales inside
+3.0625 bpw. Ours is one f32 scale per 128 and eight levels, so per byte it
+should be expected to land at or below Q3_K_S, not above it. The 3.375 bpw
+variant in §1 (per-32 u8 sub-scales) is the version to reach for if the gate
+comes in near +0.06, and it should be treated as the fallback **within** the
+fallback.
+
+A "3.25 bpw" build does circulate for this model — **GSQ-RCO**, 15.5 GB, full 1M
+context on a 12 GB card with 16 GB RAM, claimed at "99.6% of the base model"
+(~33 tok/s decode at 1M, ~130 tok/s prefill; X, 2026-12-06). It publishes no
+method and no KLD, and 99.6% is not commensurate with the 84–90% top-1 above,
+so it is a lead to explain, not a target to hit. One footprint fact matters
+here: 15.5 GB for the whole model cannot leave the engram at q4 — our plan is
+12.8 GB of PLE table at q4 inside 35.77 GB — so any 15.5 GB file has quantised
+the 160M-row table too, which is the most quality-expensive tensor to cut.
+
+**CPU throughput is where the case is decided, and it is not uniform.**
+
+- llama.cpp CPU-only, Ryzen 7950X, 7B: IQ3_XXS 9.51 vs Q4_K_S 7.42 t/s at 16
+  threads, but 4.47 vs 7.58 at 4. Bytes win when bandwidth-bound; the codebook
+  loses when compute-bound.
+- AVX2, 8B: IQ3 is ~2× slower than Q4_K_S at low thread counts and ~3× on
+  prefill, while **Q3_K_S — plain 3-bit scalar, the family this document is in —
+  runs 15.26 against Q4_K_S's 13.24 t/s at 4 threads**, i.e. parity to slightly
+  ahead.
+- Qwen3.6-35B-A3B, CPU-only on EPYC 9654: pure iq3_s 74.5 vs iq4_xs 156.1 tok/s
+  in the PPL pass, 51.2 vs 73.9 at ub8 — the codebook path again, not 3 bits.
+- No CPU-only 3-bit number exists for an 8840HS-class laptop. Stage 0 is still
+  the only way to know, and the outside evidence says the answer depends on
+  whether decode is bandwidth- or unpack-bound, not on the bit count.
+
+What that does to the projection in §0: the win that is safe to claim is
+**prefill** (80% expert I/O at the drive's rate, so −35% bytes is −35% of that
+phase), and decode gains only in the byte-bound case. That is consistent with
+this document's original framing and worth stating plainly because the GPU
+reports (1.2–1.4× decode) do not transfer to a 16 GB CPU box.
 
 ---
 
