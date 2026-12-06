@@ -299,3 +299,42 @@ unpack (llama's IQ2/IQ3 kernels are the existence proof) across all four
 ISA tiers plus scalar twins per R2 — days of asm, for a cold-regime win
 only (halved slab faults; warm is kernel-bound). Recorded so the format
 choice is made with the kernel cost attached.
+
+## Unmeasured but arithmetic-clear: the expert slab is a column stripe
+
+`qw4 inspect` on the slim / `--hc-q8` container:
+
+```
+blk.N.moe.exp.gate  dt=2 [2048 x 131072]  160 MB
+blk.N.moe.exp.up    dt=2 [2048 x 131072]  160 MB
+blk.N.moe.exp.down  dt=2 [512  x 524288]  160 MB
+```
+
+131072 is 256 experts x ff 512, and `qw4_matvec_multi(..., col, col + ff)`
+selects expert *e* as columns `[e*512, (e+1)*512)`. So one expert's gate slab is
+2048 rows of 512 q4 values — 288 bytes — with a row stride of 73,728 bytes. The
+same holds for `up`; `down` is 512 rows of 2048 columns on the same 72 KB
+stride.
+
+A token therefore walks 40 layers x 8 experts x 3 matrices ~ 960 such slabs.
+Each moves the right number of bytes (640 KB) but as 2048 (or 512) separate
+288-byte touches on a 72 KB stride, which no hardware prefetcher follows. That
+is consistent with the phase clock: `moe` 61 ms/token at 12.5 GB/s while `bench`
+measures 34 GB/s on the same q4 kernel with a contiguous matrix, and it is also
+why prefetching expert pages cost more than it saved — the helper walks one page
+per 288 bytes.
+
+**Test that would confirm it, with no conversion:** a read-only probe that reads
+one expert's slab both ways from a warm page cache — the kernel's strided walk,
+and the same bytes as one contiguous 640 KB run — and compares bytes/second. If
+the strided form loses badly, the layout is the cost and the kernel is not.
+
+**Fix if it confirms:** store the experts expert-major, `[256][rows][ff]`, so a
+slab is contiguous. That is a converter layout plus a loader descriptor change:
+no arithmetic, no quality change, no new kernel. It also makes the rejected
+rolling prefetch viable again, because an expert becomes one range instead of
+4608 pages.
+
+**Expected size, if a slab then reaches the bench rate:** moe 61 -> ~22 ms of a
+183 ms token, about +21% decode. That is the same order as the hc-q8 win, for a
+layout change rather than a kernel project.
