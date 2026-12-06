@@ -139,7 +139,7 @@ CORE_NO_MAIN=""
 for f in $CORE; do CORE_NO_MAIN="$CORE_NO_MAIN $BUILD/$(basename "$f" .c).o"; done
 CORE_NO_MAIN="$CORE_NO_MAIN $OPT_OBJS"
 
-for tool in mkfixture gguf2qw4 ppcheck; do
+for tool in mkfixture gguf2qw4 ppcheck benchrun; do
     if [ ! -f "tools/$tool.c" ]; then
         echo "  --  tools/$tool.c not present: skipping qw4-$tool"
         continue
@@ -149,5 +149,12 @@ for tool in mkfixture gguf2qw4 ppcheck; do
     echo "  LD  qw4-$tool"
     $CC $CFLAGS -o "$BUILD/qw4-$tool" "$BUILD/tool_$tool.o" $CORE_NO_MAIN $ASM_OBJ $LIBS
 done
+
+# The bench lock is a script, not a binary, but it has to live next to the
+# engine for qw4-benchrun to find it by default.
+if [ -f tools/benchlock.sh ]; then
+    echo "  CP  tools/benchlock.sh"
+    cp tools/benchlock.sh "$BUILD/benchlock.sh"
+fi
 
 echo "built into $BUILD/"

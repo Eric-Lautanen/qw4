@@ -66,16 +66,28 @@ per token against 15.6 GB of RAM. A machine that holds the hot set sees the uppe
 row.
 
 **How "warm" is measured matters more than any single digit in this file.** Nine
-consecutive identical runs (slim, France, 16 tokens, t12) measure 0.36, 0.69,
-2.53, 2.25, 3.21, 4.63, 8.13, 7.68, 7.69 tok/s: the page cache needs about six
-runs — two minutes of streaming — before the hot set stays resident. A "second of
-two consecutive runs" protocol therefore reports ~2.3 tok/s for an engine that
-plateaus at 8, and an A/B that compares run 2 of one build against run 2 of
-another measures cache warm-up, not the change. The protocol used here: discard
-runs until two consecutive runs agree within 5%, then report the median of the
-next three and say which run index it came from. The 12-thread row above (8.68)
-was taken in a quieter cache state than the verification run that produced this
-curve, whose plateau was 7.7–8.1; the spread is the page cache, not the code.
+consecutive identical runs (slim, France, 16 tokens, t12) on a box whose cache
+had just been evicted measure 0.36, 0.69, 2.53, 2.25, 3.21, 4.63, 8.13, 7.68,
+7.69 tok/s — the cache needs about six runs, two minutes of streaming, before
+the hot set stays resident. On a quiet box the second run is already there:
+7.76, 8.06, 8.22, 8.20 back to back, plateau 8.20. A "second of two consecutive
+runs" protocol therefore reports anywhere from 2.3 to 8.2 tok/s for the same
+binary depending on what ran before it, and an A/B that compares run 2 of one
+build against run 2 of another measures cache warm-up, not the change. The
+protocol used here: discard runs until two consecutive runs agree within 5% and
+sit near the best run seen, then report the median of the next three and say
+which run index it came from. `qw4-benchrun` does this mechanically, holds the
+machine lock while it runs, and records free RAM per rep so a contended box is
+visible afterwards:
+
+```sh
+./build/qw4-benchrun build/qwen4-q4-slim.qw4 --prompt "The capital of France is" \
+    --tokens 16 --temp 0 --ctx 128 -t 12 --reps 9
+```
+
+The 12-thread row above (8.68) was taken in a quieter cache state than the
+verification run that produced the 9-run curve, whose plateau was 7.7–8.1; the
+spread is the page cache, not the code.
 
 Context size is not a throughput knob here: at ctx 28,672 the KV cache is
 1.26 GB, and warm it measured 5.16 tok/s against 5.29 at ctx 256 — the planner
