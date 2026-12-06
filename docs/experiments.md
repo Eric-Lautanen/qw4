@@ -43,6 +43,7 @@ Rules for this file:
 | single-accumulator latency | 1.03× | kernel is issue-bound on dequantisation, not latency-bound | [`perf-roofline`](perf-roofline.md) §5 |
 | GPU offload (780M) | 0.18 tok/s | structural, not a tuning problem | `60e75fc` |
 | expert cache by default | — | off deliberately; see the section for the reasoning | [`perf-gaps`](perf-gaps.md) |
+| expert arena sized to one token's routed set | warm decode 9.48 → 6.92–7.15 tok/s, moe 51.1 → 81.7 ms, 26.9% slab hits | the routed set turns over per token, so the arena holds the previous token's slabs; 8× the size (4800 MB) reaches 63% hits and costs −53% decode | `76205c6` |
 | `--hc-q4` container | +15% warm decode, +0.42 nats (+53% PPL) | quality cost too high to default; flagged trade only | `10b7f8d` |
 | `--prefill-batch` chunk sweep | 486-token prompt, 64/128/256 = 7.7 / 8.1 / 7.4 tok/s | flat. After the stage 1-3 batching the per-chunk groups are ~7 s of a 63 s prefill; the other 56 s is per-token traffic, which chunk size cannot touch | `b755149` |
 | MTP / speculative decode | verify B=4 ≈ 240 ms/token vs decode 122 | needs >9 acceptances per 4-token verify; dead until dense GEMM batching | `#228` `#365` |

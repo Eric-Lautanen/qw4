@@ -204,6 +204,19 @@ per token that is 563 ms/token, i.e. **1.8 tok/s**, and measured cold decode is
 0.85–1.8. The cold path is at 80–100% of what the drive can deliver. There is no
 headroom left in I/O.
 
+**Corrected 2026-12-06: that is a ceiling on this call path, not on the drive.**
+1.38 GB/s was measured through `PrefetchVirtualMemory` and page faults over a
+cold 512 MB region. The engine's own pread path moves the same 1.875 MiB expert
+slabs at 5.6–7.8 GB/s on the same file (a single expert fill of 1.97 MB takes
+0.273 ms; a 600 MB arena sustained 10.32 GB over 16 tokens at 81.7 ms of `moe`
+per token, `qw4-expertwalk` and the cache A/B in `perf-gaps.md`), and warm
+decode streams 480 MiB per token at ~9.4 GB/s. Those figures are page-cache
+assisted, so they bound the device from above rather than measuring it: the real
+rate is somewhere between 1.38 and 7.8 GB/s and only an `O_DIRECT` read can pin
+it down. What does not survive the correction is the conclusion — 1.38 GB/s is
+not what this drive delivers to the engine, so 1.8 tok/s is a fault-path
+ceiling, not a 4-bit ceiling.
+
 An earlier version of this probe reported a buffered read of 3.01 GB/s and I
 nearly wrote it up as a 4.3x win. It was wrong: the baseline read had already
 populated the same region, so the "cold" read was a cache hit. Recording it
@@ -212,8 +225,10 @@ only a measurement if the state it was taken in is the state you claim.
 
 ## 8. What that leaves for the cold path
 
-Cold decode cannot exceed ~1.8 tok/s with 4-bit experts on this drive, whatever
-the CPU does. Moving that number requires fewer bytes per token:
+Cold decode cannot exceed ~1.8 tok/s with 4-bit experts on this drive *through
+the fault path* (see the correction in §7 — the pread path reaches several times
+that, so treat this table as the fault-path family, not as the drive). Moving
+the number requires fewer bytes per token:
 
 | expert width | per-token expert bytes | cold ceiling |
 |---|---:|---:|

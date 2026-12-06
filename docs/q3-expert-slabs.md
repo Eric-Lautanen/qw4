@@ -115,7 +115,11 @@ in 6.5× slower per element, and the reason `IQ*` formats are VBMI-gated.
 align64(ff*u_row) + align64(d_rows*d_row)`. With q4 that is 1.875 MB; with this
 format 1.22 MB (−35%, exactly 3.25/5.0). `moe_cache.c` needs no new logic — it
 derives everything from `row_bytes()` — so an existing `--expert-cache` budget
-holds 1.54× more slabs for free. That is a side benefit, not the goal.
+holds 1.54× more slabs for free. That is a side benefit, not the goal, and it is
+not a route to residency: the arena's hit rate saturates near 60% even at 64 of
+256 experts per layer and it is a net loss against the page cache at every size
+tested (`perf-gaps.md`, measured 2026-12-06). Fewer bytes per token is the
+lever; holding more slabs is not.
 
 **What is deliberately not in the format:**
 - no per-32 sub-scales (they cost 1 bpw and the quality gate below decides
