@@ -369,7 +369,7 @@ FUNC(qw4_vec_scale_avx2, .-qw4_vec_scale_avx2)
     mov     edx, r10d
 #else
     mov     edx, esi
-    movss   xmm1, xmm0
+    vmovaps xmm1, xmm0
 #endif
     vbroadcastss ymm1, xmm1
     xor     eax, eax

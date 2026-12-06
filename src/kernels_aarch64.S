@@ -255,6 +255,13 @@ SYM(qw4_rmsnorm_neon):
     b.ne    .Lrnn_sum
 
 .Lrnn_sum_tail:
+    /* Reduce BEFORE the scalar tail: fmadd s1,... zeroes lanes 1-3 of
+     * v1, so reducing afterwards would discard the vector partial sums
+     * whenever a tail runs (any n >= 5 with n % 4 != 0). qw4_dot_f32_neon
+     * reduces first for the same reason. With no vector iterations v1 is
+     * already zero (fmov s1, wzr), so reducing here is a no-op then. */
+    faddp   v1.4s, v1.4s, v1.4s
+    faddp   s1, v1.2s
     and     w5, w3, #3
     cbz     w5, .Lrnn_have
 .Lrnn_tail:
@@ -264,8 +271,6 @@ SYM(qw4_rmsnorm_neon):
     b.ne    .Lrnn_tail
 
 .Lrnn_have:
-    faddp   v1.4s, v1.4s, v1.4s
-    faddp   s1, v1.2s
     scvtf   s2, w3
     fdiv    s1, s1, s2
     fadd    s1, s1, s0

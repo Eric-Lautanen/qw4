@@ -107,7 +107,10 @@ static void make_q4(uint8_t *blk, const float *src)
 static int check_tier(const char *isa)
 {
     static const int lens[] = { 32, 64, 256, 1024 };
-    static const int lens_odd[] = { 1, 3, 7, 17, 33, 100, 1024 };
+    /* Odd/tail lengths for the elementwise kernels. 5 and 6 matter: they
+     * are the smallest sizes where a vector loop ran AND a scalar tail
+     * remains, the class that hid the NEON rmsnorm reduction bug. */
+    static const int lens_odd[] = { 1, 2, 3, 5, 6, 7, 17, 33, 100, 1024 };
     const int nmax = 1024;
     float *a, *b, *w, *ref, *out;
     uint8_t *q8, *q4;
