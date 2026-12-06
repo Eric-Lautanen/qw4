@@ -510,11 +510,14 @@ static void gdn_head_worker(void *ctx, int head)
     }
 }
 
-static void gdn_forward(qw4_state *s, int l)
+/* GDN recurrence shared by the token path and batched prefill: conv, L2
+ * norm, delta rule and the z gate, over projections already in the state
+ * buffers (s->gqk/gv/ga/gb/gz, s->comb scratch). The out projection stays
+ * with callers -- decode runs it in gdn_forward, prefill batches it. */
+static void gdn_recur(qw4_state *s, int l)
 {
-    const qw4_model *m = s->m;
-    const qw4_config *c = &m->cfg;
-    const qw4_layer *L = &m->layers[l];
+    const qw4_config *c = &s->m->cfg;
+    const qw4_layer *L = &s->m->layers[l];
     gdn_cache *gc = &s->gdn[l];
     int dk = c->gdn_head_dim;
     int qk_dim = 2 * c->n_gdn_qk_heads * dk;
@@ -522,11 +525,6 @@ static void gdn_forward(qw4_state *s, int l)
     int ch = qk_dim + v_dim;
     int clen = c->gdn_conv;
     int h, i, t;
-
-    qw4_matvec(s->gqk, &L->qk, s->xn);
-    qw4_matvec(s->gv, &L->v, s->xn);
-    qw4_matvec(s->ga, &L->a, s->xn);
-    qw4_matvec(s->gb, &L->b, s->xn);
 
     memcpy(s->comb, s->gqk, (size_t)qk_dim * 4);
     memcpy(s->comb + qk_dim, s->gv, (size_t)v_dim * 4);
@@ -586,7 +584,6 @@ static void gdn_forward(qw4_state *s, int l)
          * head can be skipped or done twice whatever the thread count */
     }
 
-    qw4_matvec(s->gz, &L->z, s->xn);
     if (L->gdn_norm) {
         /* qwen4exp: per-head rms norm, then a SIGMOID output gate. Qwen3.5 used
          * silu here; using it on this model is a different function, not a
@@ -605,6 +602,20 @@ static void gdn_forward(qw4_state *s, int l)
     } else {
         for (i = 0; i < v_dim; i++) s->gout[i] *= silu(s->gz[i]);
     }
+}
+
+static void gdn_forward(qw4_state *s, int l)
+{
+    const qw4_layer *L = &s->m->layers[l];
+
+    qw4_matvec(s->gqk, &L->qk, s->xn);
+    qw4_matvec(s->gv, &L->v, s->xn);
+    qw4_matvec(s->ga, &L->a, s->xn);
+    qw4_matvec(s->gb, &L->b, s->xn);
+    /* z depends only on xn, so it joins the projection group (prefill
+     * batches all five); the recurrence does not modify xn. */
+    qw4_matvec(s->gz, &L->z, s->xn);
+    gdn_recur(s, l);
     qw4_matvec(s->proj, &L->out, s->gout);
 }
 
@@ -1410,7 +1421,9 @@ typedef struct {
     float *ggb, *gub, *gob;  /* gate / up / down results */
     float *sdm;              /* shared-expert down result */
     float *hxn, *hlo, *hgate; /* batched hc_mix workspace, one row per token */
+    float *w_gqk, *w_gv, *w_ga, *w_gb, *w_gz, *w_gout, *w_proj; /* batched GDN */
     int b, hc, ne, ff, k, nex, rank;   /* nex = experts, ne = n_embd: not the same thing */
+    int qk_dim, v_dim, gab_rows;
 } pref_sc;
 
 static void bind_slot(qw4_state *s, float *slot, int hc, int ne)
@@ -1460,6 +1473,28 @@ static void hc_mix_batch(qw4_state *s, pref_sc *q, const qw4_hc *h)
                 mixed[j] += xnh[(size_t)st * ne + j] * sigmoid(gate[(size_t)st * ne + j]);
         for (j = 0; j < ne; j++) mixed[j] *= inv;
     }
+}
+
+/* Batched GDN projections for prefill: qk/v/a/b/z are pure functions of
+ * each token's xn, so they take the same one-row-pass-per-chunk shape as
+ * the MoE. The recurrence (conv history, delta state) stays per token in
+ * order -- gdn_recur over rebound per-token buffers. */
+static void gdn_project_batch(qw4_state *s, pref_sc *q, const qw4_layer *L)
+{
+    const float *xbase = q->slots + (size_t)q->hc * q->ne;
+    int b = q->b;
+    (void)s;
+    qw4_matvec_multi(q->w_gqk, (size_t)q->qk_dim, &L->qk, xbase, q->per, b, 0, L->qk.rows);
+    qw4_matvec_multi(q->w_gv, (size_t)q->v_dim, &L->v, xbase, q->per, b, 0, L->v.rows);
+    qw4_matvec_multi(q->w_ga, (size_t)q->gab_rows, &L->a, xbase, q->per, b, 0, L->a.rows);
+    qw4_matvec_multi(q->w_gb, (size_t)q->gab_rows, &L->b, xbase, q->per, b, 0, L->b.rows);
+    qw4_matvec_multi(q->w_gz, (size_t)q->v_dim, &L->z, xbase, q->per, b, 0, L->z.rows);
+}
+
+static void gdn_out_batch(pref_sc *q, const qw4_layer *L)
+{
+    qw4_matvec_multi(q->w_proj, (size_t)q->ne, &L->out,
+                     q->w_gout, (size_t)q->v_dim, q->b, 0, L->out.rows);
 }
 
 static void prefill_moe_chunk(qw4_state *s, int l, pref_sc *q)
@@ -1564,6 +1599,8 @@ int qw4_prefill_batch(qw4_state *s, const int *ids, int n, int batch)
     const qw4_config *c = &m->cfg;
     int hc = s->hc, ne = c->n_embd, ff = c->moe_ff, k = c->n_expert_used;
     float *or_ = s->res, *oxn = s->xn, *oinj = s->inject, *omoe = s->moe_out;
+    float *ogqk = s->gqk, *ogv = s->gv, *oga = s->ga, *ogb = s->gb;
+    float *ogz = s->gz, *ogout = s->gout, *oproj = s->proj;
     pref_sc q;
     int off, l, i, j, done = 0;
 
@@ -1590,9 +1627,25 @@ int qw4_prefill_batch(qw4_state *s, const int *ids, int n, int batch)
     q.hxn   = (float *)malloc((size_t)batch * (size_t)hc * (size_t)ne * sizeof(float));
     q.hlo   = (float *)malloc((size_t)batch * (size_t)(q.rank + hc) * sizeof(float));
     q.hgate = (float *)malloc((size_t)batch * (size_t)hc * (size_t)ne * sizeof(float));
+    q.qk_dim = 2 * c->n_gdn_qk_heads * c->gdn_head_dim;
+    q.v_dim = c->n_gdn_v_heads * c->gdn_head_dim;
+    q.gab_rows = 0;
+    for (i = 0; i < c->n_layer; i++)
+        if (((const qw4_layer *)&m->layers[i])->is_linear &&
+            m->layers[i].a.rows > q.gab_rows)
+            q.gab_rows = m->layers[i].a.rows;
+    q.w_gqk  = (float *)malloc((size_t)batch * (size_t)(q.qk_dim > 0 ? q.qk_dim : 1) * sizeof(float));
+    q.w_gv   = (float *)malloc((size_t)batch * (size_t)(q.v_dim > 0 ? q.v_dim : 1) * sizeof(float));
+    q.w_ga   = (float *)malloc((size_t)batch * (size_t)(q.gab_rows > 0 ? q.gab_rows : 1) * sizeof(float));
+    q.w_gb   = (float *)malloc((size_t)batch * (size_t)(q.gab_rows > 0 ? q.gab_rows : 1) * sizeof(float));
+    q.w_gz   = (float *)malloc((size_t)batch * (size_t)(q.v_dim > 0 ? q.v_dim : 1) * sizeof(float));
+    q.w_gout = (float *)malloc((size_t)batch * (size_t)(q.v_dim > 0 ? q.v_dim : 1) * sizeof(float));
+    q.w_proj = (float *)malloc((size_t)batch * (size_t)ne * sizeof(float));
     if (!q.slots || !q.rt || !q.cnt || !q.start || !q.ptok || !q.pw ||
         !q.gxb || !q.ggb || !q.gub || !q.gob || !q.sdm ||
-        !q.hxn || !q.hlo || !q.hgate) { done = -1; goto out; }
+        !q.hxn || !q.hlo || !q.hgate ||
+        !q.w_gqk || !q.w_gv || !q.w_ga || !q.w_gb || !q.w_gz ||
+        !q.w_gout || !q.w_proj) { done = -1; goto out; }
 
     for (off = 0; off < n; off += batch) {
         int b = n - off, base = s->pos;
@@ -1621,11 +1674,32 @@ int qw4_prefill_batch(qw4_state *s, const int *ids, int n, int batch)
                 if (l == c->ple_layer) ple_apply(s, l);
             }
             hc_mix_batch(s, &q, &L->hc_attn);
-            for (i = 0; i < b; i++) {
-                bind_slot(s, q.slots + (size_t)i * q.per, hc, ne);
-                s->pos = base + i;
-                if (L->is_linear) gdn_forward(s, l); else sa_forward(s, l);
-                qw4_hc_combine(s->res, s->proj, s->inject, ne, hc);
+            if (L->is_linear) {
+                gdn_project_batch(s, &q, L);
+                for (i = 0; i < b; i++) {
+                    bind_slot(s, q.slots + (size_t)i * q.per, hc, ne);
+                    s->pos = base + i;
+                    s->gqk = q.w_gqk + (size_t)i * q.qk_dim;
+                    s->gv = q.w_gv + (size_t)i * q.v_dim;
+                    s->ga = q.w_ga + (size_t)i * q.gab_rows;
+                    s->gb = q.w_gb + (size_t)i * q.gab_rows;
+                    s->gz = q.w_gz + (size_t)i * q.v_dim;
+                    s->gout = q.w_gout + (size_t)i * q.v_dim;
+                    gdn_recur(s, l);
+                }
+                gdn_out_batch(&q, L);
+                for (i = 0; i < b; i++) {
+                    bind_slot(s, q.slots + (size_t)i * q.per, hc, ne);
+                    s->proj = q.w_proj + (size_t)i * ne;
+                    qw4_hc_combine(s->res, s->proj, s->inject, ne, hc);
+                }
+            } else {
+                for (i = 0; i < b; i++) {
+                    bind_slot(s, q.slots + (size_t)i * q.per, hc, ne);
+                    s->pos = base + i;
+                    sa_forward(s, l);
+                    qw4_hc_combine(s->res, s->proj, s->inject, ne, hc);
+                }
             }
             hc_mix_batch(s, &q, &L->hc_ffn);
             for (i = 0; i < b; i++) {
@@ -1643,8 +1717,12 @@ int qw4_prefill_batch(qw4_state *s, const int *ids, int n, int batch)
     }
 out:
     s->res = or_; s->xn = oxn; s->inject = oinj; s->moe_out = omoe;
+    s->gqk = ogqk; s->gv = ogv; s->ga = oga; s->gb = ogb;
+    s->gz = ogz; s->gout = ogout; s->proj = oproj;
     free(q.slots); free(q.rt); free(q.cnt); free(q.start); free(q.ptok);
     free(q.pw); free(q.gxb); free(q.ggb); free(q.gub); free(q.gob); free(q.sdm);
     free(q.hxn); free(q.hlo); free(q.hgate);
+    free(q.w_gqk); free(q.w_gv); free(q.w_ga); free(q.w_gb);
+    free(q.w_gz); free(q.w_gout); free(q.w_proj);
     return done;
 }
