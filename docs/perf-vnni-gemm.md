@@ -105,3 +105,17 @@ per-32 amax scaling is the mitigation already in the spike design.
 3. Gate: >2× → write the R2 kernel set (asm both ABIs, scalar twin,
    selftest); <2× → record and drop, revisit only if a discrete-GPU or
    wider-vector target appears.
+
+## Prototype result (2026-12-05, autovec version)
+
+Scratch C (`-march=native -ffast-math`, single thread, 4096×2048 q4,
+B=64, weights L3-resident): per-token dots 24.8–25.5 GFLOP/s; tiled
+unpack-once panel (stack panel, autovectorised FMA) 32.8–33.7 GFLOP/s —
+**1.32×**, below the 2× gate. Two consecutive runs agreed. A hand-written
+register-blocked asm microkernel (panel held in zmm registers across all
+64 tokens instead of spilling through a stack array) would do better,
+but by how much is unproven — llama's 3–7× is int8 tiled vs their
+per-token unpack baseline on their shapes. Verdict: do not start the R2
+kernel set on this evidence; revisit if a register-blocked asm prototype
+in scratch clears 2×, or if VNNI repack work is undertaken for other
+reasons and can share the tile structure.
