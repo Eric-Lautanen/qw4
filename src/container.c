@@ -45,6 +45,18 @@ static float *as_vec(const qw4_model *m, const qw4_tensor_hdr *t)
 }
 
 /* metadata: "key = value" lines */
+
+/* A key matches only when it ends at the line's separator. A bare strncmp
+ * lets the line "n_expert_used = 8" satisfy a lookup for "n_expert" and
+ * parse "_used = 8" as 0, so a wrong value silently replaces the default
+ * instead of missing it. The writer's key order must not be load-bearing. */
+static int meta_key_is(const char *p, const char *eol, const char *key)
+{
+    size_t klen = strlen(key);
+    if ((size_t)(eol - p) <= klen || strncmp(p, key, klen) != 0) return 0;
+    return p[klen] == ' ' || p[klen] == '\t' || p[klen] == '=';
+}
+
 static int meta_get_int(const char *meta, size_t len, const char *key, int def)
 {
     const char *p = meta;
@@ -52,7 +64,7 @@ static int meta_get_int(const char *meta, size_t len, const char *key, int def)
     while (p && (size_t)(p - meta) < len) {
         const char *eol = memchr(p, '\n', len - (size_t)(p - meta));
         if (!eol) eol = meta + len;
-        if ((size_t)(eol - p) > klen && !strncmp(p, key, klen)) {
+        if (meta_key_is(p, eol, key)) {
             const char *c = p + klen;
             while (c < eol && (*c == ' ' || *c == '=' || *c == '\t')) c++;
             return atoi(c);
@@ -69,7 +81,7 @@ static float meta_get_float(const char *meta, size_t len, const char *key, float
     while (p && (size_t)(p - meta) < len) {
         const char *eol = memchr(p, '\n', len - (size_t)(p - meta));
         if (!eol) eol = meta + len;
-        if ((size_t)(eol - p) > klen && !strncmp(p, key, klen)) {
+        if (meta_key_is(p, eol, key)) {
             const char *c = p + klen;
             while (c < eol && (*c == ' ' || *c == '=' || *c == '\t')) c++;
             return (float)atof(c);
@@ -90,7 +102,7 @@ static int meta_line(const char *meta, size_t len, const char *key,
     while (p && (size_t)(p - meta) < len) {
         const char *eol = (const char *)memchr(p, '\n', len - (size_t)(p - meta));
         if (!eol) eol = meta + len;
-        if ((size_t)(eol - p) > klen && !strncmp(p, key, klen)) {
+        if (meta_key_is(p, eol, key)) {
             const char *c = p + klen;
             while (c < eol && (*c == ' ' || *c == '=' || *c == '\t')) c++;
             *val_out = c;
@@ -578,7 +590,10 @@ int qw4_model_load(const char *path, qw4_model *m, char *err, size_t errlen)
     for (i = 0; i < m->n_tensors; i++) {
         qw4_tensor_hdr *t = &m->tensors[i];
         t->name[QW4_NAME_MAX - 1] = 0;
-        if (t->offset + t->nbytes > m->map_size) { set_err(err, errlen, "tensor out of range"); goto fail; }
+        /* written as a subtraction so offset+nbytes cannot wrap and pass */
+        if (t->offset > m->map_size || t->nbytes > m->map_size - t->offset) {
+            set_err(err, errlen, "tensor out of range"); goto fail;
+        }
         /* The q4/q8 kernels shift the block count (n >> 5), so a ragged width
          * would drop a remainder and return a wrong dot instead of failing.
          * Refuse it here, and name the tensor: a 1000-tensor file otherwise
@@ -592,6 +607,12 @@ int qw4_model_load(const char *path, qw4_model *m, char *err, size_t errlen)
         }
     }
 
+    /* meta_off/meta_len come off disk. Every tensor is range-checked below;
+     * the metadata blob was not, and every meta_get_* scans it, so a truncated
+     * or hand-edited file read past the mapping before the first sanity check. */
+    if (h->meta_off > m->map_size || h->meta_len > m->map_size - h->meta_off) {
+        set_err(err, errlen, "metadata out of range"); goto fail;
+    }
     m->meta = (char *)(m->map + h->meta_off);
     m->meta_len = (size_t)h->meta_len;
 
