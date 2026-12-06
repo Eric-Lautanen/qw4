@@ -1043,18 +1043,25 @@ static void moe_expert(qw4_state *s, int l, const float *xn, int e, float w, flo
 }
 
 /* One switch for the slab prefetch, so it can be A/B'd without a rebuild. */
-/* QW4_PREFETCH: unset or union = hint every routed expert once per chunk in one
- * batched call, 1 = the old two-group lookahead, 0 = no hints at all. Union is
- * the default because it won both measured regimes: -21% wall at 9.4 GB free,
- * and -9.7% with free RAM held at 2 GB, where the union (6.5 GB per chunk) does
- * not fit in memory and thrashing was the thing to rule out. */
+/* QW4_PREFETCH: unset = the platform default, union = hint every routed expert
+ * once per chunk in one batched call, 1 = the two-group lookahead, 0 = no hints.
+ * Union is the default on Windows, where it was measured: -21% wall at 9.4 GB
+ * free and -9.7% with free RAM held at 2 GB, where the union (6.5 GB a chunk)
+ * does not fit and thrashing was the thing to rule out. POSIX keeps the
+ * lookahead: there the union is ~250 sequential madvise calls a layer a chunk, a
+ * path nobody has timed, and a batch that is free on Windows is not free there. */
 static int g_prefetch = -2;
 static int prefetch_mode(void)
 {
     if (g_prefetch == -2) {
         const char *e = getenv("QW4_PREFETCH");
-        if (!e || !e[0]) g_prefetch = 2;
-        else if (e[0] == '0') g_prefetch = 0;
+        if (!e || !e[0]) {
+#ifdef _WIN32
+            g_prefetch = 2;
+#else
+            g_prefetch = 1;
+#endif
+        } else if (e[0] == '0') g_prefetch = 0;
         else if (e[0] == '1') g_prefetch = 1;
         else g_prefetch = 2;
     }

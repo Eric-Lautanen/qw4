@@ -242,9 +242,9 @@ state where the model does not fit:
 | 102 tokens | 90.1 s | **70.3 s** | **1.3×** |
 
 Prefill also starts its expert reads ahead of the compute that needs them
-(`madvise`/`PrefetchVirtualMemory`): by default it hints the whole routed union
-once per chunk, `QW4_PREFETCH=1` restores the older two-groups-ahead lookahead and
-`QW4_PREFETCH=0` disables the hints.
+(`madvise`/`PrefetchVirtualMemory`): on Windows the default hints the whole routed
+union once per chunk, on POSIX it is still the two-groups-ahead lookahead, and
+`QW4_PREFETCH` overrides both (`1` lookahead, `union` union, `0` no hints).
 In interleaved rounds the 38-token prompt went 28.5 s → 21.6 s with it, and in a
 later pair 46.3 s → 7.5 s; the sign never flipped, the size moved with how much
 of the expert set the page cache still held. The same call in the **token** path
@@ -295,13 +295,19 @@ drive's unbuffered rate on the engine's own span is 1.64 GiB/s: the lookahead wa
 feeding it two thirds of what it can take, and the phase now runs at 93% of the
 device. There is no more read-path headroom to find — the phase is the drive.
 
-Union is the **default** because it also wins the case it was kept back for: with
-free RAM held at 2 GB (the union is 6.5 GB per chunk, so it cannot fit), union
-took the same 512-token prompt in **135.9 s against the lookahead's 150.4 s**
-(`moe` 197 vs 225 ms/token). Both modes are ~3.5× slower at that pressure than at
-9.4 GB free — the page cache is gone and every byte is a device read — but the
-union does not thrash, which was the fear. `QW4_PREFETCH=1` and `=0` remain for
-A/B and for a machine where the hint syscall is expensive.
+Union is the **Windows default** because it also wins the case it was kept back
+for: with free RAM held at 2 GB (the union is 6.5 GB per chunk, so it cannot
+fit), union took the same 512-token prompt in **135.9 s against the lookahead's
+150.4 s** (`moe` 197 vs 225 ms/token). Both modes are ~3.5× slower at that
+pressure than at 9.4 GB free — the page cache is gone and every byte is a device
+read — but the union does not thrash, which was the fear.
+
+POSIX keeps the lookahead by default, and not out of caution: `qw4_prefetch_many`
+there is a loop of ~250 sequential `madvise(MADV_WILLNEED)` calls per layer per
+chunk, where Windows has one `PrefetchVirtualMemory` call for the same range set.
+The cost of that loop has never been timed, so union is available on POSIX as
+`QW4_PREFETCH=union` but is not the default until someone measures it against the
+lookahead on the same hardware.
 
 Ryzen 7 8840HS, 8 threads, head-q4 container, ctx 128, 16 tokens, `--temp 0`,
 warm (one warm-up run first), blocked row partitioning + gate/up fusion
