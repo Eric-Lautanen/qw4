@@ -453,6 +453,46 @@ we now have.** Do not cite 3.25 bpw as the fallback. Reopening
 requires a scale/alphabet that beats 0.30 relRMSE on these tensors
 without giving the bytes back — that, not asm, is the open problem.
 
+### 4.3 By-hotness tier split: measured, rejected on code (2026-12-06)
+
+Keep the top64 experts per layer (by routing frequency) at q4 and
+put the bottom192 at q3, as tier-split tensors with the mask in
+container meta. Synthetic mixed-dtype gate passed first (layout
+offsets + dequant round-trip in the converter synthetic test);
+permutation proof on the produced file: 40/40 hot rows
+bit-identical to the q4 container. Paired ppcheck (control
+reproduced exactly in the same window), ΔNLL by prompt class:
+
+| prompt | q4 control | tier | Δ | gate +0.03 |
+|---|---:|---:|---:|---|
+| prose (README.md) | 2.2273 | 2.1989 | −0.028 | pass (artifact, see below) |
+| code (source head) | 1.1964 | 1.2351 | **+0.039** | **fail** |
+| arithmetic (generated) | 0.9744 | 1.0027 | +0.028 | pass (barely) |
+
+Two measurement-science notes that outlive this lane:
+
+- The prose "improvement" is not explicable by quantization error
+  (error only adds). A canonical-order probe (accumulate routed
+  experts sorted by id, both containers) reproduced all three
+  deltas *exactly*, exonerating accumulation order; the 0.0000
+  thread-count floor evidences nothing (static row assignment is
+  bit-deterministic by construction). The −0.028 is chaotic
+  divergence under perturbation, quoted here only so nobody cites
+  it as a result. Code +0.039 therefore reads as "not demonstrated
+  ≤ +0.03" with a noise floor of unknown but evidently nonzero
+  size — same ship decision (does not ship), honest science.
+- The MSE-excess model fitted on the uniform point (k=1.19)
+  predicted +0.034/+0.036/+0.015 for the combined mask; measured
+  −0.028/+0.039/+0.028. Per-prompt k spans negative to 2.19. The
+  model is retired: relRMSE orders formats, ppcheck decides them.
+
+Routing is prompt-class-dependent (77% of arithmetic routings
+land on prose-cold experts; cold128 Jaccard prose-vs-arith 0.58),
+so any static mask is a bet on the traffic mix, and the default
+container stays q4 regardless. The remaining quality-neutral
+lever from this lane is file layout (popularity/slab adjacency),
+which changes no bits.
+
 ---
 
 ## 5. What it takes to cut the bytes in half
