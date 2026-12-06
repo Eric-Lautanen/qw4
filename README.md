@@ -139,6 +139,27 @@ warming its own file first so a new file's first touch is not part of the number
   needs a conversion and an accuracy check before anyone trusts it. The GDN
   matrices are the recurrence, not a projection you can misquantise quietly.
 
+### Measured on the hc-q8 container, 2026-12-05
+
+`--hc-q8` is the one variant whose accuracy has been checked on the container
+that exists, with the same binary and the same scored tokens, rather than
+recalled from an earlier build (`qw4-ppcheck README.md 240 12`, 224 scored
+tokens, 12 threads, Ryzen 7 8840HS):
+
+| container | hyper-connections | mean NLL | ppl | teacher-forced wall |
+|---|---|---:|---:|---:|
+| `qwen4-q4-slim` (33.8 GB) | f32, 1.37 GB/token | 5.3457 | 209.7 | 62.0 s |
+| `qwen4-q4-slim-hcq8` (33.8 GB) | q8, 0.43 GB/token | **5.2789** | 196.1 | **51.0 s** |
+
+The −0.067 nat difference is inside the ±0.2 standard error of 224 tokens, so
+the flag is quality-neutral on this text. The wall column is a forward-pass
+workload, not a bench: 62.0 → 51.0 s is −17.8% from the dtype alone, which is
+independent corroboration of the +19% the phase table predicts for the mix row.
+
+Treat **5.3457** as the comparison point for this container. The 5.183 / 5.142 /
+5.605 numbers above were scored over 240 tokens by an earlier `ppcheck` and are
+not directly comparable to what the current binary reports.
+
 The spot checks are not accuracy evaluations: q4 is lossy, and no task suite has
 been run on any of these variants.
 
