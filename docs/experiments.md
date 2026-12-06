@@ -24,6 +24,7 @@ Rules for this file:
 | `--hc-q8` container (recommended recipe) | plateau 7.17 → 8.72 tok/s (+22%), NLL 5.2789 vs 5.3457 f32 (neutral) | `f2f60c8` |
 | hc_mix / GDN / SA batched over prefill chunks | 138-token prefill 21.9 → 12.4 s (−43%), output bit-identical | `e894bdd` `3212bef` `9f3e50c` |
 | `vec_sigmoid` / `vec_silu` / `vec_axpy` in the kernel table | mix 37.71/35.41 → 31.92/31.29 ms/token, output identical | `d52ce9b` `bd94d9a` |
+| prefill phase clock (who reads `QW4_PHASE` next) | 512-token prefill, hc-q8: moe 118.9 (80.4%), proj 11.8 (8.0%), recur 7.5 (5.0%), hc 5.3 (3.6%), out 4.3 (2.9%) of 147.8 ms/token | `85a2a93` |
 
 ## Rejected, with the number that rejected it
 
@@ -44,6 +45,7 @@ Rules for this file:
 | `--hc-q4` container | +15% warm decode, +0.42 nats (+53% PPL) | quality cost too high to default; flagged trade only | `10b7f8d` |
 | `--prefill-batch` chunk sweep | 486-token prompt, 64/128/256 = 7.7 / 8.1 / 7.4 tok/s | flat. After the stage 1-3 batching the per-chunk groups are ~7 s of a 63 s prefill; the other 56 s is per-token traffic, which chunk size cannot touch | `b755149` |
 | MTP / speculative decode | verify B=4 ≈ 240 ms/token vs decode 122 | needs >9 acceptances per 4-token verify; dead until dense GEMM batching | `#228` `#365` |
+| weight-stationary projection kernel (dequantise a row once per chunk, not per token) | the clock shows proj+out+hc are 21.4 ms of 147.8 ms/token, and a kernel removes only their dequantisation, not their I/O — a few percent for four ISA tiers of new asm | prefill is I/O-bound, not dequant-bound: proj reads 849 MB per chunk in 754 ms = 1.1 GB/s, i.e. the SSD | `85a2a93` |
 | "prefill's projections are still per-token" | they are not: `qw4_matvec_multi` (rows outer, tokens inner) already runs qk/v/a/b/z, out, wq/wkv/idx, shared gate/up/down and the expert union once per chunk | the byte win is banked; only the *dequantisation* repeats per token, and its share of 130 ms/token is unmeasured | `85a2a93`, `model.c` 1505-1570, 1633 |
 
 ## Open (proposed, no qw4 number yet)
@@ -51,9 +53,8 @@ Rules for this file:
 | proposal | the outside number | what it needs |
 |---|---|---|
 | repacked VNNI GEMM for prefill | llama.cpp 1.68–3.24× prompt processing, 1.00× decode | 16×4 repack at load, int8 activation quant, per-tier twins ([`perf-gaps`](perf-gaps.md) §1) |
-| VBMI 2-bit expert slabs for the cold path | IQ2/IQ3 exist as proof | days of asm across four tiers + scalar twins; cold-regime win only |
-| weight-stationary projection kernel (dequantise a row once per chunk, not once per token) | llama.cpp reports 3–7× for tall src1 with a tiled int8 GEMM | first one `QW4_PHASE=1` prefill run on a real container to see how much of 130 ms/token is projection dequantisation at all |
-| prefill phase clock | prints six stages (`embed` `hc` `proj` `recur` `out` `moe`) under the existing `QW4_PHASE` | one 256-400 token run, `--prefill-batch 64`, hc-q8; validated on the `hc` fixture only |
+| VBMI 2-bit/3-bit expert slabs — **now the top lever, not a cold-path curiosity** | prefill is 80.4% expert I/O at 2-2.6 GB/s (14-20 GB per 64-token chunk), so halving those bytes takes a 512-token prefill from 80 s to ~46 s; decode gains the same in the cold regime | days of asm across four tiers + scalar twins; the naive unpack measured 6.5x slower per element, so it needs VBMI-grade unpack and a quality check |
+| batching decode's expert reads (read-overlap as prefill has) | moe is 18 GB/s in decode against 34 GB/s streaming, and the clock says expert I/O is the phase | a quiet pair of runs; @tinsel-a's lane, flagged in the room |
 | thread affinity | untested on this box | a pinning API that works on Windows and POSIX |
 | attention at long context | +0.011 ms per context token measured to 1K | 2048/4096 points, in flight |
 | GDN conv silu + delta-rule axpy through the kernel table | 245k `qw4_expf` calls and 8.4M mul-adds a token removed from serial loops; arithmetic says 3–4 ms | a quiet pair of 16-token runs; `2c98850` landed unmeasured because the box hit 100 MB free with foreign processes resident |
