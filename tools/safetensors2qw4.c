@@ -308,7 +308,7 @@ typedef struct {
     double  rope_theta, eps;
     int64_t idx_heads, idx_head_dim, idx_top_k, compress;
     int64_t n_expert, n_expert_used, moe_ff, hc, hc_rank;
-    int64_t ctx, eos32;
+    int64_t ctx, eos32, bos32;
     int64_t ple_ngram, ple_heads_per, ple_head_dim, ple_base, ple_divisor;
     int     is_full[64];
 } hf_cfg;
@@ -446,6 +446,7 @@ static int load_config(const char *dir, hf_cfg *c)
         free(text);
         return -1;
     }
+    if (cfg_int(text, "bos_token_id", &c->bos32) < 0) c->bos32 = c->eos32;
     c->rope_dim = (int64_t)(c->head_dim * prf + 0.5);
     if (c->rope_dim <= 0 || c->n_layer > 64) { printf("implausible config\n"); free(text); return -1; }
 
@@ -1123,14 +1124,44 @@ static int build_meta(const hf_cfg *cfg, char *buf, size_t cap, size_t *out_len)
              "rms_eps = %.9g\n"
              "ctx_max = %" PRId64 "\n"
              "eos = %" PRId64 "\n"
-             "bos = 1\n",
+             "bos = %" PRId64 "\n",
              cfg->n_layer, cfg->n_embd, cfg->vocab,
              cfg->gdn_qk, cfg->gdn_v, cfg->gdn_head_dim, cfg->gdn_conv,
              cfg->q_heads, cfg->kv_heads, cfg->head_dim, cfg->rope_dim,
              cfg->rope_theta, cfg->idx_heads, cfg->idx_head_dim,
              cfg->compress, cfg->compress, cfg->idx_top_k,
              cfg->n_expert, cfg->n_expert_used, cfg->moe_ff,
-             cfg->hc, cfg->hc_rank, cfg->eps, cfg->ctx, cfg->eos32);
+             cfg->hc, cfg->hc_rank, cfg->eps, cfg->ctx, cfg->eos32, cfg->bos32);
+    if (mf) return -1;
+
+    /* im_start/im_end: the loader reads them and serve uses them to emit
+     * the special tokens; without them chat prompts are assembled from
+     * the wrong token boundaries silently. Values come from
+     * tokenizer_config.json's added_tokens_decoder when present, else
+     * this model's known constants. */
+    if (!mf) {
+        int64_t ims = 248045, ime = 248046;
+        char path[1024];
+        char *tt;
+        snprintf(path, sizeof(path), "%s/tokenizer_config.json", g_dir);
+        tt = read_small_file(path, NULL);
+        if (tt) {
+            const char *tags[2] = {"\"<|im_start|>\"", "\"<|im_end|>\""};
+            int64_t *dst[2] = {&ims, &ime};
+            int k;
+            for (k = 0; k < 2; k++) {
+                const char *p = strstr(tt, tags[k]);
+                if (p) {
+                    const char *idp = strstr(p, "\"id\"");
+                    if (idp && cfg_int(idp, "id", dst[k]) < 0) { /* keep constant */ }
+                }
+            }
+            free(tt);
+        } else {
+            printf("note: tokenizer_config.json not read; using im_start/im_end constants\n");
+        }
+        mf = meta_app(buf, cap, &used, "im_start = %" PRId64 "\nim_end = %" PRId64 "\n", ims, ime);
+    }
     if (mf) return -1;
 
     if (ple_ranges(cfg, off, size, &nh, &padded) < 0) return -1;
