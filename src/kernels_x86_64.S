@@ -355,6 +355,11 @@ FUNC(qw4_vec_add_avx2, .-qw4_vec_add_avx2)
 
 /* ------------------------------------------------------------------ */
 /* void qw4_vec_scale_avx2(float *x, float s, int n)                   */
+/* s is the 2nd argument, so it arrives in xmm1 on Win64 and in xmm0  */
+/* on SysV, and n in r8d / esi respectively; the body uses the Win64  */
+/* slots, so normalise SysV into them here (as the SSE2 rung does in  */
+/* the other direction). Without this the SysV build scales by the    */
+/* caller's leftover xmm1 and takes its trip count from leftover edx. */
 /* ------------------------------------------------------------------ */
 FUNC(qw4_vec_scale_avx2, .-qw4_vec_scale_avx2)
     ENTER_CALLEE
@@ -362,6 +367,9 @@ FUNC(qw4_vec_scale_avx2, .-qw4_vec_scale_avx2)
     mov     rdi, rcx
     mov     r10, r8
     mov     edx, r10d
+#else
+    mov     edx, esi
+    movss   xmm1, xmm0
 #endif
     vbroadcastss ymm1, xmm1
     xor     eax, eax
@@ -545,14 +553,18 @@ FUNC(qw4_vec_axpy_avx2, .-qw4_vec_axpy_avx2)
     vzeroupper
     EXIT_CALLEE
 
+#ifdef __APPLE__
+.section __TEXT,__const
+#else
 .section .rodata
-.align 4
+#endif
+.p2align 2
 .Lone:
     .float 1.0
 
 /* 8-lane copies for the vector exp above: a VEX arithmetic instruction has
  * no broadcast-from-memory form, so each constant is stored eight times. */
-.align 32
+.p2align 5
 .Lc_p88:
     .float 88.0, 88.0, 88.0, 88.0, 88.0, 88.0, 88.0, 88.0
 .Lc_n88:

@@ -375,8 +375,10 @@ SYM(qw4_vec_scale_neon):
 /* tracks the scalar twin the way the x86 tiers do.                     */
 /*                                                                     */
 /* This file has no literal pool, so the constants are built in w9 and  */
-/* duplicated into caller-saved v16-v26; w16-w26 alias their low lane,  */
-/* which is what the scalar tail uses. Callee-saved v8-v15 untouched.   */
+/* duplicated into caller-saved v16-v26. The scalar tail reads the few  */
+/* it needs back out with fmov (s26/s20/s22 are the low lanes); the     */
+/* GPRs w20/w22/w26 are unrelated registers and must never be used as   */
+/* if they aliased the vector lanes. Callee-saved v8-v15 untouched.     */
 /* ------------------------------------------------------------------ */
 .macro NEON_EXP_CONSTS
     mov     w9, #0x42B0
@@ -463,8 +465,10 @@ SYM(qw4_vec_sigmoid_neon):
     fmin    s2, s2, s16
     fmul    s3, s2, s18
     fmov    w5, s3
-    and     w5, w5, w26
-    orr     w5, w5, w20
+    fmov    w6, s26
+    and     w5, w5, w6
+    fmov    w6, s20
+    orr     w5, w5, w6
     fmov    s4, w5
     fadd    s4, s4, s3
     fcvtzs  s4, s4
@@ -483,7 +487,8 @@ SYM(qw4_vec_sigmoid_neon):
     fadd    s6, s6, s21
     fmov    w5, s4
     lsl     w5, w5, #23
-    add     w5, w5, w22
+    fmov    w6, s22
+    add     w5, w5, w6
     fmov    s4, w5
     fmul    s6, s6, s4
     fadd    s7, s6, s21
@@ -542,8 +547,10 @@ SYM(qw4_vec_silu_neon):
     fmin    s2, s2, s16
     fmul    s3, s2, s18
     fmov    w5, s3
-    and     w5, w5, w26
-    orr     w5, w5, w20
+    fmov    w6, s26
+    and     w5, w5, w6
+    fmov    w6, s20
+    orr     w5, w5, w6
     fmov    s4, w5
     fadd    s4, s4, s3
     fcvtzs  s4, s4
@@ -562,7 +569,8 @@ SYM(qw4_vec_silu_neon):
     fadd    s6, s6, s21
     fmov    w5, s4
     lsl     w5, w5, #23
-    add     w5, w5, w22
+    fmov    w6, s22
+    add     w5, w5, w6
     fmov    s4, w5
     fmul    s6, s6, s4
     fadd    s7, s6, s21

@@ -913,22 +913,26 @@ FUNC(qw4_rmsnorm_avx2_nofma, .-qw4_rmsnorm_avx2_nofma)
 /* ================================================================== */
 /* Constants                                                          */
 /* ================================================================== */
+#ifdef __APPLE__
+.section __TEXT,__const
+#else
 .section .rodata
-.align 16
+#endif
+.p2align 4
 .Lone:
     .float 1.0
-.align 16
+.p2align 4
 .Lmask0f:
     .byte 0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f
     .byte 0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f
-.align 16
+.p2align 4
 .Leight:
     .long 8, 8, 8, 8
 
-.align 4
+.p2align 2
 .Lone4:
     .float 1.0
-.align 16
+.p2align 4
 .Lc4_p88:
     .float 88.0, 88.0, 88.0, 88.0
 .Lc4_n88:
