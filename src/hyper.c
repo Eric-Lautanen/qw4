@@ -84,11 +84,11 @@ void qw4_hc_mix(float *mixed, float *inject, const float *res, const qw4_hc *h,
 void qw4_hc_combine(float *res, const float *delta, const float *inject,
                     int n_embd, int n_stream)
 {
-    int s, i;
+    int s;
     for (s = 0; s < n_stream; s++) {
         const float w = inject ? inject[s] : 1.0f;
         float *r = res + (size_t)s * n_embd;
-        for (i = 0; i < n_embd; i++) r[i] += w * delta[i];
+        g_kern.vec_axpy(r, w, delta, n_embd);
     }
 }
 

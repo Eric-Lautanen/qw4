@@ -177,6 +177,12 @@ static int check_tier(const char *isa)
         qw4_vec_silu_scalar(ref, n);
         g_kern.vec_silu(out, n);
         fails += cmp_arr(isa, "vec_silu", out, ref, n);
+
+        /* dst += s*src, the delta rule's update shape and the combine's */
+        memcpy(out, a, (size_t)n * sizeof(float));
+        g_kern.vec_axpy(out, 1.5f, b, n);
+        for (i = 0; i < n; i++) ref[i] = a[i] + 1.5f * b[i];
+        fails += cmp_arr(isa, "vec_axpy", out, ref, n);
     }
 
     free(a); free(b); free(w); free(ref); free(out); free(q8); free(q4);

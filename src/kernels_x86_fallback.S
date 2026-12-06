@@ -562,6 +562,44 @@ FUNC(qw4_vec_silu_sse2, .-qw4_vec_silu_sse2)
 .Lsil2_done:
     EXIT_CALLEE
 
+/* ------------------------------------------------------------------ */
+/* void qw4_vec_axpy_sse2(float *dst, float s, const float *src, int n) */
+/* dst[i] += s * src[i]. See kernels_x86_64.S for what uses it.        */
+/* ------------------------------------------------------------------ */
+FUNC(qw4_vec_axpy_sse2, .-qw4_vec_axpy_sse2)
+    ENTER_CALLEE
+#ifdef _WIN32
+    mov     rdi, rcx                /* dst */
+    movaps  xmm0, xmm1              /* s */
+    mov     rsi, r8                 /* src */
+    mov     edx, r9d                /* n */
+#endif
+    shufps  xmm0, xmm0, 0           /* broadcast s */
+    xor     eax, eax
+    mov     r9d, edx
+    and     r9d, -4
+    jz      .Lax2_tail
+.Lax2_loop:
+    movups  xmm1, [rsi + rax*4]
+    mulps   xmm1, xmm0
+    addps   xmm1, [rdi + rax*4]
+    movups  [rdi + rax*4], xmm1
+    add     eax, 4
+    cmp     eax, r9d
+    jb      .Lax2_loop
+.Lax2_tail:
+    cmp     eax, edx
+    jge     .Lax2_done
+.Lax2_tail_loop:
+    movss   xmm1, [rsi + rax*4]
+    mulss   xmm1, xmm0
+    addss   xmm1, [rdi + rax*4]
+    movss   [rdi + rax*4], xmm1
+    inc     eax
+    jmp     .Lax2_tail
+.Lax2_done:
+    EXIT_CALLEE
+
 /* ================================================================== */
 /* AVX2 tier without FMA.                                             */
 /* 256-bit VEX AVX2, but every fused multiply-add is vmulps + vaddps. */

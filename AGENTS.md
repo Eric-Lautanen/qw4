@@ -73,13 +73,13 @@ Current measured state, so nobody has to guess:
 
 | | lines | share |
 |---|---|---|
-| assembly (`kernels_x86_64.S` 751 + `kernels_x86_fallback.S` 919 + `kernels_aarch64.S` 578) | 2248 | 15% |
-| C in `src/` (`*.c` incl. the `kernels_scalar.c` twin + `qw4.h`) | 10111 | 69% |
-| C tooling (`tools/*.c`) | 2267 | 16% |
+| assembly (`kernels_x86_64.S` 794 + `kernels_x86_fallback.S` 957 + `kernels_aarch64.S` 610) | 2361 | 16% |
+| C in `src/` (`*.c` incl. the `kernels_scalar.c` twin + `qw4.h`) | 10179 | 69% |
+| C tooling (`tools/*.c`) | 2267 | 15% |
 
-Measured with `wc -l` on the tree at 14,626 lines total. So: **the math is 100%
-assembly; the program is 15% assembly by line count** — the fallback rung alone
-is 919 lines, because four ISA tiers each have to be spelled out.
+Measured with `wc -l` on the tree at 14,807 lines total. So: **the math is 100%
+assembly; the program is 16% assembly by line count** — the fallback rung alone
+is 957 lines, because four ISA tiers each have to be spelled out.
 Do not describe it as "assembly-only" — that is false today. The README states
 the measured split in its summary table; keep it that way.
 
@@ -114,9 +114,10 @@ Migration ladder — work top down, and never skip a rung because the lower one 
 easier:
 
 1. **done** — `dot_f32/q8/q4`, `rmsnorm`, `vec_add`, `vec_scale`,
-   `vec_sigmoid`, `vec_silu`
-2. sampler inner loops (`src/sample.c`: top-k/top-p sort and the softmax scan run
-   once per token over 248320 logits — this is real time, not glue)
+   `vec_sigmoid`, `vec_silu`, `vec_axpy`
+2. ~~sampler inner loops~~ — **measured, do not port**: `qw4_sample` is one pass
+   over 248320 logits with a 20-entry heap and a 512-entry stack array, no
+   allocation, ~0.3 ms/token (0.3%). Assembly here buys nothing.
 3. tokenizer merge loop (`src/tokenizer.c`: per-token, small, branchy)
 4. container dequant and the matvec driver (`src/container.c`)
 5. thread pool and `qw4_pread_parallel` (`src/sys.c`)

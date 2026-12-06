@@ -89,3 +89,9 @@ void qw4_vec_silu_scalar(float *x, int n)
     int i;
     for (i = 0; i < n; i++) x[i] = x[i] / (1.0f + qw4_expf(-x[i]));
 }
+
+void qw4_vec_axpy_scalar(float *dst, float s, const float *src, int n)
+{
+    int i;
+    for (i = 0; i < n; i++) dst[i] += s * src[i];
+}

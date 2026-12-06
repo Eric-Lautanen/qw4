@@ -573,6 +573,38 @@ SYM(qw4_vec_silu_neon):
 .Lsil_n_done:
     ret
 
+/* ------------------------------------------------------------------ */
+/* void qw4_vec_axpy_neon(float *dst, float s, const float *src, int n) */
+/* x0 = dst, s0 = s, x1 = src, w2 = n                                 */
+/* dst[i] += s * src[i].                                              */
+/* ------------------------------------------------------------------ */
+.globl SYM(qw4_vec_axpy_neon)
+SYM(qw4_vec_axpy_neon):
+    dup     v2.4s, v0.s[0]
+    lsr     w3, w2, #2
+    cbz     w3, .Laxn_tail
+.Laxn_loop:
+    ldr     q0, [x1], #16
+    fmul    v0.4s, v0.4s, v2.4s
+    ldr     q1, [x0]
+    fadd    v1.4s, v1.4s, v0.4s
+    str     q1, [x0], #16
+    subs    w3, w3, #1
+    b.ne    .Laxn_loop
+.Laxn_tail:
+    and     w4, w2, #3
+    cbz     w4, .Laxn_done
+.Laxn_tail_loop:
+    ldr     s0, [x1], #4
+    fmul    s0, s0, s2
+    ldr     s1, [x0]
+    fadd    s1, s1, s0
+    str     s1, [x0], #4
+    subs    w4, w4, #1
+    b.ne    .Laxn_tail_loop
+.Laxn_done:
+    ret
+
 #if defined(__ELF__)
 .section .note.GNU-stack,"",@progbits
 #endif

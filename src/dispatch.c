@@ -147,6 +147,7 @@ static void select_tier(int tier)
         g_kern.vec_scale = qw4_vec_scale_avx2;
         g_kern.vec_sigmoid = qw4_vec_sigmoid_avx2;
         g_kern.vec_silu    = qw4_vec_silu_avx2;
+        g_kern.vec_axpy    = qw4_vec_axpy_avx2;
         g_kern.isa = "avx512";
         break;
     case T_AVX2FMA:
@@ -158,6 +159,7 @@ static void select_tier(int tier)
         g_kern.vec_scale = qw4_vec_scale_avx2;
         g_kern.vec_sigmoid = qw4_vec_sigmoid_avx2;
         g_kern.vec_silu    = qw4_vec_silu_avx2;
+        g_kern.vec_axpy    = qw4_vec_axpy_avx2;
         g_kern.isa = "avx2+fma";
         break;
 #endif
@@ -182,6 +184,7 @@ static void select_tier(int tier)
         g_kern.vec_scale = qw4_vec_scale_sse2;
         g_kern.vec_sigmoid = qw4_vec_sigmoid_sse2;
         g_kern.vec_silu    = qw4_vec_silu_sse2;
+        g_kern.vec_axpy    = qw4_vec_axpy_sse2;
         g_kern.isa = "sse2";
         break;
 #endif
@@ -194,6 +197,7 @@ static void select_tier(int tier)
         g_kern.vec_scale = qw4_vec_scale_scalar;
         g_kern.vec_sigmoid = qw4_vec_sigmoid_scalar;
         g_kern.vec_silu    = qw4_vec_silu_scalar;
+        g_kern.vec_axpy    = qw4_vec_axpy_scalar;
         g_kern.isa = "scalar";
         break;
     }
@@ -325,6 +329,7 @@ void qw4_kernels_init(void)
     g_kern.vec_scale = qw4_vec_scale_scalar;
     g_kern.vec_sigmoid = qw4_vec_sigmoid_scalar;
     g_kern.vec_silu    = qw4_vec_silu_scalar;
+    g_kern.vec_axpy    = qw4_vec_axpy_scalar;
     g_kern.isa       = "scalar";
 
 #ifdef QW4_X86_HOST
@@ -348,6 +353,7 @@ void qw4_kernels_init(void)
     g_kern.vec_scale = qw4_vec_scale_neon;
     g_kern.vec_sigmoid = qw4_vec_sigmoid_neon;
     g_kern.vec_silu    = qw4_vec_silu_neon;
+    g_kern.vec_axpy    = qw4_vec_axpy_neon;
     g_kern.isa = "neon";
 #endif
 }

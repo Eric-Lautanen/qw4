@@ -502,6 +502,49 @@ FUNC(qw4_vec_silu_avx2, .-qw4_vec_silu_avx2)
     vzeroupper
     EXIT_CALLEE
 
+/* ------------------------------------------------------------------ */
+/* void qw4_vec_axpy_avx2(float *dst, float s, const float *src, int n) */
+/* dst[i] += s * src[i].                                               */
+/*                                                                    */
+/* The delta rule writes its 128-wide state rows with this 8.4M times a */
+/* token and the hyper-connection combine rewrites four 2048-wide        */
+/* streams with it; both were plain scalar C in the token path.         */
+/* ------------------------------------------------------------------ */
+FUNC(qw4_vec_axpy_avx2, .-qw4_vec_axpy_avx2)
+    ENTER_CALLEE
+#ifdef _WIN32
+    mov     rdi, rcx                /* dst */
+    vmovaps xmm0, xmm1              /* s: arg 1 is xmm1 on Win64 */
+    mov     rsi, r8                 /* src */
+    mov     edx, r9d                /* n */
+#endif
+    vbroadcastss ymm1, xmm0
+    xor     eax, eax
+    mov     r9d, edx
+    and     r9d, -8
+    jz      .Lax_tail
+.Lax_loop:
+    vmovups ymm0, [rsi + rax*4]
+    vmulps  ymm0, ymm0, ymm1
+    vaddps  ymm0, ymm0, [rdi + rax*4]
+    vmovups [rdi + rax*4], ymm0
+    add     eax, 8
+    cmp     eax, r9d
+    jb      .Lax_loop
+.Lax_tail:
+    cmp     eax, edx
+    jge     .Lax_done
+.Lax_tail_loop:
+    vmovss  xmm0, [rsi + rax*4]
+    vmulss  xmm0, xmm0, xmm1
+    vaddss  xmm0, xmm0, [rdi + rax*4]
+    vmovss  [rdi + rax*4], xmm0
+    inc     eax
+    jmp     .Lax_tail
+.Lax_done:
+    vzeroupper
+    EXIT_CALLEE
+
 .section .rodata
 .align 4
 .Lone:

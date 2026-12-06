@@ -15,7 +15,7 @@ and degrades by measured ISA tier from AVX-512 down to scalar C.
 cache — 2.8 tok/s with the mapping evicted (blocked row partitioning +
 gate/up fusion; the previous strided, unfused assignment at 8 threads
 measured 5.5 warm and 1.5 cold on the same prompt) |
-| Source | 12.3k lines of engine source, 18% of it assembly; `cc` is the whole build system |
+| Source | 12.5k lines of engine source, 19% of it assembly; `cc` is the whole build system |
 | Verified | every ISA tier checked against a scalar oracle; byte-identical output at 1…8 threads |
 
 ```sh
@@ -209,8 +209,8 @@ Gate+up fusion (one dispatch per expert instead of two) then takes moe from
 52.6 to 45.0 ms warm. MoE remains the lowest-bandwidth phase.
 `QW4_PART=strided` and `QW4_FUSEGU=0` restore the old forms for A/B.
 
-The mix row is the one the elementwise kernels moved. `vec_sigmoid` and
-`vec_silu` are kernel-table entries now (AVX2, SSE2 and NEON, each with the
+The mix row is the one the elementwise kernels moved. `vec_sigmoid`, `vec_silu`
+and `vec_axpy` are kernel-table entries now (AVX2, SSE2 and NEON, each with the
 scalar twin `qw4 selftest` checks), so the 655k sigmoid and 328k silu
 applications a token run eight at a time instead of one out-of-line `qw4_expf`
 call each. Measured on the same phase clock, slim container, ctx 128, 12
