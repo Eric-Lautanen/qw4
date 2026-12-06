@@ -122,8 +122,9 @@ break plus half speed.
 
 **Chunk size is not the lever, and neither is a faster dequantiser.** The phase
 clock on a 512-token prefill splits 147.8 ms/token as moe 118.9, proj 11.8, recur
-7.5, hc 5.3, out 4.3 — 80% in the experts, running at 2–2.6 GB/s, which is the
-SSD. So prefill is reading expert slabs per token, from disk; a tiled GEMM
+7.5, hc 5.3, out 4.3 — 80% in the experts, and that phase runs at 1.4–1.6 GiB/s:
+the drive's own rate, measured unbuffered on the same bytes (1.45–1.52 GB/s). So
+prefill is reading expert slabs per token, from disk; a tiled GEMM
 addresses 16% of the time and only the arithmetic inside it, which is why
 `--prefill-batch` 64 / 128 / 256 measure 7.7 / 8.1 / 7.4 tok/s on a 486-token
 prompt — flat. The lever is bytes per expert: the 2-bit/3-bit slab work in

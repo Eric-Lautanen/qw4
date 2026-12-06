@@ -40,6 +40,13 @@ thing that moves a phase already running at the drive is **fewer bytes**. That i
 the whole case for a 3-bit slab, and it is now a measured case rather than an
 estimate.
 
+One refinement from the unbuffered probe (`qw4-directread --route`): a routed set
+read cold reaches only **0.81-0.86 GB/s** when each slab is its own request with
+8 or 32 in flight, so prefill's ~1.5 GB/s is about 1.8x what the naive scattered
+pattern gets. "At the device" above therefore means at the drive's *contiguous*
+rate; the prefetch is doing real work, and the read path is better than a naive
+one rather than being at its floor.
+
 (The tiled GEMM that `perf-gaps` §2 argued for addresses the 16% that is
 `proj`+`out`+`hc`, and only the arithmetic part of it; that is recorded as
 demoted, not deferred.)

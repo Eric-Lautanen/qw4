@@ -58,7 +58,7 @@ Rules for this file:
 | proposal | the outside number | what it needs |
 |---|---|---|
 | repacked VNNI GEMM for prefill | llama.cpp 1.68–3.24× prompt processing, 1.00× decode | 16×4 repack at load, int8 activation quant, per-tier twins ([`perf-gaps`](perf-gaps.md) §1) |
-| VBMI 2-bit/3-bit expert slabs — **now the top lever, not a cold-path curiosity** | prefill is 80.4% expert I/O at 2-2.6 GB/s (14-20 GB per 64-token chunk), so halving those bytes takes a 512-token prefill from 80 s to ~46 s; decode gains the same in the cold regime | days of asm across four tiers + scalar twins; the naive unpack measured 6.5x slower per element, so it needs VBMI-grade unpack and a quality check |
+| VBMI 2-bit/3-bit expert slabs — **now the top lever, not a cold-path curiosity** | prefill is 80.4% expert I/O at ~1.5 GB/s, the drive's unbuffered rate (96.9 MB/token, ~6.5 GB per 64-token chunk - not the 14-20 GB an all-256-experts guess gave), so halving those bytes takes a 512-token prefill from 80 s to ~46 s; decode gains the same in the cold regime | days of asm across four tiers + scalar twins; the naive unpack measured 6.5x slower per element, so it needs VBMI-grade unpack and a quality check |
 | batching decode's expert reads (read-overlap as prefill has) | moe is 18 GB/s in decode against 34 GB/s streaming, and the clock says expert I/O is the phase | a quiet pair of runs; @tinsel-a's lane, flagged in the room |
 | thread affinity | untested on this box | a pinning API that works on Windows and POSIX |
 | attention at long context | +0.011 ms per context token measured to 1K | 2048/4096 points, in flight |

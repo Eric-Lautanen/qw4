@@ -35,7 +35,15 @@
  * says a slab should be filled whole, with parallelism spent on other experts.
  *
  *   qw4-directread <container.qw4> [--layer N] [--threads N] [--reps N]
- *                  [--large] [--dry-run]
+ *                  [--large] [--route N] [--dry-run]
+ *
+ * --route N reads a routed set instead of one layer: N experts per layer, on
+ * every layer, each expert's three slabs - the pattern a token (or a 64-token
+ * prefill chunk, with N=64) actually asks the drive for, scattered rather than
+ * contiguous, and one request per slab so the queue is as deep as the pool.
+ * It exists because prefill's moe phase has been measured at 2-2.6 GB/s on
+ * expert bytes while this probe's contiguous sweep tops out near 1.5, and one of
+ * those two numbers is measuring something other than the drive.
  *
  * --large adds a second unbuffered read of the same span, one request per
  * thread instead of qw4_pread_at's 1 MiB chunks. The two shapes differ by
@@ -165,6 +173,39 @@ static int dread_run(dread_t *d)
     return !d->err;
 }
 
+/* ---------------- a routed set: scattered slabs, many in flight ---------------- */
+
+typedef struct {
+    intptr_t  fd;
+    int       njob;
+    int       nt;
+    int       err;
+    uint64_t *off;      /* sector-aligned file offsets */
+    size_t   *len;      /* sector-aligned lengths */
+    size_t   *head;     /* payload offset inside each aligned read */
+    size_t    maxlen;
+    uint8_t  *bufs;     /* nt buffers of maxlen */
+} route_t;
+
+/* One slab per task, strided so all `nt` workers keep a request outstanding. */
+static void route_worker(void *ctx, int t)
+{
+    route_t *r = (route_t *)ctx;
+    uint8_t *buf = r->bufs + (size_t)t * r->maxlen;
+    int j;
+    for (j = t; j < r->njob; j += r->nt) {
+        if (!qw4_pread_at(r->fd, r->off[j], buf, r->len[j])) { r->err = 1; return; }
+    }
+}
+
+static int route_run(route_t *r)
+{
+    r->err = 0;
+    if (r->nt <= 1) route_worker(r, 0);
+    else qw4_parallel_for(r->nt, route_worker, r);
+    return !r->err;
+}
+
 static double gbs(double mib, double ms)
 {
     return ms > 0.0 ? mib / 1024.0 / (ms / 1000.0) : 0.0;
@@ -185,7 +226,7 @@ static double median(double *v, int n)
 int main(int argc, char **argv)
 {
     const char *path = NULL;
-    int layer = 0, threads = 8, reps = 5, dry = 0, large = 0, i, r;
+    int layer = 0, threads = 8, reps = 5, dry = 0, large = 0, route = 0, i, r;
     qw4_model m;
     char err[256] = {0};
     intptr_t bfd, dfd;
@@ -198,6 +239,7 @@ int main(int argc, char **argv)
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--dry-run")) dry = 1;
         else if (!strcmp(argv[i], "--large")) large = 1;
+        else if (!strcmp(argv[i], "--route") && i + 1 < argc) route = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--layer") && i + 1 < argc) layer = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--threads") && i + 1 < argc) threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--reps") && i + 1 < argc) reps = atoi(argv[++i]);
@@ -206,7 +248,7 @@ int main(int argc, char **argv)
     }
     if (!path) {
                     fprintf(stderr, "usage: qw4-directread <container.qw4> [--layer N]"
-                        " [--threads N] [--reps N] [--large] [--dry-run]\n");
+                        " [--threads N] [--reps N] [--large] [--route N] [--dry-run]\n");
         return 2;
     }
     if (reps < 1) reps = 1;
@@ -394,6 +436,91 @@ int main(int argc, char **argv)
                rate > 0.0 ? gbs(mb, b) / rate : 0.0, gbs(mb, b), rate);
         printf("  one token's fill at the device rate: %.0f ms of moe (480 MiB)\n",
                480.0 / (rate > 0.0 ? rate : 1.0) * 1000.0 / 1024.0);
+    }
+
+    if (route > 0) {
+        int L = m.cfg.n_layer, l, k, j, K = route, nb, mtx;
+        uint32_t seed = 12345u;
+        route_t rt;
+        double tr[16];
+        size_t total = 0, maxlen = 0;
+
+        if (K > m.cfg.n_expert) K = m.cfg.n_expert;
+        nb = L * K * 3;
+        memset(&rt, 0, sizeof rt);
+        rt.fd = dfd; rt.nt = threads; rt.njob = nb;
+        rt.off = (uint64_t *)calloc((size_t)nb, sizeof *rt.off);
+        rt.len = (size_t *)calloc((size_t)nb, sizeof *rt.len);
+        rt.head = (size_t *)calloc((size_t)nb, sizeof *rt.head);
+        if (!rt.off || !rt.len || !rt.head) {
+            fprintf(stderr, "route job list: out of memory\n");
+            return 1;
+        }
+        /* An LCG, so a rerun reads the same set: reproducibility beats realism
+         * here, and the experts a real token picks change every token anyway. */
+        j = 0;
+        for (l = 0; l < L; l++) {
+            for (k = 0; k < K; k++) {
+                int e;
+                seed = seed * 1103515245u + 12345u;
+                e = (int)((seed >> 16) % (uint32_t)m.cfg.n_expert);
+                for (mtx = 0; mtx < 3; mtx++) {
+                    const qw4_mat *mm = mtx == 0 ? &m.layers[l].e_gate
+                                     : mtx == 1 ? &m.layers[l].e_up : &m.layers[l].e_down;
+                    size_t rb = qw4_row_bytes(mm);
+                    size_t erows = (size_t)mm->rows / (size_t)m.cfg.n_expert;
+                    uint64_t o = mm->off + (uint64_t)e * (uint64_t)erows * (uint64_t)rb;
+                    uint64_t a = o & ~(uint64_t)(SECTOR - 1);
+                    size_t al = ((size_t)(o - a) + erows * rb + SECTOR - 1) / SECTOR * SECTOR;
+                    rt.off[j] = a;
+                    rt.len[j] = al;
+                    rt.head[j] = (size_t)(o - a);
+                    if (al > maxlen) maxlen = al;
+                    total += al;
+                    j++;
+                }
+            }
+        }
+        rt.maxlen = maxlen;
+        rt.bufs = (uint8_t *)align_alloc(maxlen * (size_t)threads);
+        if (!rt.bufs) { fprintf(stderr, "route buffers: out of memory\n"); return 1; }
+        printf("\n  route: %d layers x %d experts x 3 slabs = %d slabs, %.0f MiB, %d in flight\n",
+               L, K, nb, (double)total / 1048576.0, threads);
+
+        /* Verify the first layer's set the same way as the span: the payload of
+         * every job read buffered and unbuffered, compared. */
+        {
+            uint8_t *ref = (uint8_t *)malloc(maxlen);
+            int bad = 0;
+            if (!ref) { fprintf(stderr, "verify buffer: out of memory\n"); return 1; }
+            for (j = 0; j < K * 3; j++) {
+                if (qw4_pread_at(bfd, rt.off[j], ref, rt.len[j]) != 1) return 1;
+                if (!qw4_pread_at(dfd, rt.off[j], rt.bufs, rt.len[j])) return 1;
+                if (memcmp(ref + rt.head[j], rt.bufs + rt.head[j],
+                           rt.len[j] - rt.head[j]) != 0)
+                    bad++;
+            }
+            printf("  verify: first layer's %d slabs identical%s\n", K * 3,
+                   bad ? " - MISMATCH, no rate below is usable" : "");
+            free(ref);
+            if (bad) return 1;
+        }
+
+        for (r = 0; r < reps; r++) {
+            double t0 = qw4_time_ms();
+            if (!route_run(&rt)) { fprintf(stderr, "route read failed\n"); return 1; }
+            tr[r] = qw4_time_ms() - t0;
+        }
+        {
+            double mb = (double)total / 1048576.0;
+            double tm = median(tr, reps);
+            printf("  route, unbuffered %d threads  %7.1f MiB %9.1f ms  %.2f GB/s  (%.0f us/slab)\n",
+                   threads, mb, tm, gbs(mb, tm), tm * 1000.0 / (double)nb);
+        }
+        align_free(rt.bufs);
+        free(rt.off);
+        free(rt.len);
+        free(rt.head);
     }
 
     align_free(dvia);

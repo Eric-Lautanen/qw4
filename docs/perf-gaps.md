@@ -62,7 +62,8 @@ this section targets are 16% of prefill all told, and they run at 1.1 GB/s — t
 SSD's rate, not a compute rate — so dequantisation is not what costs the time
 and a tiled GEMM can only remove the arithmetic part of that 16%. The published
 3-7x assumes weights that fit in RAM; here they do not. What owns prefill is
-expert bytes at 2-2.6 GB/s, which is item 3's problem, not item 2's.
+expert bytes at ~1.5 GB/s - the drive's unbuffered rate - which is item 3's
+problem, not item 2's.
 
 ## 3. ik_llama.cpp is +74% decode and 3x prefill over llama.cpp on the same MoE.
 
@@ -407,6 +408,18 @@ What it settles:
   decode. That was the largest single number left on the table; the next
   section measures the hit-rate half of it away and finds the ceiling is not
   reachable by arena sizing on this box.
+
+Does scattering help? No. `qw4-directread --route K` reads K experts a layer on
+all 40 layers - K x 120 slabs, one request each, unbuffered, first layer
+byte-verified: 603 MiB at K=8 reads **0.83 GB/s** at 8 threads and 0.81 at 32;
+4.8 GiB at K=64 reads 0.83 and 0.86. A routed set costs about half the
+contiguous sweep, and queue depth does not recover it. Prefill's own instrument
+agrees on the magnitude and beats that naive pattern: "moe reads: 39.4
+experts/layer/chunk, 49.3 MB/token, 1.44 GiB/s" on a 660-token prompt (1.62 on an
+identical second run), ~1.8x what a cold scattered read achieves and at the
+contiguous rate - which is `prefetch_many` earning its keep. Neither pattern
+reaches the 2-2.6 GB/s this tree used to quote for prefill: that came from
+counting all 256 experts per chunk rather than the 39-83 the router picks.
 
 Run it: `qw4-expertwalk <container.qw4> --experts 8 --reps 9` under the bench
 lock (add `--experts 32` for the past-L3 case); `qw4-expertwalk <c> --dry-run`
