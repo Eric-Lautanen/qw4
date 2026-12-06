@@ -386,30 +386,22 @@ What it settles:
   against `bench`'s 34-37), so the kernels are not what `moe` is losing. The
   32-expert case is past L3 and gives the same answer, so this is not an
   L3 artefact.
-- **The fill is the cost.** A token's 8 experts x 3 slabs is 15 MiB per layer,
-  600 MiB over 40 layers, and at the measured 6.7 GB/s single-expert fill rate
-  that is ~90 ms/token - the right order for the measured 61 ms once the engine's
-  `prefetch_experts` overlap is credited. C (no overlap, no hits) is 102 ms.
-  **But those fill rates were page-cache assisted.** Through an unbuffered
-  handle driven by the engine's own `qw4_pread_at` (`qw4-directread`,
-  NO_BUFFERING, byte-compared against the buffered read before it reports
-  anything), the same 484 MiB runs at **1.45-1.52 GB/s** at 4, 8, 16 and 32
-  threads, against 7.5-9.0 GB/s buffered in the same windows, and a lone
-  1.88 MiB slab at **0.99-1.22 against a serial sweep's 1.32-1.45** - held at
-  one thread, because comparing the serial slab against the 8-thread sweep put
-  one thread against eight and reported a 30% penalty that was mostly that. A
-  single fill is ~20% below the sweep at equal threads, and splitting the same
-  slab over 8 threads collapses it to 0.31 GB/s: the cost is request size, so a
-  slab is filled whole and parallelism is spent on other experts. One large
-  request per thread reads the span at
-  1.57-1.65, only 1.06-1.11x the chunked path, so the 1 MiB chunking in
-  `qw4_pread_at` costs about 10% and is not worth a change on its own. An
-  earlier window showed a 40% gap there and was wrong: another agent was
-  reading the same container, and a disk rate has to be quoted with the state
-  of the box beside it. Settled: 480 MiB of expert traffic per token is ~330 ms
-  of device time, a decode that misses its slabs is bounded at ~1.4 tok/s by
-  the drive rather than the CPU, and the 51-61 ms `moe` above is a
-  page-cache-warm figure, not a streaming one.
+- **The fill is the cost, and it runs at 1.4-1.5 GB/s on the device.** A token's
+  8 experts x 3 slabs is 15 MiB per layer, 600 MiB over 40 layers. Those are
+  ~330 ms of drive time per token, so a decode that misses its slabs is bounded
+  at ~1.4 tok/s by the drive and not by the CPU. The rates that price it are
+  the unbuffered ones: 484 MiB of expert tensors through the engine's own
+  `qw4_pread_at` on a `NO_BUFFERING` handle takes **1.45-1.52 GB/s** at 4, 8, 16
+  and 32 threads (`qw4-directread`, which byte-compares both paths before it
+  prints). Request shape barely moves that - one large request per thread reads
+  1.57-1.65, so the 1 MiB chunking inside `qw4_pread_at` costs ~10% and is not
+  worth changing on its own. Fill size does move it: a lone 1.88 MiB slab reads
+  0.99-1.22 against a serial sweep's 1.32-1.45 at the same thread count, and the
+  same slab split over 8 threads collapses to 0.31, so a slab is filled whole
+  and parallelism spent on other experts. The C and D rows above are buffered
+  reads - 484 MiB runs at 7.5-9.0 GB/s when the bytes are already resident - so
+  they price the page cache as much as the drive, and the 51-61 ms `moe` is a
+  warm-cache figure.
 - **The ceiling, if every routed slab were resident:** B x 40 = 18.4 ms/token,
   so `moe` 61 -> ~18 ms would take a 183 ms token to ~140 ms, about **+30%**
   decode. That was the largest single number left on the table; the next
@@ -463,44 +455,39 @@ What it settles:
   raise the hit rate either - the same 256 experts per layer are still routed -
   it shrinks bytes moved, which is the lever `docs/q3-expert-slabs.md` takes.
 
-A six-rep set taken earlier was void and is not quoted: another agent's `qw4`
-was in flight (load 71, 0.45 GiB free) and identical flags gave 3.13/5.69/4.52
-tok/s. The table above is the quiet-box rerun, and the hit rates were the same
-in both windows, which is what counted instrumentation is for.
+An earlier six-rep set with these flags is not quoted: another agent's `qw4` was
+in flight and it gave 3.13/5.69/4.52 tok/s. Its hit rates were identical to the
+table's, which is what counted instrumentation buys over timed.
 
-## Measured: length does not decay decode, cache state does
+## Three decode series: no length claim, and the q3 gate moves to prefill
 
-The open question after the cold/warm split was whether a long generation
-decays toward the streaming floor, since a token that misses most of its slabs
-is bounded by the drive at ~1.4 tok/s. `tools/benchrun.c` answers it with the
-plateau rule (discard until two runs agree within 5%, then take the median of
-the next few), hc-q8 container, France prompt, `--temp 0`, 12 threads, quiet
-box (claim free, no `qw4` alive, 8.9-9.2 GB free):
+The question after the cold/warm split was whether a long generation decays
+toward the 1.4 tok/s the drive allows. `tools/benchrun.c` was run three times
+with its plateau rule (hc-q8, France, `--temp 0`, 12 threads, claim free,
+8.9-9.2 GB free):
 
 | series | per-rep decode tok/s | plateau |
 |---|---|---:|
-| 16 tokens, ctx 128 | 3.31, 8.66, 8.42, 8.72, 7.97 | 8.42 (spread 7.97-8.72) |
+| 16 tokens, ctx 128 | 3.31, 8.66, 8.42, 8.72, 7.97 | 8.42 |
 | 128 tokens, ctx 512 | 6.94, 6.96, 7.22 | 7.09 |
-| 512 tokens, ctx 1024 | 9.71, 9.11, 8.92 | 9.02 (floor: not converged) |
+| 512 tokens, ctx 1024 | 9.71, 9.11, 8.92 | 9.02 - not converged, a floor |
 
-**The inversion is the finding.** 128 tokens came back *slower* than 16 and 512
-faster than both, which cannot be a length effect: the 128-token series ran
-first on a cache the 16-token series had partly filled, then swept four times
-the bytes and cooled it; the 512-token series ran after both and found the hot
-set resident. Whole-run averages cannot separate length from cache state, and
-this is the same trap `benchrun.c`'s header describes for A/B protocols - an
-honest miss here, since the hypothesis was that a long run degrades.
+Three series cannot support a claim about length, least of all when one of them
+is unconverged, and the numbers say why: 128 tokens came back slower than 16
+and 512 faster than both. Consecutive series share a page cache. The 128-token
+series ran on what the 16-token series had filled, swept four times the bytes and
+cooled it, and the 512-token series then found the hot set resident - so length
+and cache state moved together, and a whole-run average cannot separate them.
+This is the trap `benchrun.c`'s own header describes for A/B protocols.
 
-What it does settle: **there is no evidence of decay toward the 1.4 tok/s the
-device alone allows.** Steady decode sits at 7-9.7 tok/s depending on how much
-of the hot set the page cache holds, against 3.31 for the first rep of a cold
-window. Measuring decay *within* a run needs a per-token timing series, and the
-engine prints only per-run averages (`QW4_PHASE` included), so that instrument
-does not exist yet and no claim about within-run slope should be made without
-it.
+What the three series do support: decode stayed between 7.0 and 9.7 tok/s in
+these runs, the first rep of a cold window was 3.31, and none of them approached
+the 1.4 tok/s a fully streaming token would be bounded by. The within-run slope
+is unknown, because the engine prints per-run averages only (`QW4_PHASE`
+included), and it is not claimed.
 
-Consequence for the byte-reduction work: if the steady state is 7-9.7 tok/s and
-not streaming, q3 slabs buy less than the cold-path arithmetic (300 -> 200 ms)
-suggests. They still pay where the arithmetic came from - prefill and a cold
-start - but decode at plateau is not I/O bound enough for 35% fewer expert
-bytes to show up as 35% more tokens.
+Consequence for the byte-reduction work: 300 -> 200 ms of fill arithmetic is
+real for prefill and for a cold start, but at 7-9.7 tok/s decode is not I/O
+bound enough for 35% fewer expert bytes to appear as 35% more tokens. If q3
+slabs are picked up, gate them on prefill seconds and time-to-first-token, which
+is also the number a user feels.

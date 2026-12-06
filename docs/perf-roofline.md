@@ -204,36 +204,22 @@ per token that is 563 ms/token, i.e. **1.8 tok/s**, and measured cold decode is
 0.85–1.8. The cold path is at 80–100% of what the drive can deliver. There is no
 headroom left in I/O.
 
-**Corrected twice on 2026-12-06: the ceiling holds.** This section was amended
-the same day to say 1.38 GB/s was a call-path artefact, because the engine's
-buffered pread path was quoted in `perf-gaps.md` at 5.6–7.8 GB/s on the same
-slabs. That amendment was wrong, and the unbuffered probe is what settled it.
+**Confirmed against an unbuffered read of the same bytes (2026-12-06).**
 `qw4-directread` opens the container with `FILE_FLAG_NO_BUFFERING`, reads the
-same 484 MiB the engine reads (one layer's three expert tensors) through the
-engine's own `qw4_pread_at`, compares those bytes against a buffered read of the
-same span before it prints anything, and reports **1.45–1.52 GB/s** on a quiet
-box at 4, 8, 16 and 32 threads, with a lone 1.88 MiB slab at 1.05–1.08. The
-buffered path reads the same bytes in the same windows at 7.5–9.0 GB/s, which is
-the page cache, not the drive — and so were the 5.6–7.8 GB/s fill figures.
-
-A third number fell out of it: one large unbuffered request per thread instead
-of the 1 MiB chunks `qw4_pread_at` cuts and waits on reaches 1.57–1.65, a ratio
-of 1.06–1.11. So the chunking costs about 10%, not the 40% this section briefly
-claimed: that 40% came from a window in which another agent was reading the same
-container, and it is the reason the probe now times both shapes in one window
-and prints the ratio it measured rather than one it remembers. Request size is
-not where the cold time goes across 484 MiB. It does go somewhere on a single
-fill: the slab timed at both thread counts reads 0.99-1.22 GB/s at one thread
-against a serial sweep's 1.32-1.45, ~20% below, and the same slab split over 8
-threads collapses to 0.31. That is a request-size effect, and it says the cache
-should fill a slab whole and parallelise across experts - which is what
-`prefetch_many` already does with a token's routed set.
-
-What the direct number adds here is the warm/cold split: 480 MiB of expert
+484 MiB the engine reads (one layer's three expert tensors) through the engine's
+own `qw4_pread_at`, byte-compares that against a buffered read of the same span
+before printing, and reports **1.45–1.52 GB/s** on a quiet box at 4, 8, 16 and
+32 threads. One large request per thread reaches 1.57–1.65, so request shape is
+worth ~10%; a lone 1.88 MiB fill reads 0.99–1.22 at one thread and 0.31 split
+over eight, so a slab is filled whole. This agrees with the 1.38 GB/s measured
+here through page faults, and the warm/cold split follows: 480 MiB of expert
 traffic per token is ~330 ms of device time against a ~9.4 GB/s cached read,
-i.e. ~1.4 tok/s streaming against 9.5 when the slabs are already in RAM. The
-conclusion stands as written: no I/O headroom, and only fewer bytes per token
-moves it.
+i.e. ~1.4 tok/s streaming against 9.5 with the slabs in RAM.
+
+The number that misled this section once is worth naming, because it will be
+measured again: the engine's *buffered* pread path reads the same 484 MiB at
+7.5–9.0 GB/s, and a buffered figure is the page cache, not the drive. Quoting
+one as a device rate makes any I/O ceiling look like a call-path artefact.
 
 An earlier version of this probe reported a buffered read of 3.01 GB/s and I
 nearly wrote it up as a 4.3x win. It was wrong: the baseline read had already
@@ -244,11 +230,10 @@ only a measurement if the state it was taken in is the state you claim.
 ## 8. What that leaves for the cold path
 
 Cold decode cannot exceed ~1.8 tok/s with 4-bit experts on this drive, whatever
-the CPU does. The unbuffered probe in §7 brackets that 1.38 GB/s from both
-sides: the engine's own `qw4_pread_at` path reaches 1.45–1.52 GB/s and one large
-request per thread reaches 1.57–1.65, so the drive is ~1.5 GB/s and the engine's
-path is within 10% of it — request size is not where the cold time goes. Moving
-the number requires fewer bytes per token:
+the CPU does: unbuffered reads of the same expert bytes reach 1.45–1.52 GB/s
+(§7), within 10% of the drive's best shape and in line with the 1.38 GB/s this
+section measured through page faults. Moving the number requires fewer bytes per
+token:
 
 | expert width | per-token expert bytes | cold ceiling |
 |---|---:|---:|
