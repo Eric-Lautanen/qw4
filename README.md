@@ -130,7 +130,7 @@ warming its own file first so a new file's first touch is not part of the number
   interleaved, and the trustworthy pairs are consecutive runs of one container,
   repeated in a second window. `--hc-q4` (0.20 GB/token) is faster still (mix 35 → 12 ms/token
   warm, warm decode 8.15 → 9.4 tok/s, cold-evicted wall −8%) but costs
-  measurable quality: `qw4-ppcheck` on README.md (240 scored tokens) gives
+  measurable quality. `qw4-ppcheck` on README.md gives
   mean NLL **5.346 (f32) / 5.279 (q8)** over the same 224 scored tokens of this
   file's text at 12 threads (241 read), on the regenerated container: q8 is
   neutral, not a trade, and it is slightly *better* here, which is what noise
