@@ -313,8 +313,8 @@ choice is made with the kernel cost attached.
 **Update 2026-12-06 — the "cold-regime only" part is wrong.** The prefill phase
 clock shows prefill spending 80% of its time in `moe`, and with the byte count
 instrumented (82.5 distinct experts a layer per chunk, 96.9 MB/token — not the
-272 MB a uniform-routing guess gives) that phase runs at **1.26–1.61 GiB/s
-against a 1.64 GiB/s unbuffered device**. It is at the drive, so the bytes are
+272 MB a uniform-routing guess gives) that phase runs at **1.26–1.62 GiB/s
+against a 1.54 GiB/s (1.65 GB/s) unbuffered device**. It is at the drive, so the bytes are
 the whole cost there and the read path has nothing left to give. The format, the per-tier kernels and
 twins, the quality gate, and the arithmetic showing that 3 bits is a 35% cut
 rather than a halving (2.5 bpw is what halves these bytes) are in

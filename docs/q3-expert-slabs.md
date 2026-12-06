@@ -22,8 +22,10 @@ prefill: 512 tokens in 79945.8 ms (156 ms/token)
 until it was instrumented. It is not the 272 MB/token a uniform-routing guess
 gives: 64 tokens per chunk route to **82.5 distinct experts per layer** (96.9
 MB/token, ~6.5 GB per chunk), because the router repeats hot experts across the
-chunk. Against those real bytes the phase runs at **1.26–1.61 GiB/s**, and the
-drive's own unbuffered rate, measured on the engine's own span, is **1.64 GiB/s**.
+chunk. Against those real bytes the phase runs at **1.26–1.62 GiB/s**, and the
+drive's own unbuffered rate, measured on the engine's own span, is **1.65 GB/s
+= 1.54 GiB/s** with one request per thread, **1.48–1.52 GB/s** chunked at the
+1 MiB the engine uses.
 
 One qualifier on that byte count, measured later: 96.9 MB/token is a **chunk-size**
 property as much as a model property. At 128 tokens per chunk it falls to 63.4
@@ -71,12 +73,21 @@ Three measurements, all on 512-token prefills of the hc-q8 container:
 - union-wide batched prefetch, same binary, order A,B,B,A: wall **63.9 → 50.5 s**,
   `moe` **89.8 → 63.2 ms/token**, i.e. 1.08 → 1.53 GiB/s;
 - the instrumented byte count: 82.5 experts/layer/chunk, **96.9 MB/token**;
-- the drive unbuffered on the engine's own span: **1.64 GiB/s** (1.17 on a single
-  1.88 MiB slab), with the buffered 8.34 GiB/s being page cache.
+- the drive unbuffered on the engine's own span: **1.65 GB/s = 1.54 GiB/s** with
+  one request per thread (1.62 / 1.59 / 1.54 at 8 / 16 / 32), **1.48–1.52 GB/s**
+  chunked at 1 MiB, 1.04–1.11 GB/s on a lone 1.88 MiB slab, with the buffered
+  7.4–8.3 GB/s being page cache (`qw4-directread`, 2026-12-06, quiet window at
+  8.95 GB free, 483.8 MiB span, byte-verified on both paths).
 
-1.53 of 1.64 GiB/s is 93% of the device, and the cold/warm pair (72.0 → 56.3 ms
-token `moe`) confirms the phase tracks the drive in both states. O_DIRECT would
-trade a page-cached path for the same 1.64 GiB/s it already achieves; a resident
+1.53 GiB/s is **1.64 GB/s** - the same rate in the other unit - so the phase sits
+at 99% of that ceiling, and the warmest run today reached 1.62 GiB/s, a few
+percent into the page cache. (An earlier revision here wrote the ceiling as
+"1.64 GiB/s" and called 1.53 GiB/s "93% of the device": 1.53 GiB/s and 1.64 GB/s
+are the same number, so that percentage divided a rate by itself converted. The
+probe prints GB/s, and 1.64 GiB/s would be 1.76 GB/s, which nothing reproduces.)
+The cold/warm pair (72.0 → 56.3 ms token `moe`) confirms the phase tracks the
+drive in both states. O_DIRECT would trade a page-cached path for the same
+1.65 GB/s it already achieves; a resident
 arena was measured as a net loss twice (−27% decode at 600 MB, −53% at 4800 MB).
 **So the read path is closed as a lever.**
 

@@ -119,9 +119,10 @@ prefill: 512 tokens in 46.9 s (10.9 tok/s)
 moe: 55.8 ms/token, 82.5 distinct experts/layer, 96.9 MB/token, 1.69 GiB/s
 ```
 
-The drive reads that span at **1.64 GiB/s** unbuffered, so `moe` — 66% of the
-prefill — runs at 93% of the device. There is no read-path headroom left; the
-lever is bytes.
+The drive reads that span at **1.65 GB/s (1.54 GiB/s)** unbuffered with one
+request per thread, and 1.48–1.52 GB/s chunked — so `moe` at 1.69 GiB/s is
+already *above* the device ceiling, and the excess is page cache, not extra
+drive. There is no read-path headroom left; the lever is bytes.
 
 **Reads are hinted ahead of the compute.** `QW4_PREFETCH` unset hints the whole
 routed union once per chunk through one batched `PrefetchVirtualMemory` call
