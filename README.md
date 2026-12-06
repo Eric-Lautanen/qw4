@@ -91,12 +91,12 @@ warming its own file first so a new file's first touch is not part of the number
   prefill dropped 35.8 → 30.6 s (−15%, interleaved, identical input tokens,
   strided partitioning at the time), while warm decode on a short prompt
   was unchanged within noise (5.48 vs 5.54 tok/s — MoE page-fault variance
-  masks it). `--hc-q4` (0.20 GB/token) is converted and measured: mix
-  35 → 12 ms/token warm, warm decode 8.15 → 9.4 tok/s, cold-evicted wall
-  −8%, prefill inconclusive in a noisy pair. Spot checks only, for both:
-  identical output on `2+2=` at q8 (q4's first token differs), coherent
-  counting and France continuations at both, divergence from the f32
-  original within a few tokens either way.
+  masks it). `--hc-q4` (0.20 GB/token) is faster still (mix 35 → 12 ms/token
+  warm, warm decode 8.15 → 9.4 tok/s, cold-evicted wall −8%) but costs
+  measurable quality: `qw4-ppcheck` on README.md (240 scored tokens) gives
+  mean NLL 5.183 (f32) / 5.142 (q8) / 5.605 (q4) — q8 is quality-neutral on
+  this text, q4 is +0.42 nats. The q8 variant is the recommended form of
+  this lever; q4 remains an explicitly-flagged trade.
 - **After that, what is left is small.** The slim container is 32.6 GB of q4,
   400 MB of q8 (`gdn.qk/v/z` and a few others) and 1.46 GB of f32, of which
   the hyper-connections are 1.31 GB. Going below the slab types it has means
