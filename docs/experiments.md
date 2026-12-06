@@ -44,6 +44,7 @@ Rules for this file:
 | `--hc-q4` container | +15% warm decode, +0.42 nats (+53% PPL) | quality cost too high to default; flagged trade only | `10b7f8d` |
 | `--prefill-batch` chunk sweep | 486-token prompt, 64/128/256 = 7.7 / 8.1 / 7.4 tok/s | flat. After the stage 1-3 batching the per-chunk groups are ~7 s of a 63 s prefill; the other 56 s is per-token traffic, which chunk size cannot touch | `b755149` |
 | MTP / speculative decode | verify B=4 ≈ 240 ms/token vs decode 122 | needs >9 acceptances per 4-token verify; dead until dense GEMM batching | `#228` `#365` |
+| "prefill's projections are still per-token" | they are not: `qw4_matvec_multi` (rows outer, tokens inner) already runs qk/v/a/b/z, out, wq/wkv/idx, shared gate/up/down and the expert union once per chunk | the byte win is banked; only the *dequantisation* repeats per token, and its share of 130 ms/token is unmeasured | `85a2a93`, `model.c` 1505-1570, 1633 |
 
 ## Open (proposed, no qw4 number yet)
 
@@ -51,7 +52,8 @@ Rules for this file:
 |---|---|---|
 | repacked VNNI GEMM for prefill | llama.cpp 1.68–3.24× prompt processing, 1.00× decode | 16×4 repack at load, int8 activation quant, per-tier twins ([`perf-gaps`](perf-gaps.md) §1) |
 | VBMI 2-bit expert slabs for the cold path | IQ2/IQ3 exist as proof | days of asm across four tiers + scalar twins; cold-regime win only |
-| dense-projection batching in `prefill_batch` | ~2× on 64-token prompts (README estimate) | also the prerequisite for MTP |
+| weight-stationary projection kernel (dequantise a row once per chunk, not once per token) | llama.cpp reports 3–7× for tall src1 with a tiled int8 GEMM | first one `QW4_PHASE=1` prefill run on a real container to see how much of 130 ms/token is projection dequantisation at all |
+| prefill phase clock | prints six stages (`embed` `hc` `proj` `recur` `out` `moe`) under the existing `QW4_PHASE` | one 256-400 token run, `--prefill-batch 64`, hc-q8; validated on the `hc` fixture only |
 | thread affinity | untested on this box | a pinning API that works on Windows and POSIX |
 | attention at long context | +0.011 ms per context token measured to 1K | 2048/4096 points, in flight |
 | GDN conv silu + delta-rule axpy through the kernel table | 245k `qw4_expf` calls and 8.4M mul-adds a token removed from serial loops; arithmetic says 3–4 ms | a quiet pair of 16-token runs; `2c98850` landed unmeasured because the box hit 100 MB free with foreign processes resident |
