@@ -292,7 +292,13 @@ correct.
   these numbers by up to 1.7x. Numbers taken while someone else was compiling are
   not measurements. Use `BUILD=<yourdir> ./build.sh` — never `rm -rf build`,
   which is shared scratch and will delete another agent's fixture mid-run.
-- **One bencher at a time: take the lock.** `tools/benchlock.sh` claims
+- **One bencher at a time: take the lock. A run over ~30 s is a bench whether
+  you call it one or not.** A 3-minute prefill or a conversion moves the same
+  pages and evicts the next agent's hot set exactly as a bench does, and three
+  agents doing it at once took the box to 100 MB free with a 2537% disk queue:
+  486-token prefill measured 289 s against 10.7 tok/s on the same prompt an hour
+  earlier. Claim `machine:bench` for prefills, ppcheck runs and conversions too.
+  `tools/benchlock.sh` claims
   `machine:bench` in the coordination room (the server answers a second agent
   with 409) and holds a local directory lock underneath, so a run either has
   the machine or waits for it. Wrap every bench, ppcheck and conversion:
