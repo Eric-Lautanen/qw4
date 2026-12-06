@@ -978,11 +978,14 @@ static int ple_ranges(const hf_cfg *cfg, uint64_t *off, uint64_t *size,
     return 0;
 }
 
-/* read a whole I64 tensor (layer_multipliers) from its shard */
+/* read a whole I64 tensor (layer_multipliers) from its shard.
+ * Values are read straight into host int64_t: safetensors is
+ * little-endian, so this assumes a little-endian host - true for the
+ * whole R3 target set (x86-64, AArch64 LE), not portable to BE. */
 static int read_i64_tensor(const char *name, int64_t *vals, int maxn, int *outn)
 {
     int s = find_st(name);
-    uint64_t n, i;
+    uint64_t n;
     FILE *f;
     char path[1024];
     if (s < 0) {
@@ -1003,7 +1006,6 @@ static int read_i64_tensor(const char *name, int64_t *vals, int maxn, int *outn)
         return failf("short read on %s", name);
     }
     fclose(f);
-    for (i = 0; i < n; i++) { /* little-endian host assumed (x86/arm64 LE) */ }
     *outn = (int)n;
     return 0;
 }
