@@ -58,18 +58,25 @@ void qw4_hc_mix(float *mixed, float *inject, const float *res, const qw4_hc *h,
 
     qw4_matvec(lo, &h->down_inject, xn);      /* rank + n_stream rows */
 
-    for (i = 0; i < rank; i++) lo[i] = hc_silu(lo[i] * inv);
+    if (rank > 0) {
+        g_kern.vec_scale(lo, inv, rank);
+        g_kern.vec_silu(lo, rank);
+    }
     if (inject)
         for (s = 0; s < n_stream; s++)
             inject[s] = 2.0f * hc_sigmoid(lo[rank + s] * inv);
 
     qw4_matvec(gate, &h->up, lo);             /* hc_dim rows */
 
+    /* sigmoid the whole gate block as one kernel call rather than 8192 calls
+     * inside the accumulation loop: same values, one pass over the cache-hot
+     * block instead of a serial exp chain per stream. */
+    g_kern.vec_sigmoid(gate, hc_dim);
     memset(mixed, 0, (size_t)n_embd * sizeof(float));
     for (s = 0; s < n_stream; s++) {
         const float *g = gate + (size_t)s * n_embd;
         const float *x = xn + (size_t)s * n_embd;
-        for (i = 0; i < n_embd; i++) mixed[i] += x[i] * hc_sigmoid(g[i]);
+        for (i = 0; i < n_embd; i++) mixed[i] += x[i] * g[i];
     }
     for (i = 0; i < n_embd; i++) mixed[i] *= inv;
 }

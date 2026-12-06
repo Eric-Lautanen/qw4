@@ -365,6 +365,214 @@ SYM(qw4_vec_scale_neon):
 .Lvsn_done:
     ret
 
+/* ------------------------------------------------------------------ */
+/* void qw4_vec_sigmoid_neon(float *x, int n)                          */
+/* void qw4_vec_silu_neon(float *x, int n)                             */
+/* x0 = x, w1 = n                                                      */
+/*                                                                     */
+/* The NEON rung of the pair in kernels_x86_64.S: four lanes, the same  */
+/* reduction, coefficients and rounding as qw4_expf, so the result      */
+/* tracks the scalar twin the way the x86 tiers do.                     */
+/*                                                                     */
+/* This file has no literal pool, so the constants are built in w9 and  */
+/* duplicated into caller-saved v16-v26; w16-w26 alias their low lane,  */
+/* which is what the scalar tail uses. Callee-saved v8-v15 untouched.   */
+/* ------------------------------------------------------------------ */
+.macro NEON_EXP_CONSTS
+    mov     w9, #0x42B0
+    lsl     w9, w9, #16
+    dup     v16.4s, w9                 /* 88.0 */
+    mov     w9, #0xC2B0
+    lsl     w9, w9, #16
+    dup     v17.4s, w9                 /* -88.0 */
+    mov     w9, #0x3FB8
+    lsl     w9, w9, #16
+    movk    w9, #0xAA3B
+    dup     v18.4s, w9                 /* log2(e) */
+    mov     w9, #0x3F31
+    lsl     w9, w9, #16
+    movk    w9, #0x7218
+    dup     v19.4s, w9                 /* ln 2 */
+    mov     w9, #0x3F00
+    lsl     w9, w9, #16
+    dup     v20.4s, w9                 /* 0.5 */
+    mov     w9, #0x3F80
+    lsl     w9, w9, #16
+    dup     v21.4s, w9                 /* 1.0 */
+    dup     v22.4s, w9                 /* 127 << 23 */
+    mov     w9, #0x3C08
+    lsl     w9, w9, #16
+    movk    w9, #0x8889
+    dup     v23.4s, w9                 /* 1/120 */
+    mov     w9, #0x3D2A
+    lsl     w9, w9, #16
+    movk    w9, #0xAAAB
+    dup     v24.4s, w9                 /* 1/24 */
+    mov     w9, #0x3E2A
+    lsl     w9, w9, #16
+    movk    w9, #0xAAAB
+    dup     v25.4s, w9                 /* 1/6 */
+    mov     w9, #0x8000
+    lsl     w9, w9, #16
+    dup     v26.4s, w9                 /* sign bit */
+.endm
+
+.globl SYM(qw4_vec_sigmoid_neon)
+SYM(qw4_vec_sigmoid_neon):
+    NEON_EXP_CONSTS
+    lsr     w3, w1, #2
+    cbz     w3, .Lsig_n_tail
+.Lsig_n_loop:
+    ldr     q0, [x0]
+    fneg    v2.4s, v0.4s
+    fmax    v2.4s, v2.4s, v17.4s
+    fmin    v2.4s, v2.4s, v16.4s
+    fmul    v3.4s, v2.4s, v18.4s
+    and     v4.16b, v3.16b, v26.16b
+    orr     v4.16b, v4.16b, v20.16b
+    fadd    v4.4s, v4.4s, v3.4s
+    fcvtzs  v4.4s, v4.4s
+    scvtf   v5.4s, v4.4s
+    fmul    v5.4s, v5.4s, v19.4s
+    fsub    v3.4s, v2.4s, v5.4s
+    fmul    v6.4s, v3.4s, v23.4s
+    fadd    v6.4s, v6.4s, v24.4s
+    fmul    v6.4s, v6.4s, v3.4s
+    fadd    v6.4s, v6.4s, v25.4s
+    fmul    v6.4s, v6.4s, v3.4s
+    fadd    v6.4s, v6.4s, v20.4s
+    fmul    v6.4s, v6.4s, v3.4s
+    fadd    v6.4s, v6.4s, v21.4s
+    fmul    v6.4s, v6.4s, v3.4s
+    fadd    v6.4s, v6.4s, v21.4s
+    shl     v4.4s, v4.4s, #23
+    add     v4.4s, v4.4s, v22.4s
+    fmul    v6.4s, v6.4s, v4.4s        /* exp(-x) */
+    fadd    v7.4s, v6.4s, v21.4s
+    fdiv    v0.4s, v21.4s, v7.4s
+    str     q0, [x0], #16
+    subs    w3, w3, #1
+    b.ne    .Lsig_n_loop
+.Lsig_n_tail:
+    and     w4, w1, #3
+    cbz     w4, .Lsig_n_done
+.Lsig_n_tail_loop:
+    ldr     s0, [x0]
+    fneg    s2, s0
+    fmax    s2, s2, s17
+    fmin    s2, s2, s16
+    fmul    s3, s2, s18
+    fmov    w5, s3
+    and     w5, w5, w26
+    orr     w5, w5, w20
+    fmov    s4, w5
+    fadd    s4, s4, s3
+    fcvtzs  s4, s4
+    scvtf   s5, s4
+    fmul    s5, s5, s19
+    fsub    s3, s2, s5
+    fmul    s6, s3, s23
+    fadd    s6, s6, s24
+    fmul    s6, s6, s3
+    fadd    s6, s6, s25
+    fmul    s6, s6, s3
+    fadd    s6, s6, s20
+    fmul    s6, s6, s3
+    fadd    s6, s6, s21
+    fmul    s6, s6, s3
+    fadd    s6, s6, s21
+    fmov    w5, s4
+    lsl     w5, w5, #23
+    add     w5, w5, w22
+    fmov    s4, w5
+    fmul    s6, s6, s4
+    fadd    s7, s6, s21
+    fdiv    s0, s21, s7
+    str     s0, [x0], #4
+    subs    w4, w4, #1
+    b.ne    .Lsig_n_tail_loop
+.Lsig_n_done:
+    ret
+
+.globl SYM(qw4_vec_silu_neon)
+SYM(qw4_vec_silu_neon):
+    NEON_EXP_CONSTS
+    lsr     w3, w1, #2
+    cbz     w3, .Lsil_n_tail
+.Lsil_n_loop:
+    ldr     q0, [x0]
+    mov     v1.16b, v0.16b             /* x, for the numerator */
+    fneg    v2.4s, v0.4s
+    fmax    v2.4s, v2.4s, v17.4s
+    fmin    v2.4s, v2.4s, v16.4s
+    fmul    v3.4s, v2.4s, v18.4s
+    and     v4.16b, v3.16b, v26.16b
+    orr     v4.16b, v4.16b, v20.16b
+    fadd    v4.4s, v4.4s, v3.4s
+    fcvtzs  v4.4s, v4.4s
+    scvtf   v5.4s, v4.4s
+    fmul    v5.4s, v5.4s, v19.4s
+    fsub    v3.4s, v2.4s, v5.4s
+    fmul    v6.4s, v3.4s, v23.4s
+    fadd    v6.4s, v6.4s, v24.4s
+    fmul    v6.4s, v6.4s, v3.4s
+    fadd    v6.4s, v6.4s, v25.4s
+    fmul    v6.4s, v6.4s, v3.4s
+    fadd    v6.4s, v6.4s, v20.4s
+    fmul    v6.4s, v6.4s, v3.4s
+    fadd    v6.4s, v6.4s, v21.4s
+    fmul    v6.4s, v6.4s, v3.4s
+    fadd    v6.4s, v6.4s, v21.4s
+    shl     v4.4s, v4.4s, #23
+    add     v4.4s, v4.4s, v22.4s
+    fmul    v6.4s, v6.4s, v4.4s        /* exp(-x) */
+    fadd    v7.4s, v6.4s, v21.4s
+    fdiv    v0.4s, v1.4s, v7.4s
+    str     q0, [x0], #16
+    subs    w3, w3, #1
+    b.ne    .Lsil_n_loop
+.Lsil_n_tail:
+    and     w4, w1, #3
+    cbz     w4, .Lsil_n_done
+.Lsil_n_tail_loop:
+    ldr     s0, [x0]
+    fmov    s1, s0
+    fneg    s2, s0
+    fmax    s2, s2, s17
+    fmin    s2, s2, s16
+    fmul    s3, s2, s18
+    fmov    w5, s3
+    and     w5, w5, w26
+    orr     w5, w5, w20
+    fmov    s4, w5
+    fadd    s4, s4, s3
+    fcvtzs  s4, s4
+    scvtf   s5, s4
+    fmul    s5, s5, s19
+    fsub    s3, s2, s5
+    fmul    s6, s3, s23
+    fadd    s6, s6, s24
+    fmul    s6, s6, s3
+    fadd    s6, s6, s25
+    fmul    s6, s6, s3
+    fadd    s6, s6, s20
+    fmul    s6, s6, s3
+    fadd    s6, s6, s21
+    fmul    s6, s6, s3
+    fadd    s6, s6, s21
+    fmov    w5, s4
+    lsl     w5, w5, #23
+    add     w5, w5, w22
+    fmov    s4, w5
+    fmul    s6, s6, s4
+    fadd    s7, s6, s21
+    fdiv    s0, s1, s7
+    str     s0, [x0], #4
+    subs    w4, w4, #1
+    b.ne    .Lsil_n_tail_loop
+.Lsil_n_done:
+    ret
+
 #if defined(__ELF__)
 .section .note.GNU-stack,"",@progbits
 #endif

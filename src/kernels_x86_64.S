@@ -387,10 +387,158 @@ FUNC(qw4_vec_scale_avx2, .-qw4_vec_scale_avx2)
     vzeroupper
     EXIT_CALLEE
 
+/* ------------------------------------------------------------------ */
+/* void qw4_vec_sigmoid_avx2(float *x, int n)                          */
+/* void qw4_vec_silu_avx2(float *x, int n)                             */
+/* In place: y = 1/(1+exp(-x)) and y = x/(1+exp(-x)).                 */
+/*                                                                    */
+/* They replace the serial loops around qw4_expf that the hyper-       */
+/* connection mix and the GDN conv ran per element: 655k sigmoids and  */
+/* 328k silus a token, measured at 6.1 ms of a 115 ms warm token and   */
+/* the largest non-matvec stretch left in the token.                  */
+/*                                                                    */
+/* exp(-x) uses the same reduction, the same six coefficients and the  */
+/* same rounding (add +-0.5, truncate toward zero) as qw4_expf in       */
+/* src/sys.c, so the result matches the scalar twin to the last ulp.   */
+/* Past +-88 the scalar saturates and this clamps; both then give 0 or */
+/* 1 to within 1e-38. NaN is clamped rather than propagated, which is  */
+/* a deliberate divergence from the twin: no per-token input to these  */
+/* kernels is NaN, and the compare would cost a pass per vector.       */
+/* ------------------------------------------------------------------ */
+.macro EXP_NEG8
+    vxorps      ymm1, ymm0, YMMWORD PTR [rip + .Lc_sign]
+    vmaxps      ymm1, ymm1, YMMWORD PTR [rip + .Lc_n88]
+    vminps      ymm1, ymm1, YMMWORD PTR [rip + .Lc_p88]
+    vmulps      ymm2, ymm1, YMMWORD PTR [rip + .Lc_log2e]
+    vandps      ymm3, ymm2, YMMWORD PTR [rip + .Lc_sign]
+    vorps       ymm3, ymm3, YMMWORD PTR [rip + .Lc_half]
+    vaddps      ymm3, ymm3, ymm2
+    vcvttps2dq  ymm3, ymm3
+    vcvtdq2ps   ymm5, ymm3
+    vmulps      ymm5, ymm5, YMMWORD PTR [rip + .Lc_ln2]
+    vsubps      ymm2, ymm1, ymm5
+    vmulps      ymm4, ymm2, YMMWORD PTR [rip + .Lc_k5]
+    vaddps      ymm4, ymm4, YMMWORD PTR [rip + .Lc_k4]
+    vmulps      ymm4, ymm4, ymm2
+    vaddps      ymm4, ymm4, YMMWORD PTR [rip + .Lc_k3]
+    vmulps      ymm4, ymm4, ymm2
+    vaddps      ymm4, ymm4, YMMWORD PTR [rip + .Lc_half]
+    vmulps      ymm4, ymm4, ymm2
+    vaddps      ymm4, ymm4, YMMWORD PTR [rip + .Lc_one8]
+    vmulps      ymm4, ymm4, ymm2
+    vaddps      ymm4, ymm4, YMMWORD PTR [rip + .Lc_one8]
+    vpslld      ymm5, ymm3, 23
+    vpaddd      ymm5, ymm5, YMMWORD PTR [rip + .Lc_bias]
+    vmulps      ymm4, ymm4, ymm5
+.endm
+
+FUNC(qw4_vec_sigmoid_avx2, .-qw4_vec_sigmoid_avx2)
+    ENTER_CALLEE
+#ifdef _WIN32
+    mov     rdi, rcx
+    mov     esi, edx
+#endif
+    xor     eax, eax
+    mov     r9d, esi
+    and     r9d, -8
+    jz      .Lsig_tail
+.Lsig_loop:
+    vmovups ymm0, [rdi + rax*4]
+    EXP_NEG8
+    vaddps  ymm5, ymm4, YMMWORD PTR [rip + .Lc_one8]
+    vmovaps ymm1, YMMWORD PTR [rip + .Lc_one8]
+    vdivps  ymm0, ymm1, ymm5
+    vmovups [rdi + rax*4], ymm0
+    add     eax, 8
+    cmp     eax, r9d
+    jb      .Lsig_loop
+.Lsig_tail:
+    cmp     eax, esi
+    jge     .Lsig_done
+.Lsig_tail_loop:
+    vmovss  xmm0, [rdi + rax*4]
+    EXP_NEG8
+    vaddss  xmm5, xmm4, DWORD PTR [rip + .Lone]
+    vmovss  xmm1, DWORD PTR [rip + .Lone]
+    vdivss  xmm0, xmm1, xmm5
+    vmovss  [rdi + rax*4], xmm0
+    inc     eax
+    jmp     .Lsig_tail
+.Lsig_done:
+    vzeroupper
+    EXIT_CALLEE
+
+FUNC(qw4_vec_silu_avx2, .-qw4_vec_silu_avx2)
+    ENTER_CALLEE
+#ifdef _WIN32
+    mov     rdi, rcx
+    mov     esi, edx
+#endif
+    xor     eax, eax
+    mov     r9d, esi
+    and     r9d, -8
+    jz      .Lsil_tail
+.Lsil_loop:
+    vmovups ymm0, [rdi + rax*4]
+    EXP_NEG8
+    vaddps  ymm5, ymm4, YMMWORD PTR [rip + .Lc_one8]
+    vdivps  ymm0, ymm0, ymm5
+    vmovups [rdi + rax*4], ymm0
+    add     eax, 8
+    cmp     eax, r9d
+    jb      .Lsil_loop
+.Lsil_tail:
+    cmp     eax, esi
+    jge     .Lsil_done
+.Lsil_tail_loop:
+    vmovss  xmm0, [rdi + rax*4]
+    EXP_NEG8
+    vaddss  xmm5, xmm4, DWORD PTR [rip + .Lone]
+    vdivss  xmm0, xmm0, xmm5
+    vmovss  [rdi + rax*4], xmm0
+    inc     eax
+    jmp     .Lsil_tail
+.Lsil_done:
+    vzeroupper
+    EXIT_CALLEE
+
 .section .rodata
 .align 4
 .Lone:
     .float 1.0
+
+/* 8-lane copies for the vector exp above: a VEX arithmetic instruction has
+ * no broadcast-from-memory form, so each constant is stored eight times. */
+.align 32
+.Lc_p88:
+    .float 88.0, 88.0, 88.0, 88.0, 88.0, 88.0, 88.0, 88.0
+.Lc_n88:
+    .float -88.0, -88.0, -88.0, -88.0, -88.0, -88.0, -88.0, -88.0
+.Lc_log2e:
+    .float 1.4426950408889634, 1.4426950408889634, 1.4426950408889634, 1.4426950408889634
+    .float 1.4426950408889634, 1.4426950408889634, 1.4426950408889634, 1.4426950408889634
+.Lc_ln2:
+    .float 0.6931471805599453, 0.6931471805599453, 0.6931471805599453, 0.6931471805599453
+    .float 0.6931471805599453, 0.6931471805599453, 0.6931471805599453, 0.6931471805599453
+.Lc_half:
+    .float 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5
+.Lc_one8:
+    .float 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0
+.Lc_k5:
+    .float 0.0083333338, 0.0083333338, 0.0083333338, 0.0083333338
+    .float 0.0083333338, 0.0083333338, 0.0083333338, 0.0083333338
+.Lc_k4:
+    .float 0.041666667, 0.041666667, 0.041666667, 0.041666667
+    .float 0.041666667, 0.041666667, 0.041666667, 0.041666667
+.Lc_k3:
+    .float 0.16666667, 0.16666667, 0.16666667, 0.16666667
+    .float 0.16666667, 0.16666667, 0.16666667, 0.16666667
+.Lc_sign:
+    .long 0x80000000, 0x80000000, 0x80000000, 0x80000000
+    .long 0x80000000, 0x80000000, 0x80000000, 0x80000000
+.Lc_bias:
+    .long 0x3F800000, 0x3F800000, 0x3F800000, 0x3F800000
+    .long 0x3F800000, 0x3F800000, 0x3F800000, 0x3F800000
 #if defined(__ELF__)
 .section .note.GNU-stack,"",@progbits
 #endif

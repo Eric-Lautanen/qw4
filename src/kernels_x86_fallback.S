@@ -450,6 +450,118 @@ FUNC(qw4_vec_scale_sse2, .-qw4_vec_scale_sse2)
 .Lvs2_done:
     EXIT_CALLEE
 
+/* ------------------------------------------------------------------ */
+/* void qw4_vec_sigmoid_sse2(float *x, int n)                          */
+/* void qw4_vec_silu_sse2(float *x, int n)                             */
+/* The SSE2 rung of the pair in kernels_x86_64.S: four lanes, one       */
+/* vector exp per iteration, same reduction, coefficients and rounding. */
+/* See that file for why these exist and what they replaced.            */
+/* ------------------------------------------------------------------ */
+.macro EXP_NEG4
+    movaps      xmm1, xmm0
+    xorps       xmm1, XMMWORD PTR [rip + .Lc4_sign]
+    maxps       xmm1, XMMWORD PTR [rip + .Lc4_n88]
+    minps       xmm1, XMMWORD PTR [rip + .Lc4_p88]
+    movaps      xmm2, xmm1
+    mulps       xmm2, XMMWORD PTR [rip + .Lc4_log2e]
+    movaps      xmm3, xmm2
+    andps       xmm3, XMMWORD PTR [rip + .Lc4_sign]
+    orps        xmm3, XMMWORD PTR [rip + .Lc4_half]
+    addps       xmm3, xmm2
+    cvttps2dq   xmm3, xmm3
+    cvtdq2ps    xmm4, xmm3
+    mulps       xmm4, XMMWORD PTR [rip + .Lc4_ln2]
+    movaps      xmm2, xmm1
+    subps       xmm2, xmm4
+    movaps      xmm4, xmm2
+    mulps       xmm4, XMMWORD PTR [rip + .Lc4_k5]
+    addps       xmm4, XMMWORD PTR [rip + .Lc4_k4]
+    mulps       xmm4, xmm2
+    addps       xmm4, XMMWORD PTR [rip + .Lc4_k3]
+    mulps       xmm4, xmm2
+    addps       xmm4, XMMWORD PTR [rip + .Lc4_half]
+    mulps       xmm4, xmm2
+    addps       xmm4, XMMWORD PTR [rip + .Lc4_one]
+    mulps       xmm4, xmm2
+    addps       xmm4, XMMWORD PTR [rip + .Lc4_one]
+    pslld       xmm3, 23
+    paddd       xmm3, XMMWORD PTR [rip + .Lc4_bias]
+    mulps       xmm4, xmm3
+.endm
+
+FUNC(qw4_vec_sigmoid_sse2, .-qw4_vec_sigmoid_sse2)
+    ENTER_CALLEE
+#ifdef _WIN32
+    mov     rdi, rcx
+    mov     esi, edx
+#endif
+    xor     eax, eax
+    mov     r9d, esi
+    and     r9d, -4
+    jz      .Lsig2_tail
+.Lsig2_loop:
+    movups  xmm0, [rdi + rax*4]
+    EXP_NEG4
+    movaps  xmm5, xmm4
+    addps   xmm5, XMMWORD PTR [rip + .Lc4_one]
+    movaps  xmm1, XMMWORD PTR [rip + .Lc4_one]
+    divps   xmm1, xmm5
+    movaps  xmm0, xmm1
+    movups  [rdi + rax*4], xmm0
+    add     eax, 4
+    cmp     eax, r9d
+    jb      .Lsig2_loop
+.Lsig2_tail:
+    cmp     eax, esi
+    jge     .Lsig2_done
+.Lsig2_tail_loop:
+    movss   xmm0, [rdi + rax*4]
+    EXP_NEG4
+    movaps  xmm5, xmm4
+    addss   xmm5, DWORD PTR [rip + .Lone4]
+    movss   xmm1, DWORD PTR [rip + .Lone4]
+    divss   xmm1, xmm5
+    movss   [rdi + rax*4], xmm1
+    inc     eax
+    jmp     .Lsig2_tail
+.Lsig2_done:
+    EXIT_CALLEE
+
+FUNC(qw4_vec_silu_sse2, .-qw4_vec_silu_sse2)
+    ENTER_CALLEE
+#ifdef _WIN32
+    mov     rdi, rcx
+    mov     esi, edx
+#endif
+    xor     eax, eax
+    mov     r9d, esi
+    and     r9d, -4
+    jz      .Lsil2_tail
+.Lsil2_loop:
+    movups  xmm0, [rdi + rax*4]
+    EXP_NEG4
+    movaps  xmm5, xmm4
+    addps   xmm5, XMMWORD PTR [rip + .Lc4_one]
+    divps   xmm0, xmm5
+    movups  [rdi + rax*4], xmm0
+    add     eax, 4
+    cmp     eax, r9d
+    jb      .Lsil2_loop
+.Lsil2_tail:
+    cmp     eax, esi
+    jge     .Lsil2_done
+.Lsil2_tail_loop:
+    movss   xmm0, [rdi + rax*4]
+    EXP_NEG4
+    movaps  xmm5, xmm4
+    addss   xmm5, DWORD PTR [rip + .Lone4]
+    divss   xmm0, xmm5
+    movss   [rdi + rax*4], xmm0
+    inc     eax
+    jmp     .Lsil2_tail
+.Lsil2_done:
+    EXIT_CALLEE
+
 /* ================================================================== */
 /* AVX2 tier without FMA.                                             */
 /* 256-bit VEX AVX2, but every fused multiply-add is vmulps + vaddps. */
@@ -774,6 +886,33 @@ FUNC(qw4_rmsnorm_avx2_nofma, .-qw4_rmsnorm_avx2_nofma)
 .align 16
 .Leight:
     .long 8, 8, 8, 8
+
+.align 4
+.Lone4:
+    .float 1.0
+.align 16
+.Lc4_p88:
+    .float 88.0, 88.0, 88.0, 88.0
+.Lc4_n88:
+    .float -88.0, -88.0, -88.0, -88.0
+.Lc4_log2e:
+    .float 1.4426950408889634, 1.4426950408889634, 1.4426950408889634, 1.4426950408889634
+.Lc4_ln2:
+    .float 0.6931471805599453, 0.6931471805599453, 0.6931471805599453, 0.6931471805599453
+.Lc4_half:
+    .float 0.5, 0.5, 0.5, 0.5
+.Lc4_one:
+    .float 1.0, 1.0, 1.0, 1.0
+.Lc4_k5:
+    .float 0.0083333338, 0.0083333338, 0.0083333338, 0.0083333338
+.Lc4_k4:
+    .float 0.041666667, 0.041666667, 0.041666667, 0.041666667
+.Lc4_k3:
+    .float 0.16666667, 0.16666667, 0.16666667, 0.16666667
+.Lc4_sign:
+    .long 0x80000000, 0x80000000, 0x80000000, 0x80000000
+.Lc4_bias:
+    .long 0x3F800000, 0x3F800000, 0x3F800000, 0x3F800000
 
 #if defined(__ELF__)
 .section .note.GNU-stack,"",@progbits

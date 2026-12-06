@@ -72,3 +72,20 @@ void qw4_vec_scale_scalar(float *x, float s, int n)
     int i;
     for (i = 0; i < n; i++) x[i] *= s;
 }
+
+/* The two elementwise functions the per-token path used to inline as a loop
+ * around qw4_expf. Written as kernels for the same reason the dots are: they
+ * run over 655k (sigmoid) and 328k (silu) elements a token, and a vector exp
+ * is the difference between a serial dependency chain and eight independent
+ * ones. These are the oracle the assembly tiers are checked against. */
+void qw4_vec_sigmoid_scalar(float *x, int n)
+{
+    int i;
+    for (i = 0; i < n; i++) x[i] = 1.0f / (1.0f + qw4_expf(-x[i]));
+}
+
+void qw4_vec_silu_scalar(float *x, int n)
+{
+    int i;
+    for (i = 0; i < n; i++) x[i] = x[i] / (1.0f + qw4_expf(-x[i]));
+}

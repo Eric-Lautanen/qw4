@@ -228,6 +228,12 @@ typedef struct {
     void  (*rmsnorm)(float *, const float *, const float *, int, float);
     void  (*vec_add)(float *, const float *, int);
     void  (*vec_scale)(float *, float, int);
+    /* in place, one element at a time: y = 1/(1+exp(-x)) and y = x/(1+exp(-x)).
+     * These are the two functions the hyper-connection mix and the GDN conv
+     * apply to every element of their streams; they were the largest serial
+     * stretch left in a token that is not a dot product. */
+    void  (*vec_sigmoid)(float *, int);
+    void  (*vec_silu)(float *, int);
     const char *isa;
 } qw4_kernels;
 
@@ -248,12 +254,16 @@ void  qw4_vec_add_scalar(float *dst, const float *src, int n);
 void  qw4_rmsnorm_avx2(float *out, const float *in, const float *w, int n, float eps);
 void  qw4_rmsnorm_neon(float *out, const float *in, const float *w, int n, float eps);
 void  qw4_vec_scale_scalar(float *x, float s, int n);
+void  qw4_vec_sigmoid_scalar(float *x, int n);
+void  qw4_vec_silu_scalar(float *x, int n);
 
 float qw4_dot_f32_avx2(const float *a, const float *b, int n);
 float qw4_dot_q8_avx2(const float *a, const void *blk, int n);
 float qw4_dot_q4_avx2(const float *a, const void *blk, int n);
 void  qw4_vec_add_avx2(float *dst, const float *src, int n);
 void  qw4_vec_scale_avx2(float *x, float s, int n);
+void  qw4_vec_sigmoid_avx2(float *x, int n);
+void  qw4_vec_silu_avx2(float *x, int n);
 
 float qw4_dot_f32_avx512(const float *a, const float *b, int n);
 float qw4_dot_q8_avx512(const float *a, const void *blk, int n);
@@ -269,6 +279,8 @@ float qw4_dot_q4_sse2(const float *a, const void *blk, int n);
 void  qw4_rmsnorm_sse2(float *out, const float *in, const float *w, int n, float eps);
 void  qw4_vec_add_sse2(float *dst, const float *src, int n);
 void  qw4_vec_scale_sse2(float *x, float s, int n);
+void  qw4_vec_sigmoid_sse2(float *x, int n);
+void  qw4_vec_silu_sse2(float *x, int n);
 
 float qw4_dot_f32_avx2_nofma(const float *a, const float *b, int n);
 float qw4_dot_q8_avx2_nofma(const float *a, const void *blk, int n);
@@ -280,6 +292,8 @@ float qw4_dot_q8_neon(const float *a, const void *blk, int n);
 float qw4_dot_q4_neon(const float *a, const void *blk, int n);
 void  qw4_vec_add_neon(float *dst, const float *src, int n);
 void  qw4_vec_scale_neon(float *x, float s, int n);
+void  qw4_vec_sigmoid_neon(float *x, int n);
+void  qw4_vec_silu_neon(float *x, int n);
 
 /* ---- hyper-connections (src/hyper.c) ------------------------------------
  * Mixed in at the top of every block: the wide residual is normed per stream,

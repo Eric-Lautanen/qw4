@@ -162,6 +162,21 @@ static int check_tier(const char *isa)
         g_kern.vec_scale(out, 1.5f, n);
         for (i = 0; i < n; i++) ref[i] = a[i] * 1.5f;
         fails += cmp_arr(isa, "vec_scale", out, ref, n);
+
+        /* sigmoid and silu: a deterministic sweep over +-10, wide enough to
+         * exercise the range reduction (|x| > 0.35) and the sign handling on
+         * both sides of zero, rather than only the polynomial's flat middle. */
+        for (i = 0; i < n; i++) out[i] = (float)((i * 37) % 400 - 200) * 0.05f;
+        memcpy(ref, out, (size_t)n * sizeof(float));
+        qw4_vec_sigmoid_scalar(ref, n);
+        g_kern.vec_sigmoid(out, n);
+        fails += cmp_arr(isa, "vec_sigmoid", out, ref, n);
+
+        for (i = 0; i < n; i++) out[i] = (float)((i * 37) % 400 - 200) * 0.05f;
+        memcpy(ref, out, (size_t)n * sizeof(float));
+        qw4_vec_silu_scalar(ref, n);
+        g_kern.vec_silu(out, n);
+        fails += cmp_arr(isa, "vec_silu", out, ref, n);
     }
 
     free(a); free(b); free(w); free(ref); free(out); free(q8); free(q4);

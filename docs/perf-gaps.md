@@ -170,11 +170,32 @@ measurable for being one call rather than part of a bigger one. Fusing a layer's
 dense projections into one dispatch therefore has nothing to win: the prototype
 was not built.
 
-At bench's rate, 714 MB/token of dense weights is 21 ms. The profile says that
-phase takes 89 ms. So ~68 ms, 76% of it, is work that is not a dot product at
-all — which lines up with tinsel-a's audit of ~1.13M out-of-line `qw4_expf`
-calls per token in serial silu/sigmoid loops. The next target is that elementwise
-serial work, not the matvec.
+At bench's rate, 714 MB/token of dense weights is 21 ms. The profile said that
+phase takes 89 ms. That gap was first read as ~1.13M out-of-line `qw4_expf`
+calls per token in serial silu/sigmoid loops, and the call count was right —
+but the *cost* was not: a probe over exactly those counts (655k sigmoid, 328k
+silu, the same qw4_expf, -O3) measures them at **4.15 + 1.91 = 6.1 ms**, not
+68 ms. The phase figure itself predates blocked row partitioning, which lifted
+every phase per byte; the gap was mostly partitioning, not arithmetic.
+
+## Measured and fixed: `vec_sigmoid` / `vec_silu`
+
+The 6.1 ms was still worth removing, and it was the last elementwise work in
+the token path that ran one element at a time. Both are kernel-table entries
+now — AVX2, SSE2 and NEON, each with a scalar twin the tier selftest checks
+against — using the same reduction, coefficients and rounding as `qw4_expf`.
+Wired into `qw4_hc_mix` (one call over the 8192-wide gate block instead of 8192
+calls inside the accumulation loop) and the rank projection's silu. Measured
+with `QW4_PHASE=1`, slim, ctx 128, 12 threads, two interleaved pairs against the
+pre-change binary: mix **37.71/35.41 → 31.92/31.29 ms/token**, wall 139.0/127.7
+→ 129.4/124.9 ms. Mix is the phase the change is in, so its −5.0 ms median is
+the attributable part; the wall delta agrees with it. Greedy output is
+byte-identical to the pre-change binary (12 tokens, France, and the tiny
+fixture), so this is free throughput.
+
+The GDN conv's silu (328k of the 983k calls) lives in `src/model.c` and is not
+wired yet — `src/model.c` was held by another agent when this landed. The
+kernel is there; it is a two-line change for whoever holds that file.
 
 ## Rejected: rolling slab prefetch in the decode MoE path
 

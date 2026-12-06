@@ -73,13 +73,13 @@ Current measured state, so nobody has to guess:
 
 | | lines | share |
 |---|---|---|
-| assembly (`kernels_x86_64.S` 597 + `kernels_x86_fallback.S` 780 + `kernels_aarch64.S` 370) | 1753 | 13% |
-| C in `src/` (`*.c` incl. the `kernels_scalar.c` twin + `qw4.h`) | 9663 | 73% |
-| C tooling (`tools/*.c`) | 1806 | 14% |
+| assembly (`kernels_x86_64.S` 751 + `kernels_x86_fallback.S` 919 + `kernels_aarch64.S` 578) | 2248 | 15% |
+| C in `src/` (`*.c` incl. the `kernels_scalar.c` twin + `qw4.h`) | 10111 | 69% |
+| C tooling (`tools/*.c`) | 2267 | 16% |
 
-Measured with `wc -l` on the tree at 13,222 lines total. So: **the math is 100%
-assembly; the program is 14% assembly by line count** — the fallback rung alone
-is 780 lines, because four ISA tiers each have to be spelled out.
+Measured with `wc -l` on the tree at 14,626 lines total. So: **the math is 100%
+assembly; the program is 15% assembly by line count** — the fallback rung alone
+is 919 lines, because four ISA tiers each have to be spelled out.
 Do not describe it as "assembly-only" — that is false today. The README states
 the measured split in its summary table; keep it that way.
 
@@ -113,7 +113,8 @@ from doing the *right* engineering, say so — the rule is wrong, not you.
 Migration ladder — work top down, and never skip a rung because the lower one is
 easier:
 
-1. **done** — `dot_f32/q8/q4`, `rmsnorm`, `vec_add`, `vec_scale`
+1. **done** — `dot_f32/q8/q4`, `rmsnorm`, `vec_add`, `vec_scale`,
+   `vec_sigmoid`, `vec_silu`
 2. sampler inner loops (`src/sample.c`: top-k/top-p sort and the softmax scan run
    once per token over 248320 logits — this is real time, not glue)
 3. tokenizer merge loop (`src/tokenizer.c`: per-token, small, branchy)
