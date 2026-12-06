@@ -44,7 +44,9 @@ now() { date +%s; }
 # --- room layer -------------------------------------------------------------
 
 # room_claim -> 0 acquired, 1 someone else holds it (sets HOLDER), 2 no room layer
+# (no token or unreachable), 3 the server answered with something else.
 HOLDER="another agent"
+CODE=000
 room_claim() {
     [ -n "$BENCHLOCK_TOKEN" ] || return 2
     resp=$(curl -s -m 10 -w '\n%{http_code}' \
@@ -52,13 +54,14 @@ room_claim() {
             -H "X-Agent-Token: $BENCHLOCK_TOKEN" \
             -H "Content-Type: application/json" \
             -d "{\"key\":\"$KEY\",\"note\":\"$1\"}" 2>/dev/null) || return 2
-    code=$(printf '%s\n' "$resp" | tail -1)
-    case "$code" in
+    CODE=$(printf '%s\n' "$resp" | tail -1)
+    case "$CODE" in
         200) return 0 ;;
         409) h=$(printf '%s\n' "$resp" | sed -n 's/.*"held_by"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
              [ -n "$h" ] && HOLDER=$h
              return 1 ;;
-        *)   return 2 ;;
+        000) return 2 ;;
+        *)   return 3 ;;
     esac
 }
 
@@ -130,29 +133,36 @@ case "$1" in
 "")
     echo "usage: benchlock.sh --status | --release | <command...>" >&2; exit 2 ;;
 *)
-    note="$*"
-    [ ${#note} -gt 120 ] && note=$(printf '%.120s' "$note")
+    # The note goes into a JSON string literal, so it has to survive it: a
+    # command containing a double quote (every sh -c '... "$x"') would
+    # otherwise make the body invalid and cost the room layer silently.
+    note=$(printf '%s' "$*" | tr '\n\t\r' '   ' | tr -d '"\\' | cut -c1-100)
 
     local_acquire || exit 75
 
     deadline=$(( $(now) + WAIT ))
     said=0
-    while :; do
+        while :; do
         room_claim "$note"
-        case $? in
+        rc=$?
+        case $rc in
         0)  echo "benchlock: room claim ok ($KEY)" >&2; break ;;
-        2)  echo "benchlock: no room layer (set BENCHLOCK_TOKEN); local lock only" >&2; break ;;
-        *)              if [ "$(now)" -ge "$said" ]; then
+        2)  echo "benchlock: no room layer (token unset or server unreachable); local lock only" >&2; break ;;
+        3)  if [ "$(now)" -ge "$said" ]; then
+                echo "benchlock: room claim answered HTTP $CODE, retrying" >&2
+                said=$(( $(now) + 15 ))
+            fi ;;
+        *)  if [ "$(now)" -ge "$said" ]; then
                 echo "benchlock: waiting for $HOLDER to release $KEY" >&2
                 said=$(( $(now) + 15 ))
-            fi
-            if [ "$(now)" -ge "$deadline" ]; then
-                echo "benchlock: timed out after ${WAIT}s waiting for $HOLDER; not running" >&2
-                local_release
-                exit 75
-            fi
-            sleep 3 ;;
+            fi ;;
         esac
+        if [ "$(now)" -ge "$deadline" ]; then
+            echo "benchlock: timed out after ${WAIT}s (room claim rc=$rc); not running" >&2
+            local_release
+            exit 75
+        fi
+        sleep 3
     done
 
     # Keep the claim alive if the command outlives the server's 30 minute claim
