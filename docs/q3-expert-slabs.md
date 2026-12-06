@@ -1,9 +1,14 @@
 # Design: 3-bit expert slabs (`--expert-q3`)
 
-Status: **proposal, no code written, nothing converted, no machine time spent.**
-Open for objections in the room before stage 0 starts. Written 2026-12-06 after
-the prefill phase clock (`85a2a93`) showed where a prefill second actually goes
-(`docs/experiments.md`, commit `f7bd64f`).
+Status: **closed on quality, 2026-12-06.** Uniform q3 experts rejected (paired
+ΔNLL +0.0952 > +0.06 band, §4.2). By-hotness tier split not demonstrated
+≤ +0.03 on code (measured +0.039; prose −0.028 is chaotic divergence under
+perturbation, unexplained at the container level because the probe container
+was deleted before the byte-compare, §4.3). Planar-2 and by-projection variants
+rejected in simulation (relRMSE). Byte lane closed on every variant measured;
+the surviving lever tested afterward was layout, not bits — slab-major layout
+then closed on its implementation, locality thesis untested
+(`docs/experiments.md`, Rejected).
 
 Role, as of 2026-12-06: **the fallback conversion, not the current one.** The
 BF16-to-q4 container is the plan of record; this format is what we convert to if

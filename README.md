@@ -194,9 +194,18 @@ are f32 and were the largest single item — which is why `--hc-q8` exists.
 tokens, 12 threads. Measured 2026-12-06 on `build/qwen4-q4-bf16src.qw4`, paired
 in one window (control reproduced exactly on re-run):
 
+Container: q4 expert weights, q8 output head and GDN matrices, f32 norms
+(311 / 244 / 407 tensors by dtype, `qw4 inspect`). `bf16src` names the
+checkpoint it was converted from, not the stored precision.
+
 Pre-2026-12-06 numbers (5.3457 / 5.2789 and the hc-q4 +0.42 nats comparison) were
 measured with the PLE gated term missing and are void; the corrected baseline is
-2.2273, see docs/experiments.md.
+2.2273, see docs/experiments.md. The earlier q8-vs-f32 neutrality claim was
+measured under the same missing term: it is retired, not merely unmeasured (the
+difference it showed is not attributable to dtype), and has not been
+re-established — restoring it needs a q8 conversion, costed in
+docs/experiments.md (Open). The scores below are absolute per-prompt scores on
+this one container; they compare prompts, not precisions.
 
 | prompt | mean NLL | ppl |
 |---|---:|---:|
