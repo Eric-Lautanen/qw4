@@ -154,6 +154,16 @@ static int cmp_d(const void *a, const void *b)
     return (x < y) ? -1 : (x > y);
 }
 
+static double med_d(const double *v, int from, int n)
+{
+    double t[64];
+    int i, m = 0;
+    for (i = from; i < from + n && m < 64; i++) t[m++] = v[i];
+    if (m == 0) return 0.0;
+    qsort(t, (size_t)m, sizeof(t[0]), cmp_d);
+    return (m & 1) ? t[m / 2] : 0.5 * (t[m / 2 - 1] + t[m / 2]);
+}
+
 static double median(const rep_t *r, int from, int n)
 {
     double v[64];
@@ -178,6 +188,8 @@ static void usage(void)
         "  --no-lock     run without the machine lock (deliberate solo run)\n"
         "  --min-free GB refuse to start, and void the series, below this much\n"
         "                free RAM (default 6). --force overrides the refusal\n"
+        "  --ab ENGINE2  interleaved A/B: run ENGINE2 against --engine and report\n"
+        "                the paired ratio, alternating order so drift cancels\n"
         "Everything else is passed through to `qw4 run` unchanged.\n"
         "Exit 0 when the plateau was reached, 3 when --reps ran out first.\n");
 }
@@ -185,7 +197,9 @@ static void usage(void)
 int main(int argc, char **argv)
 {
     rep_t reps[64];
-    char cmd[8192], engine[512], model[512], locker[512], passthru[4096];
+    double bdec[64];
+    char cmd[8192], cmd2[8192], engine[512], engine2[512], model[512], locker[512], passthru[4096];
+    int ab = 0;
     int nreps = 9, tail = 3, i, at = -1, nrun = 0, no_lock = 0, have_locker, best_rep = 0;
     int force = 0, starved = 0;
     double agree = 5.0, floor = 90.0, best = 0.0, min_free = 6.0;
@@ -195,6 +209,7 @@ int main(int argc, char **argv)
         return argc < 2 ? 2 : 0;
     }
 
+    engine2[0] = '\0';
     sibling(engine, sizeof(engine), argv[0], "qw4" QW4_EXE);
     sibling(locker, sizeof(locker), argv[0], "benchlock.sh");
     snprintf(model, sizeof(model), "%s", argv[1]);
@@ -213,6 +228,11 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--no-lock")) { no_lock = 1; continue; }
         if (!strcmp(argv[i], "--force")) { force = 1; continue; }
         if (!strcmp(argv[i], "--min-free") && i + 1 < argc) { min_free = atof(argv[++i]); continue; }
+        if (!strcmp(argv[i], "--ab") && i + 1 < argc) {
+            snprintf(engine2, sizeof(engine2), "%s", argv[++i]);
+            ab = 1;
+            continue;
+        }
         shq(q, sizeof(q), argv[i]);
         if (strlen(passthru) + strlen(q) + 2 < sizeof(passthru)) {
             strcat(passthru, " ");
@@ -226,7 +246,7 @@ int main(int argc, char **argv)
 
     have_locker = !no_lock && have_file(locker);
     {
-        char qe[1024], qm[1024], ql[1024];
+        char qe[1024], qe2[1024], qm[1024], ql[1024];
         shq(qe, sizeof(qe), engine);
         shq(qm, sizeof(qm), model);
         shq(ql, sizeof(ql), locker);
@@ -234,6 +254,13 @@ int main(int argc, char **argv)
             snprintf(cmd, sizeof(cmd), "sh %s %s run %s%s 2>&1", ql, qe, qm, passthru);
         else
             snprintf(cmd, sizeof(cmd), "%s run %s%s 2>&1", qe, qm, passthru);
+        if (ab) {
+            shq(qe2, sizeof(qe2), engine2);
+            if (have_locker)
+                snprintf(cmd2, sizeof(cmd2), "sh %s %s run %s%s 2>&1", ql, qe2, qm, passthru);
+            else
+                snprintf(cmd2, sizeof(cmd2), "%s run %s%s 2>&1", qe2, qm, passthru);
+        }
     }
     if (!have_locker && !no_lock)
         fprintf(stderr, "benchrun: no %s -- running unlocked; another agent's run "
@@ -256,6 +283,66 @@ int main(int argc, char **argv)
             }
             fprintf(stderr, "benchrun: --force given; every rep below is marked.\n");
         }
+    }
+
+    if (ab) {
+        /* Paired A/B. Each pair runs both engines back to back, alternating
+         * which goes first, so a warming cache and a drifting clock hit both
+         * sides equally -- the one A/B shape that survives a shared box. The
+         * reported number is the median of the last `tail` ratios; absolute
+         * tok/s is printed alongside because a ratio alone cannot tell you
+         * whether the box was quiet. */
+        double ratio[64], med_a, med_b, med_r;
+        int rat = -1, npair = 0, from;
+        printf("qw4-benchrun A/B | A %s | B %s\n", engine, engine2);
+        printf("up to %d pairs, order alternates, median of the last %d\n\n", nreps, tail);
+        printf(" pair        A        B      B/A\n");
+        for (i = 0; i < nreps; i++) {
+            char note[256];
+            rep_t rb;
+            note[0] = '\0';
+            if ((i % 2) == 0) {
+                run_one(cmd,  &reps[i], note, sizeof(note));
+                if (note[0]) printf("      %s\n", note);
+                note[0] = '\0';
+                run_one(cmd2, &rb, note, sizeof(note));
+            } else {
+                run_one(cmd2, &rb, note, sizeof(note));
+                if (note[0]) printf("      %s\n", note);
+                note[0] = '\0';
+                run_one(cmd,  &reps[i], note, sizeof(note));
+            }
+            if (note[0]) printf("      %s\n", note);
+            npair++;
+            bdec[i] = rb.decode;
+            if (reps[i].free_gb < min_free || rb.free_gb < min_free) starved = 1;
+            ratio[i] = reps[i].decode > 0.01 ? rb.decode / reps[i].decode : 0.0;
+            printf("%5d  %8.2f %8.2f   %6.3f\n", i + 1, reps[i].decode, rb.decode, ratio[i]);
+            fflush(stdout);
+            if (i >= 1 && rat < 0) {
+                double a = ratio[i - 1], b = ratio[i];
+                double base = a > b ? a : b;
+                if (base > 0.0 && fabs(a - b) / base * 100.0 <= agree) rat = i;
+            }
+            if (rat >= 0 && i >= rat + tail - 1) break;
+        }
+        if (rat < 0 || npair < rat + tail) {
+            printf("\nRATIO NOT SETTLED after %d pairs (last %.3f): raise --reps.\n", npair,
+                   npair > 0 ? ratio[npair - 1] : 0.0);
+            return 3;
+        }
+        from = rat - tail + 1;
+        med_r = med_d(ratio, from, tail);
+        med_a = median(reps, from, tail);
+        med_b = med_d(bdec, from, tail);
+        printf("\npaired ratio from pair %d: median of pairs %d-%d = %.3f "
+               "(%+.1f%%)\n", from + 1, from + 1, rat + 1, med_r, 100.0 * (med_r - 1.0));
+        printf("absolute in the same window: A %.2f, B %.2f tok/s, free RAM %.2f GB\n",
+               med_a, med_b, reps[rat].free_gb);
+        if (starved)
+            printf("INVALID: a run dipped below %.1f GB free; this is a cache "
+                   "measurement, not an engine measurement.\n", min_free);
+        return starved ? 4 : 0;
     }
 
     printf("qw4-benchrun | %s\n", cmd);
