@@ -391,17 +391,24 @@ void qw4_matvec_multi(float *out, size_t out_stride, const qw4_mat *mat,
  * to the OS ahead of the dot turns those serial faults into reads already in
  * progress; the bytes read are identical, only the overlap is new. Best effort:
  * a refused madvise changes nothing. */
+size_t qw4_row_bytes(const qw4_mat *m)
+{
+    if (!m) return 0;
+    switch (m->dtype) {
+    case QT_Q8:  return (size_t)(m->cols / QT_Q8_BLOCK) * QT_Q8_BYTES;
+    case QT_Q4:  return (size_t)(m->cols / QT_Q4_BLOCK) * QT_Q4_BYTES;
+    case QT_F32: return (size_t)m->cols * 4;
+    case QT_F16: return (size_t)m->cols * 2;
+    default: return 0;
+    }
+}
+
 void qw4_prefetch_rows(const qw4_mat *m, int row0, int row1)
 {
     size_t rb;
     if (!m || !m->p || row0 < 0 || row1 <= row0 || row1 > m->rows) return;
-    switch (m->dtype) {
-    case QT_Q8:  rb = (size_t)(m->cols / QT_Q8_BLOCK) * QT_Q8_BYTES; break;
-    case QT_Q4:  rb = (size_t)(m->cols / QT_Q4_BLOCK) * QT_Q4_BYTES; break;
-    case QT_F32: rb = (size_t)m->cols * 4; break;
-    case QT_F16: rb = (size_t)m->cols * 2; break;
-    default: return;
-    }
+    rb = qw4_row_bytes(m);
+    if (!rb) return;
     qw4_prefetch_mem(m->p + (size_t)row0 * rb, (size_t)(row1 - row0) * rb);
 }
 

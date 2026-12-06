@@ -25,6 +25,7 @@ Rules for this file:
 | hc_mix / GDN / SA batched over prefill chunks | 138-token prefill 21.9 → 12.4 s (−43%), output bit-identical | `e894bdd` `3212bef` `9f3e50c` |
 | `vec_sigmoid` / `vec_silu` / `vec_axpy` in the kernel table | mix 37.71/35.41 → 31.92/31.29 ms/token, output identical | `d52ce9b` `bd94d9a` |
 | GDN conv silu + delta-rule axpy through the kernel table | hc-q8, ctx 128, 12 tokens, 12 threads, alternating order, 4 pairs: **9.21 → 10.19 tok/s (mean of 4 runs each, +10.7%; per-pair ratios +4.5/+7.8/+18.1/+13.2%, all four the same sign)**, decode 1305 → 1178 ms per 12 tokens; `mix` 11.23 → 10.21 ms and `attn` 34.10 → 28.41 ms per token. A residual 3.25 ms `moe` difference is impossible for this code and is flagged as boost-clock feedback from the shorter run | `2c98850` |
+| union-wide batched expert prefetch (`QW4_PREFETCH=union`) | one 512-token prefill, same binary, order A,B,B,A (position-balanced): wall **63.9 → 50.5 s (−21.0%)**, `moe` **89.8 → 63.2 ms/token (−29.6%)**; both adjacent comparisons agree (−24.3%, −17.2%). The two-group lookahead was feeding the drive 2.5–3.4 GB/s against the 4.1 GB/s a serial layer pread already reaches | `prefetch_union` in `src/model.c`, `qw4_prefetch_many` in `src/sys.c`; not default yet |
 | prefill phase clock (who reads `QW4_PHASE` next) | 512-token prefill, hc-q8: moe 118.9 (80.4%), proj 11.8 (8.0%), recur 7.5 (5.0%), hc 5.3 (3.6%), out 4.3 (2.9%) of 147.8 ms/token | `85a2a93` |
 
 ## Rejected, with the number that rejected it

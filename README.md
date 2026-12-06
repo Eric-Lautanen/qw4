@@ -283,6 +283,17 @@ fallback instead — 793 ms for 42 tokens against 11 ms on a
 `mkfixture build/x.qw4 hc` model. That fallback is a different code path and not
 what the new table measures.
 
+The prefill table earned its keep on the read path. Expert slab hints used to go
+out two groups ahead of the loop; `QW4_PREFETCH=union` hints the whole routed set
+once per chunk, through one batched `PrefetchVirtualMemory` call holding every
+range. On hc-q8, one 512-token prompt, same binary, order A,B,B,A: **63.9 → 50.5 s
+wall and `moe` 89.8 → 63.2 ms/token**. The old path was feeding the drive 2.5–3.4
+GB/s where a serial layer pread already reaches 4.1, so much of what looked like
+an SSD floor was our own request scheduling. `QW4_PREFETCH=0` disables the hints;
+the default is still the two-group lookahead until the union mode has been
+measured under memory pressure, where hinting a union larger than free RAM could
+thrash.
+
 Ryzen 7 8840HS, 8 threads, head-q4 container, ctx 128, 16 tokens, `--temp 0`,
 warm (one warm-up run first), blocked row partitioning + gate/up fusion
 (both default): 123.4 ms/token wall = 8.10 tok/s. Bytes are counted from
@@ -472,6 +483,7 @@ src/          engine: loader, kernels (.S), model, planner, server, CLI
   kernels_scalar.c      the oracle selftest compares against
 tools/        gguf2qw4 (converter), mkfixture (toy models), ppcheck (NLL gate),
               benchrun (plateau runner), expertwalk (MoE residency/thread probe),
+              directread (uncached drive rate),
               benchlock.sh (one bencher at a time)
 docs/         experiments.md — every change tried, with its number and verdict
               perf-gaps.md — what the fastest CPU engines do that we do not

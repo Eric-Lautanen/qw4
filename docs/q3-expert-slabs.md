@@ -46,9 +46,18 @@ format costs four ISA tiers of asm, a 33 GB conversion and a quality gate.
 Both levers are real and independent: bytes × fill rate = the phase. Nothing in
 this document reduces the value of the read-path work, and nothing in the
 read-path work reduces the *percentage* saved by the format (−35% bytes stays
-−35%) — only the absolute milliseconds at stake on the day it lands. If a fill
-experiment shows `moe` was already at the SSD's serial floor for scattered 640 KB
-reads, then the byte lever is the only one left and this document is the plan.
+−35%) — only the absolute milliseconds at stake on the day it lands.
+
+**The read-path experiment has now been run, and the fill path was the problem.**
+One 512-token prefill, same binary, order A,B,B,A, position-balanced, under the
+lock with 9.4 GB free: wall **63.9 → 50.5 s (−21.0%)** and `moe` **89.8 → 63.2
+ms/token (−29.6%)** just by hinting the whole routed union in one batched
+`PrefetchVirtualMemory` call instead of two groups ahead of the cursor. The
+two-group lookahead was feeding the drive 2.5–3.4 GB/s where a plain serial
+layer pread already reaches 4.1 GB/s. So 2–2.6 GB/s was **our read path, not the
+SSD floor** — and the byte lever now has ~63 ms to work on, not ~119: 3-bit takes
+prefill to ~128 ms/token instead of ~106, a −35% cut on a smaller phase. Still
+worth building after this, but it is no longer the first thing to fix.
 
 **The arithmetic decides the headline before any code exists.** Today's q4 slab
 block is `{f32 scale; uint8 qs[16]}` for 32 elements = 20 bytes = **5.0 bpw**. Any

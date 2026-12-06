@@ -336,18 +336,24 @@ int qw4_pread_at(intptr_t fd, uint64_t off, void *dst, size_t n)
     return 1;
 }
 
-void qw4_prefetch_mem(const void *p, size_t n)
+typedef BOOL (WINAPI *pvm_fn)(HANDLE, ULONG_PTR, void *, ULONG);
+static pvm_fn pvm_get(void)
 {
-    typedef BOOL (WINAPI *pvm_fn)(HANDLE, ULONG_PTR, void *, ULONG);
-    struct range { void *va; size_t bytes; } r;
     static pvm_fn pvm;
     static int looked;
-    if (!p || !n) return;
     if (!looked) {
         HMODULE k = GetModuleHandleA("kernel32.dll");
         if (k) pvm = (pvm_fn)(void *)GetProcAddress(k, "PrefetchVirtualMemory");
         looked = 1;
     }
+    return pvm;
+}
+
+void qw4_prefetch_mem(const void *p, size_t n)
+{
+    struct range { void *va; size_t bytes; } r;
+    pvm_fn pvm = pvm_get();
+    if (!p || !n) return;
     r.va = (void *)p;
     r.bytes = n;
     if (pvm) { pvm(GetCurrentProcess(), 1, &r, 0); return; }
@@ -356,6 +362,24 @@ void qw4_prefetch_mem(const void *p, size_t n)
         volatile uint8_t sink = 0;
         for (i = 0; i < n; i += 4096) sink ^= ((const uint8_t *)p)[i];
         (void)sink;
+    }
+}
+
+/* Every range in one call. PrefetchVirtualMemory takes an array, so the whole
+ * routed union of a prefill chunk goes to the kernel in three syscalls instead
+ * of one per expert -- the difference between a filled drive queue and a drive
+ * that only ever sees the two ranges the old lookahead issued. */
+void qw4_prefetch_many(const void *const *ptrs, const size_t *lens, int n)
+{
+    struct wrange { void *va; size_t bytes; } r[64];
+    pvm_fn pvm = pvm_get();
+    int i;
+    if (!ptrs || !lens || n <= 0) return;
+    if (!pvm) { for (i = 0; i < n; i++) qw4_prefetch_mem(ptrs[i], lens[i]); return; }
+    for (i = 0; i < n; i += 64) {
+        int k, m = n - i < 64 ? n - i : 64;
+        for (k = 0; k < m; k++) { r[k].va = (void *)ptrs[i + k]; r[k].bytes = lens[i + k]; }
+        pvm(GetCurrentProcess(), (ULONG_PTR)m, r, 0);
     }
 }
 #else
@@ -397,6 +421,15 @@ void qw4_prefetch_mem(const void *p, size_t n)
             (void)sink;
         }
     }
+}
+
+/* madvise is already one async call per range, so the batch is just the loop.
+ * Kept as an entry point so the caller has one shape on both platforms. */
+void qw4_prefetch_many(const void *const *ptrs, const size_t *lens, int n)
+{
+    int i;
+    if (!ptrs || !lens || n <= 0) return;
+    for (i = 0; i < n; i++) qw4_prefetch_mem(ptrs[i], lens[i]);
 }
 #endif
 

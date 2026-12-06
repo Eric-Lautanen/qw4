@@ -410,6 +410,12 @@ void  qw4_prefetch_mem(const void *p, size_t n);
 /* Start the read for rows [row0,row1) of a mat ahead of the matvec that needs
  * them (best effort; no-op when the range is already resident). */
 void  qw4_prefetch_rows(const qw4_mat *m, int row0, int row1);
+/* bytes per row for a storage type; 0 when the dtype is not a packed weight */
+size_t qw4_row_bytes(const qw4_mat *m);
+/* Wake many ranges at once. On Windows this is one PrefetchVirtualMemory call
+ * carrying every range, instead of one syscall per expert slab, which is the
+ * difference between filling the drive queue and feeding it two at a time. */
+void  qw4_prefetch_many(const void *const *ptrs, const size_t *lens, int n);
 /* positioned reads; parallel splits the range across the thread pool */
 intptr_t qw4_fd_open(const char *path);
 void  qw4_fd_close(intptr_t fd);

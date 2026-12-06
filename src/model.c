@@ -1029,15 +1029,23 @@ static void moe_expert(qw4_state *s, int l, const float *xn, int e, float w, flo
 }
 
 /* One switch for the slab prefetch, so it can be A/B'd without a rebuild. */
-static int g_prefetch = -1;
-static int prefetch_on(void)
+/* QW4_PREFETCH: unset or 1 = the two-group lookahead, 0 = no hints at all,
+ * union = hint every routed expert once per chunk in one batched call. The last
+ * mode exists to answer whether prefill's expert phase is limited by the drive
+ * or by how few ranges we ask it for at a time. */
+static int g_prefetch = -2;
+static int prefetch_mode(void)
 {
-    if (g_prefetch < 0) {
+    if (g_prefetch == -2) {
         const char *e = getenv("QW4_PREFETCH");
-        g_prefetch = !(e && e[0] == '0');
+        if (!e || !e[0]) g_prefetch = 1;
+        else if (e[0] == '0') g_prefetch = 0;
+        else if (e[0] == 'u' || e[0] == 'U' || e[0] == '2') g_prefetch = 2;
+        else g_prefetch = 1;
     }
     return g_prefetch;
 }
+static int prefetch_on(void) { return prefetch_mode() != 0; }
 
 static void prefetch_experts(qw4_state *s, int l, const int *ids, int n)
 {
@@ -1476,6 +1484,9 @@ typedef struct {
     int b, hc, ne, ff, k, nex, rank;   /* nex = experts, ne = n_embd: not the same thing */
     int qk_dim, v_dim, gab_rows;
     int sq_dim, kv_tot, idxq_dim, idxk_dim;
+    /* ranges for the union-wide prefetch: three per expert, 256 experts */
+    const void *pf_ptr[3 * 256];
+    size_t      pf_len[3 * 256];
 } pref_sc;
 
 static void bind_slot(qw4_state *s, float *slot, int hc, int ne)
@@ -1584,6 +1595,32 @@ static void sa_out_batch(pref_sc *q, const qw4_layer *L)
                      q->w_so, (size_t)q->sq_dim, q->b, 0, L->wo.rows);
 }
 
+/* The whole routed set for one chunk, hinted before the expert loop starts.
+ * Issuing the union up front lets the drive work on it while the CPU is still
+ * in the shared expert; the lookahead below only ever has two groups in flight,
+ * and each group is ~2 MB, so a 2.5 GB/s drive is fed by hand. */
+static void prefetch_union(qw4_state *s, int l, pref_sc *q)
+{
+    const qw4_layer *L = &s->m->layers[l];
+    size_t rgb, rbu, rbd;
+    int e, n = 0, cap = (int)(sizeof(q->pf_ptr) / sizeof(q->pf_ptr[0]));
+    if (s->ec && s->ec[l]) return;      /* the cache path reads for itself */
+    rgb = qw4_row_bytes(&L->e_gate);
+    rbu = qw4_row_bytes(&L->e_up);
+    rbd = qw4_row_bytes(&L->e_down);
+    if (!rgb || !rbu || !rbd) return;
+    for (e = 0; e < q->nex && n + 3 <= cap; e++) {
+        if (q->start[e] >= q->start[e + 1]) continue;
+        q->pf_ptr[n] = L->e_gate.p + (size_t)e * (size_t)q->ff * rgb;
+        q->pf_len[n++] = (size_t)q->ff * rgb;
+        q->pf_ptr[n] = L->e_up.p + (size_t)e * (size_t)q->ff * rbu;
+        q->pf_len[n++] = (size_t)q->ff * rbu;
+        q->pf_ptr[n] = L->e_down.p + (size_t)e * (size_t)q->ne * rbd;
+        q->pf_len[n++] = (size_t)q->ne * rbd;
+    }
+    if (n) qw4_prefetch_many(q->pf_ptr, q->pf_len, n);
+}
+
 static void prefill_moe_chunk(qw4_state *s, int l, pref_sc *q)
 {
     const qw4_layer *L = &s->m->layers[l];
@@ -1637,6 +1674,8 @@ static void prefill_moe_chunk(qw4_state *s, int l, pref_sc *q)
             q->pw[p] = q->rt[(size_t)i * 32 + j].w;
         }
 
+    if (prefetch_mode() == 2) prefetch_union(s, l, q);
+
     for (e = 0; e < nex; e++) {
         const qw4_mat *mg = &L->e_gate, *mu = &L->e_up, *md = &L->e_down;
         qw4_mat cg, cu, cd;
@@ -1644,7 +1683,7 @@ static void prefill_moe_chunk(qw4_state *s, int l, pref_sc *q)
         if (nt <= 0) continue;
         /* Keep the drive busy: the next two non-empty groups start their reads
          * while this one is computed. */
-        if (prefetch_on() && !(s->ec && s->ec[l])) {
+        if (prefetch_mode() == 1 && !(s->ec && s->ec[l])) {
             int look, seen = 0;
             for (look = e + 1; look < nex && seen < 2; look++) {
                 if (q->start[look] < q->start[look + 1]) {
