@@ -37,12 +37,20 @@
 #include <sys/stat.h>
 
 #if defined(_WIN32)
+#  include <windows.h>
+#  include <tlhelp32.h>
+#  include <process.h>
 #  define qw4_popen  _popen
 #  define qw4_pclose _pclose
+#  define qw4_getpid _getpid
 #  define QW4_EXE ".exe"
 #else
+#  include <dirent.h>
+#  include <ctype.h>
+#  include <unistd.h>
 #  define qw4_popen  popen
 #  define qw4_pclose pclose
+#  define qw4_getpid getpid
 #  define QW4_EXE ""
 #endif
 
@@ -69,6 +77,53 @@ static void shq(char *dst, size_t cap, const char *src)
     }
     if (n + 1 < cap) dst[n++] = '"';
     dst[n] = '\0';
+}
+
+/* Is another engine already running? A killed wrapper releases its lock while
+ * its child keeps streaming weights, so the lock cannot answer this and the
+ * free-RAM gate only notices once the box is already gone. On Windows a killed
+ * parent does not kill the child, and on POSIX the same orphan survives a
+ * killed shell. Returns the first pid found, or 0. */
+static long foreign_qw4(void)
+{
+#if defined(_WIN32)
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    PROCESSENTRY32 pe;
+    long found = 0;
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    pe.dwSize = sizeof(pe);
+    if (Process32First(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID != (DWORD)qw4_getpid() &&
+                !_stricmp(pe.szExeFile, "qw4.exe")) { found = (long)pe.th32ProcessID; break; }
+        } while (Process32Next(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+#else
+    DIR *d = opendir("/proc");
+    struct dirent *e;
+    long found = 0;
+    if (!d) return 0;
+    while ((e = readdir(d))) {
+        char path[64], comm[32];
+        FILE *f;
+        size_t n;
+        int i, numeric = 1;
+        for (i = 0; e->d_name[i]; i++)
+            if (!isdigit((unsigned char)e->d_name[i])) { numeric = 0; break; }
+        if (!numeric || atol(e->d_name) == (long)qw4_getpid()) continue;
+        snprintf(path, sizeof(path), "/proc/%s/comm", e->d_name);
+        f = fopen(path, "r");
+        if (!f) continue;
+        n = fread(comm, 1, sizeof(comm) - 1, f);
+        fclose(f);
+        comm[n] = '\0';
+        if (!strncmp(comm, "qw4", 3)) { found = atol(e->d_name); break; }
+    }
+    closedir(d);
+    return found;
+#endif
 }
 
 static int have_file(const char *p)
@@ -269,6 +324,19 @@ int main(int argc, char **argv)
     /* Pre-flight. A rep on a box with 0.1 GB free measures the page cache
      * fighting itself: the same binary reads 1.5 tok/s there and 8.2 on a quiet
      * box. Refusing is cheaper than producing a number someone quotes. */
+    {
+        long stray = foreign_qw4();
+        if (stray && !force) {
+            fprintf(stderr, "benchrun: another engine is running (pid %ld). A killed "
+                            "wrapper leaves its child streaming weights, so this is "
+                            "often an orphan.\n", stray);
+            fprintf(stderr, "benchrun: kill it, or pass --force to measure a "
+                            "contended box deliberately.\n");
+            return 5;
+        }
+        if (stray) fprintf(stderr, "benchrun: --force: another engine (pid %ld) is "
+                                   "live; every rep below is marked.\n", stray);
+    }
     {
         qw4_hw hw;
         qw4_hw_probe(&hw, NULL);
