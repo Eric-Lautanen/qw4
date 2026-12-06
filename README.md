@@ -101,31 +101,39 @@ the next. The KV cache does grow — 22.5 MB at ctx 512, 180 MB at 4096, 1.26 GB
 28,672 — but it is allocated, not scanned, so it costs nothing per token.
 
 **Prefill is the binding constraint, not context, and prefill is not a rate.**
-Each 64-token chunk re-reads the union of the experts it routes to, so the cost
-per chunk is roughly constant and a short prompt pays that fixed cost over very
-few tokens. Measured at t12 on slim+hc-q8: 504 tokens in 47.2 s (10.7 tok/s),
-1009 tokens in 89.4 s (11.3 tok/s) — about 5.6–5.9 s per chunk. The same engine
-with nothing resident took 52.8 s for a 162-token prompt (3.1 tok/s), which is
-the same arithmetic with every chunk paying disk. Quoting one "prefill tok/s"
-across prompt lengths is what makes two people's numbers disagree by 3.5x.
+Measured end to end on this box — t12, ctx 4096, `--prompt-file`, f32 slim, nothing
+else running: 1805 tokens in 197 s, 3610 in 418 s, 4096 in 477 s. That is 109–116
+ms per token, linear in length, ~8.6–9.1 tok/s. The hc-q8 container measures
+10.7–11.3 tok/s on the same shape, which is the same engine 25% cheaper.
 
-Time to first token, from those two states:
-
-| prompt | warm, weights resident | contended, nothing resident |
+| prompt | time to first token | decode at that length |
 |---:|---:|---:|
-| 162 tokens | 18 s | 53 s |
-| 1K tokens | 1.5 min | 5.5 min |
-| 4K tokens | 6 min | 22 min |
-| 32K tokens | 48 min | 3 h |
+| 1.8K tokens | 3.3 min | 3.6 tok/s |
+| 3.6K tokens | 7.0 min | 5.2 tok/s |
+| 4K tokens | 8.0 min | — (context full) |
+| 32K tokens | ~63 min (projected at 115 ms/token) | — |
+
+Two walls, not one. A 4K prompt costs eight minutes before the first token and
+then decodes at 3.6–5.2 tok/s instead of 8.2, because attention reads every
+position. Those two decode figures are one run each and do not order
+monotonically — the point is that both are well under the short-context rate, not
+which is faster. So "usable context" today is about 1–2K tokens: 4K is a coffee
+break plus half speed.
+
+**Chunk size is not the lever.** `--prefill-batch` 64 / 128 / 256 measure 7.7 /
+8.1 / 7.4 tok/s on a 486-token prompt — flat. A chunk does re-read the expert
+union, but 256 experts is ~490 MB and eight chunks is ~4 GB against a 63 s
+prefill; the bulk is per-token traffic. After the stage 1–3 batching, ~0.4 GB per
+token remains (shared expert 199 MB, GDN `out`/`a`/`b`/`conv` 165 MB, router), so
+prefill costs 130 ms/token against decode's 122. The lever is a tiled GEMM over
+those projections ([`docs/perf-gaps.md`](docs/perf-gaps.md) §2), not a bigger
+chunk.
 
 Attention is the only phase that grows with context: 39.9 ms at 5 tokens, 54.9 at
-504, 60.4 at 1009 — about +0.011 ms per context token, so ~+45 ms at 4K on top of
-a 183 ms plateau. Real, but an order of magnitude below what prefill costs.
-
-So the usable ceiling is set by patience, not by the context window: 1–2K tokens
-is comfortable, 4K is a six-minute wait warm, 32K is an hour. The planner will
-allocate all of them; raising the practical limit is the VNNI/GEMM prefill work in
-[`docs/perf-gaps.md`](docs/perf-gaps.md), not a larger window.
+504, 60.4 at 1009 — about +0.011 ms per context token in the phase clock, though
+the wall-clock decode figures above say the end-to-end cost at 1.8–3.6K is larger
+than that slope suggests. Both are measured; the phase clock is one instrument and
+the run is another.
 
 ### What the container costs
 
