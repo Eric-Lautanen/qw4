@@ -53,6 +53,7 @@ Rules for this file:
 | dense-projection batching in `prefill_batch` | ~2× on 64-token prompts (README estimate) | also the prerequisite for MTP |
 | thread affinity | untested on this box | a pinning API that works on Windows and POSIX |
 | attention at long context | +0.011 ms per context token measured to 1K | 2048/4096 points, in flight |
+| `--prefill-batch` chunk sweep | partial: 486 tokens, 32 = 289 s, 64 = 223 s (1.30x), contended | 128 and 256 on a quiet box; a 64-token chunk already routes ~178 of 256 experts, so a bigger chunk may pay the union read over 4x the tokens |
 | GDN conv silu + delta-rule axpy through the kernel table | 245k `qw4_expf` calls and 8.4M mul-adds a token removed from serial loops; arithmetic says 3–4 ms | a quiet pair of 16-token runs; `2c98850` landed unmeasured because the box hit 100 MB free with foreign processes resident |
 
 ## Why the numbers here are comparable
