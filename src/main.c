@@ -223,6 +223,25 @@ static int cmd_run(int argc, char **argv)
         }
     }
 
+    {   /* Unknown options were ignored in silence, which is how a stale binary
+         * "measured" a flag it had never heard of: three runs of the default
+         * prompt, reported as a sweep. Say it out loud instead. */
+        static const char *const known[] = {
+            "--prompt", "--prompt-file", "--tokens", "--ctx", "--threads", "-t",
+            "--temp", "--top-k", "--top-p", "--seed", "--expert-cache",
+            "--expert-slots", "--prefill-batch", NULL
+        };
+        int k;
+        for (k = 3; k < argc; k++) {
+            int ok = 0, m;
+            if (argv[k][0] != '-') continue;
+            for (m = 0; known[m]; m++) if (!strcmp(argv[k], known[m])) { ok = 1; break; }
+            if (!ok)
+                fprintf(stderr, "qw4: unknown option %s ignored -- if it is a new "
+                                "flag, this binary predates it\n", argv[k]);
+        }
+    }
+
     qw4_hw_probe(&hw, path);
     /* Decided before the load, because loading is what initialises the offload.
      * Same rule the plan prints below, from the same probe, so a run and its
