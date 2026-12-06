@@ -477,7 +477,7 @@ static void gdn_head_worker(void *ctx, int head)
     int dk = s->m->cfg.gdn_head_dim;
     int nqk = s->m->cfg.n_gdn_qk_heads;
     int nv = s->m->cfg.n_gdn_v_heads;
-    int h = head, i, t;
+    int h = head, i;
 
     if (h < 0 || h >= nv) return;
     {
@@ -504,7 +504,7 @@ static void gdn_head_worker(void *ctx, int head)
         for (i = 0; i < dk; i++) {
             float kv = g_kern.dot_f32(S + (size_t)i * dk, k, dk);
             float delta = (v[i] - kv) * beta;
-            for (t = 0; t < dk; t++) S[(size_t)i * dk + t] += delta * k[t];
+            g_kern.vec_axpy(S + (size_t)i * dk, delta, k, dk);
             out[i] = g_kern.dot_f32(S + (size_t)i * dk, q, dk);
         }
     }
@@ -541,8 +541,11 @@ static void gdn_recur(qw4_state *s, int l)
         const float *w = L->conv_w + (size_t)t * clen;
         for (i = 0; i < clen; i++)
             acc += w[i] * gc->conv[(size_t)(clen - 1 - i) * ch + t];
-        s->comb[t] = silu(acc);
+        s->comb[t] = acc;
     }
+    /* the activation is the same for every element, so it is one pass over the
+     * block instead of 8192 out-of-line calls per layer (245k a token) */
+    g_kern.vec_silu(s->comb, ch);
     memcpy(s->gqk, s->comb, (size_t)qk_dim * 4);
     memcpy(s->gv, s->comb + qk_dim, (size_t)v_dim * 4);
 
