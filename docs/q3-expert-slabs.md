@@ -18,17 +18,19 @@ prefill: 512 tokens in 79945.8 ms (156 ms/token)
   recur   7.46   5.0%      hc    5.25 3.6%      out 4.33 2.9%
 ```
 
-`moe` is 119 of 148 ms/token: 64 tokens per chunk route to most of the 256
-experts per layer, so a chunk reads 14–20 GB of slabs, and the phase runs at
-**2–2.6 GB/s**. That is not DRAM, and — corrected the same day, from @kepler's
-one-layer residency probe — it is **not this SSD's ceiling either**: a single
-expert fill (1.97 MB) measures **7.2 GB/s**, a serial whole-layer pread
-**4.1 GB/s**, and a 12-thread always-miss walk **5.7 GB/s**. So prefill's `moe`
-sits 2–3× below a fill rate this box demonstrably reaches, which means there are
-**two levers, not one**: the bytes per element (§1–§5) and the read path (§0.1).
-They multiply, and the read path is cheaper, carries no quality risk and needs no
-conversion — so it is ordered first here, even though this document is about the
-format.
+`moe` is 119 of 148 ms/token — and the byte count behind that was an estimate
+until it was instrumented. It is not the 272 MB/token a uniform-routing guess
+gives: 64 tokens per chunk route to **82.5 distinct experts per layer** (96.9
+MB/token, ~6.5 GB per chunk), because the router repeats hot experts across the
+chunk. Against those real bytes the phase runs at **1.26–1.61 GiB/s**, and the
+drive's own unbuffered rate, measured on the engine's own span, is **1.64 GiB/s**.
+
+So prefill's expert phase is **at the device**, not 2–3× below it — an earlier
+revision of this section compared against 7.2 GB/s, which was page cache. The
+consequences for this document: the read path is not a lever (§0.1), and the only
+thing that moves a phase already running at the drive is **fewer bytes**. That is
+the whole case for a 3-bit slab, and it is now a measured case rather than an
+estimate.
 
 (The tiled GEMM that `perf-gaps` §2 argued for addresses the 16% that is
 `proj`+`out`+`hc`, and only the arithmetic part of it; that is recorded as
@@ -48,16 +50,26 @@ this document reduces the value of the read-path work, and nothing in the
 read-path work reduces the *percentage* saved by the format (−35% bytes stays
 −35%) — only the absolute milliseconds at stake on the day it lands.
 
-**The read-path experiment has now been run, and the fill path was the problem.**
-One 512-token prefill, same binary, order A,B,B,A, position-balanced, under the
-lock with 9.4 GB free: wall **63.9 → 50.5 s (−21.0%)** and `moe` **89.8 → 63.2
-ms/token (−29.6%)** just by hinting the whole routed union in one batched
-`PrefetchVirtualMemory` call instead of two groups ahead of the cursor. The
-two-group lookahead was feeding the drive 2.5–3.4 GB/s where a plain serial
-layer pread already reaches 4.1 GB/s. So 2–2.6 GB/s was **our read path, not the
-SSD floor** — and the byte lever now has ~63 ms to work on, not ~119: 3-bit takes
-prefill to ~128 ms/token instead of ~106, a −35% cut on a smaller phase. Still
-worth building after this, but it is no longer the first thing to fix.
+**The read-path experiment has been run, and there is nothing left in it.**
+Three measurements, all on 512-token prefills of the hc-q8 container:
+
+- union-wide batched prefetch, same binary, order A,B,B,A: wall **63.9 → 50.5 s**,
+  `moe` **89.8 → 63.2 ms/token**, i.e. 1.08 → 1.53 GiB/s;
+- the instrumented byte count: 82.5 experts/layer/chunk, **96.9 MB/token**;
+- the drive unbuffered on the engine's own span: **1.64 GiB/s** (1.17 on a single
+  1.88 MiB slab), with the buffered 8.34 GiB/s being page cache.
+
+1.53 of 1.64 GiB/s is 93% of the device, and the cold/warm pair (72.0 → 56.3 ms
+token `moe`) confirms the phase tracks the drive in both states. O_DIRECT would
+trade a page-cached path for the same 1.64 GiB/s it already achieves; a resident
+arena was measured as a net loss twice (−27% decode at 600 MB, −53% at 4800 MB).
+**So the read path is closed as a lever.**
+
+What that does to the format: `moe` is now 58.7 ms/token warm on 96.9 MB/token, so
+a −35% byte cut lands the phase at ~38 ms and a 512-token prefill at **~33 s
+against 47.9 s** — which makes the format the largest single lever left in
+prefill, precisely because the phase is device-bound and bytes are the only thing
+the device charges for.
 
 **The arithmetic decides the headline before any code exists.** Today's q4 slab
 block is `{f32 scale; uint8 qs[16]}` for 32 elements = 20 bytes = **5.0 bpw**. Any

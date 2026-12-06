@@ -287,9 +287,11 @@ The prefill table earned its keep on the read path. Expert slab hints used to go
 out two groups ahead of the loop; `QW4_PREFETCH=union` hints the whole routed set
 once per chunk, through one batched `PrefetchVirtualMemory` call holding every
 range. On hc-q8, one 512-token prompt, same binary, order A,B,B,A: **63.9 → 50.5 s
-wall and `moe` 89.8 → 63.2 ms/token**. The old path was feeding the drive 2.5–3.4
-GB/s where a serial layer pread already reaches 4.1, so much of what looked like
-an SSD floor was our own request scheduling. `QW4_PREFETCH=0` disables the hints;
+wall and `moe` 89.8 → 63.2 ms/token**. Measured against the real byte count (82.5
+distinct experts a layer, 96.9 MB/token) that is **1.08 → 1.53 GiB/s**, and this
+drive's unbuffered rate on the engine's own span is 1.64 GiB/s: the lookahead was
+feeding it two thirds of what it can take, and the phase now runs at 93% of the
+device. There is no more read-path headroom to find — the phase is the drive. `QW4_PREFETCH=0` disables the hints;
 the default is still the two-group lookahead until the union mode has been
 measured under memory pressure, where hinting a union larger than free RAM could
 thrash.

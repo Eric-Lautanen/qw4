@@ -310,9 +310,11 @@ only (halved slab faults; warm is kernel-bound). Recorded so the format
 choice is made with the kernel cost attached.
 
 **Update 2026-12-06 — the "cold-regime only" part is wrong.** The prefill phase
-clock shows prefill spending 118.9 of 147.8 ms/token in `moe` at 2–2.6 GB/s,
-which is the SSD, not a warm kernel: the bytes are the whole cost there, and
-prefill is the phase this project is about. The format, the per-tier kernels and
+clock shows prefill spending 80% of its time in `moe`, and with the byte count
+instrumented (82.5 distinct experts a layer per chunk, 96.9 MB/token — not the
+272 MB a uniform-routing guess gives) that phase runs at **1.26–1.61 GiB/s
+against a 1.64 GiB/s unbuffered device**. It is at the drive, so the bytes are
+the whole cost there and the read path has nothing left to give. The format, the per-tier kernels and
 twins, the quality gate, and the arithmetic showing that 3 bits is a 35% cut
 rather than a halving (2.5 bpw is what halves these bytes) are in
 [`q3-expert-slabs.md`](q3-expert-slabs.md).

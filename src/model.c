@@ -98,6 +98,11 @@ struct qw4_state {
     long   ph_calls[PH_N];
     long   pf_tokens;             /* prefill tokens, for the same switch */
     double pf_ms[PF_N];
+    /* What the expert phase actually read, so its bandwidth is measured rather
+     * than inferred from an estimate of how many experts a chunk routes to. */
+    long   pf_layers;             /* layer-chunks the moe phase ran */
+    long   pf_union;              /* distinct experts summed over those */
+    double pf_union_bytes;
 };
 
 static double ph_t0(const qw4_state *s) { return s->phase_on ? qw4_time_ms() : 0.0; }
@@ -129,6 +134,15 @@ static void pf_report(const qw4_state *s)
     for (k = 0; k < PF_N; k++)
         fprintf(stdout, "  %-6s %8.2f ms/token %5.1f%%\n", pf_name[k],
                 s->pf_ms[k] / n, sum > 0.0 ? 100.0 * s->pf_ms[k] / sum : 0.0);
+    if (s->pf_layers > 0 && s->pf_union_bytes > 0.0) {
+        double gb = s->pf_union_bytes / 1073741824.0;
+        double sec = s->pf_ms[PF_MOE] / 1000.0;
+        fprintf(stdout,
+                "  moe reads: %.1f experts/layer/chunk, %.1f MB/token, "
+                "%.2f GiB/s over the moe phase\n",
+                (double)s->pf_union / (double)s->pf_layers,
+                s->pf_union_bytes / (1048576.0 * n), sec > 0.0 ? gb / sec : 0.0);
+    }
 }
 
 /* ms/token per phase, its share of the summed phases, and the wall clock the
@@ -1628,6 +1642,11 @@ static void prefill_moe_chunk(qw4_state *s, int l, pref_sc *q)
     size_t per = q->per;
     size_t xoff = (size_t)hc * (size_t)ne;
     size_t moff = xoff + 2 * (size_t)ne;
+    /* One routed expert's three tensors, for the byte count below */
+    size_t slab_bytes = (size_t)ff * qw4_row_bytes(&L->e_gate) +
+                        (size_t)ff * qw4_row_bytes(&L->e_up) +
+                        (size_t)ne * qw4_row_bytes(&L->e_down);
+    if (s->phase_on) s->pf_layers++;
 
     for (i = 0; i < b; i++) memset(q->slots + (size_t)i * per + moff, 0, (size_t)ne * 4);
 
@@ -1681,6 +1700,7 @@ static void prefill_moe_chunk(qw4_state *s, int l, pref_sc *q)
         qw4_mat cg, cu, cd;
         int s0 = q->start[e], s1 = q->start[e + 1], col = 0, dcol = 0, nt = s1 - s0;
         if (nt <= 0) continue;
+        if (s->phase_on) { s->pf_union++; s->pf_union_bytes += (double)slab_bytes; }
         /* Keep the drive busy: the next two non-empty groups start their reads
          * while this one is computed. */
         if (prefetch_mode() == 1 && !(s->ec && s->ec[l])) {
