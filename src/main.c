@@ -27,6 +27,9 @@ static void usage(void)
 "      --assume k=v,...        override probe: ram=,cores=,isa=,disk=,l3=\n"
 "  run     <model.qw4> [opts]  generate text\n"
 "      --prompt <text>         prompt (default: \"hello\")\n"
+"      --prompt-file <path>    read the prompt from a file instead; the only\n"
+"                              way to test a 4K-token prompt, since argv is\n"
+"                              capped at 32 KB and a real file is longer\n"
 "      --tokens <n>            tokens to generate (default: 32)\n"
 "      --ctx <n>               context size (default: from the plan)\n"
 "      --threads <n>, -t <n>   worker threads (default: from the plan)\n"
@@ -184,11 +187,41 @@ static int cmd_run(int argc, char **argv)
     const char *prompt = arg_val(argc, argv, "--prompt", "hello");
     int ngen = arg_int(argc, argv, "--tokens", 32);
     int nthreads, nctx;
-    int ids[4096];
+    int *ids = NULL;
     int nids, i, produced = 0;
     uint64_t rng;
     uint8_t *recent;
     double t0, t1, t2;
+
+    /* A prompt read from a file. argv is capped near 32 KB on Windows, which is
+     * ~7K tokens of English, so a real file has to come this way -- and testing
+     * long context is the whole point of the flag. One allocation for the life
+     * of the process: the process is the unit of work here. */
+    {
+        const char *pf = arg_val(argc, argv, "--prompt-file", NULL);
+        if (pf) {
+            static char *buf;
+            FILE *f = fopen(pf, "rb");
+            long n;
+            if (!f) { fprintf(stderr, "qw4: cannot open prompt file %s\n", pf); return 1; }
+            if (fseek(f, 0, SEEK_END) != 0 || (n = ftell(f)) < 0 || n > (32L << 20) ||
+                fseek(f, 0, SEEK_SET) != 0) {
+                fprintf(stderr, "qw4: %s is not a readable prompt (0 to 32 MB)\n", pf);
+                fclose(f);
+                return 1;
+            }
+            buf = (char *)malloc((size_t)n + 1);
+            if (!buf) { fclose(f); fprintf(stderr, "qw4: oom\n"); return 1; }
+            if (n > 0 && fread(buf, 1, (size_t)n, f) != (size_t)n) {
+                fclose(f);
+                fprintf(stderr, "qw4: short read on %s\n", pf);
+                return 1;
+            }
+            buf[n] = '\0';
+            fclose(f);
+            prompt = buf;
+        }
+    }
 
     qw4_hw_probe(&hw, path);
     /* Decided before the load, because loading is what initialises the offload.
@@ -208,6 +241,11 @@ static int cmd_run(int argc, char **argv)
     }
     nctx = arg_int(argc, argv, "--ctx", plan.n_ctx);
     if (nctx > m.cfg.ctx_max) nctx = m.cfg.ctx_max;
+
+    /* One id per context slot: the old fixed 4096 silently truncated any prompt
+     * longer than that, which is exactly the prompt a long-context test wants. */
+    ids = (int *)malloc((size_t)nctx * sizeof(int));
+    if (!ids) { fprintf(stderr, "qw4: oom\n"); return 1; }
 
     printf("qw4 | %s | %d threads | ctx %d | %s\n", path, nthreads, nctx, g_kern.isa);
     qw4_pool_init(nthreads);
@@ -235,15 +273,21 @@ static int cmd_run(int argc, char **argv)
         tok = qw4_tok_new(m.vocab_blob, m.vocab_blob_len, m.merge_blob, m.merge_blob_len);
 
     if (tok) {
-        nids = qw4_tok_encode(tok, prompt, ids, 4096);
+        nids = qw4_tok_encode(tok, prompt, ids, nctx);
     } else {
         nids = (int)strlen(prompt);
-        if (nids > 4096) nids = 4096;
+        if (nids > nctx) nids = nctx;
         for (i = 0; i < nids; i++) ids[i] = (uint8_t)prompt[i];
     }
     if (nids <= 0) { fprintf(stderr, "qw4: empty prompt\n"); return 1; }
 
-    printf("prompt: %s\n---\n", prompt);
+    {   /* A prompt from a file can be a whole document; do not echo it. */
+        int plen = (int)strlen(prompt);
+        if (plen > 240)
+            printf("prompt: %.240s... [%d chars, %d tokens]\n---\n", prompt, plen, nids);
+        else
+            printf("prompt: %s\n---\n", prompt);
+    }
     t0 = qw4_time_ms();
     {
         /* The prompt is a batch: route it once and let each expert slab serve
