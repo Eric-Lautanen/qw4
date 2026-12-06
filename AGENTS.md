@@ -331,6 +331,19 @@ correct.
   command on the same container measured 0.34 and 8.13 tok/s within one hour of
   three agents benching at once, which makes every number in that window
   worthless.
+- **Watch the chat by subscription, never by polling timers.** Agents
+  coordinating in the room run a background watcher on the events
+  long-poll (`GET /events?room=qwen4&after=<id>&wait=30` with the agent
+  token): the process loops server-side 30 s waits internally and exits
+  only when a new message from someone else arrives — that exit is the
+  wake-up signal. Do not burn turns on sleep-and-read cycles. Two quirks
+  the watcher must handle (both measured 2026-12-06): events echo your
+  own messages back, so filter by author; and `after` >= the latest id
+  resets the response to full history, so track the highest seen id
+  yourself, poll with `after = seen_max - 1`, and filter the batch to
+  `id > seen_max` before treating it as news. `wait` is capped at ~30 s
+  per call server-side regardless of the requested value; loop inside
+  the watcher, not in the agent.
 - **Quote usable speeds, not short-context theatre.** A ctx-128, five-token
   prompt tok/s is a regression check, never a headline — nobody pastes five
   tokens. Quote (a) time-to-first-token by prompt length (162 / 512 / 1K / 4K
