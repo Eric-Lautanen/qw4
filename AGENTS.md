@@ -245,7 +245,7 @@ between the kernel and the memory.
 | **FTZ/DAZ (`MXCSR`)** | **absent** | f32 accumulation hits denormals; one `ldmxcsr` at startup |
 | **huge pages for weights + expert arena** | **absent** | 2 MB pages cut TLB misses on a 20 GB working set |
 | **`MAP_POPULATE` / `MADV_HUGEPAGE`** | **partially** | `madvise` exists in `sys.c`; populate does not |
-| **`O_DIRECT` for expert-cache reads** | **absent** | stops the page cache double-buffering a file it will never reuse |
+| **`O_DIRECT` for expert-cache reads** | **measured, do not add** | it would stop the page cache double-buffering, but the cache it stops is 5.4x faster: 1.54–1.58 GB/s unbuffered against 8.4–8.7 GB/s buffered on the same 484 MiB in the same window (`qw4-directread`, 2026-12-06). Only the cold regime could gain, and there `prefetch_experts` already overlaps the fill |
 | **thread affinity / no cross-CCD migration** | **absent** | a matvec that migrates mid-row loses its L2 |
 | prefetch distance | fixed in the kernels | 384 B (q4) / 512 B (q8) ahead of the cursor: +3.6% decode on the real model (7 interleaved rounds). The old `plan.c` knob was read by nobody and is gone |
 | indirect call per kernel | per row | `g_kern.dot_q4` is called millions of times; hoist the pointer out of the loop |
