@@ -42,6 +42,7 @@ Rules for this file:
 | GPU offload (780M) | 0.18 tok/s | structural, not a tuning problem | `60e75fc` |
 | expert cache by default | — | off deliberately; see the section for the reasoning | [`perf-gaps`](perf-gaps.md) |
 | `--hc-q4` container | +15% warm decode, +0.42 nats (+53% PPL) | quality cost too high to default; flagged trade only | `10b7f8d` |
+| `--prefill-batch` chunk sweep | 486-token prompt, 64/128/256 = 7.7 / 8.1 / 7.4 tok/s | flat. After the stage 1-3 batching the per-chunk groups are ~7 s of a 63 s prefill; the other 56 s is per-token traffic, which chunk size cannot touch | `b755149` |
 | MTP / speculative decode | verify B=4 ≈ 240 ms/token vs decode 122 | needs >9 acceptances per 4-token verify; dead until dense GEMM batching | `#228` `#365` |
 
 ## Open (proposed, no qw4 number yet)
@@ -53,7 +54,6 @@ Rules for this file:
 | dense-projection batching in `prefill_batch` | ~2× on 64-token prompts (README estimate) | also the prerequisite for MTP |
 | thread affinity | untested on this box | a pinning API that works on Windows and POSIX |
 | attention at long context | +0.011 ms per context token measured to 1K | 2048/4096 points, in flight |
-| `--prefill-batch` chunk sweep | partial: 486 tokens, 32 = 289 s, 64 = 223 s (1.30x), contended | 128 and 256 on a quiet box; a 64-token chunk already routes ~178 of 256 experts, so a bigger chunk may pay the union read over 4x the tokens |
 | GDN conv silu + delta-rule axpy through the kernel table | 245k `qw4_expf` calls and 8.4M mul-adds a token removed from serial loops; arithmetic says 3–4 ms | a quiet pair of 16-token runs; `2c98850` landed unmeasured because the box hit 100 MB free with foreign processes resident |
 
 ## Why the numbers here are comparable
