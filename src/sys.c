@@ -319,7 +319,12 @@ int qw4_pread_at(intptr_t fd, uint64_t off, void *dst, size_t n)
     static __thread HANDLE ev;
     if (!ev) ev = CreateEventA(NULL, TRUE, FALSE, NULL);
     while (n) {
-        DWORD len = (DWORD)(n > 0x100000u ? 0x100000u : n);
+        /* 8 MiB request cap, measured (qw4-directread, 2026-12-06): each
+         * chunk is waited on before the next is issued, so at 1 MiB the
+         * unbuffered span ran 0.97 GB/s against 1.52 GB/s at 8 MiB on the
+         * same bytes in the same window; buffered reads were unchanged.
+         * Sub-MiB slab fills are unaffected either way. */
+        DWORD len = (DWORD)(n > 0x800000u ? 0x800000u : n);
         OVERLAPPED ov;
         DWORD got = 0;
         memset(&ov, 0, sizeof(ov));
