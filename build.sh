@@ -150,6 +150,17 @@ for tool in mkfixture gguf2qw4 ppcheck benchrun expertwalk directread; do
     $CC $CFLAGS -o "$BUILD/qw4-$tool" "$BUILD/tool_$tool.o" $CORE_NO_MAIN $ASM_OBJ $LIBS
 done
 
+# safetensors2qw4 links the shared writer (tools/qw4out.c) as a second TU,
+# so it does not go through the single-file loop above.
+if [ -f tools/safetensors2qw4.c ] && [ -f tools/qw4out.c ]; then
+    echo "  CC  tools/qw4out.c"
+    $CC $CFLAGS -Isrc -c tools/qw4out.c -o "$BUILD/tool_qw4out.o"
+    echo "  CC  tools/safetensors2qw4.c"
+    $CC $CFLAGS -Isrc -c tools/safetensors2qw4.c -o "$BUILD/tool_safetensors2qw4.o"
+    echo "  LD  qw4-safetensors2qw4"
+    $CC $CFLAGS -o "$BUILD/qw4-safetensors2qw4" "$BUILD/tool_safetensors2qw4.o" "$BUILD/tool_qw4out.o" $CORE_NO_MAIN $ASM_OBJ $LIBS
+fi
+
 # The bench lock is a script, not a binary, but it has to live next to the
 # engine for qw4-benchrun to find it by default.
 if [ -f tools/benchlock.sh ]; then

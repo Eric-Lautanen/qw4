@@ -98,6 +98,9 @@ endif
 ifneq ($(wildcard tools/directread.c),)
   TARGETS += $(BUILD)/qw4-directread$(EXE)
 endif
+ifneq ($(wildcard tools/safetensors2qw4.c),)
+  TARGETS += $(BUILD)/qw4-safetensors2qw4$(EXE)
+endif
 
 .PHONY: all clean check bench install
 
@@ -126,6 +129,9 @@ $(BUILD)/qw4-expertwalk$(EXE): $(BUILD)/tools_expertwalk.o $(CORE_OBJ_NO_MAIN) $
 	@$(MKDIR) $(dir $@)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LINK_LIBS)
 $(BUILD)/qw4-directread$(EXE): $(BUILD)/tools_directread.o $(CORE_OBJ_NO_MAIN) $(ASM_OBJ)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LINK_LIBS)
+$(BUILD)/qw4-safetensors2qw4$(EXE): $(BUILD)/tools_safetensors2qw4.o $(BUILD)/tools_qw4out.o $(CORE_OBJ_NO_MAIN) $(ASM_OBJ)
 	@$(MKDIR) $(dir $@)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LINK_LIBS)
 
@@ -171,7 +177,7 @@ clean:
 	@test -n "$(strip $(BUILD))" || { echo "clean: BUILD is empty, refusing"; exit 1; }
 	@case "$(BUILD)" in /|.|..|*/..) echo "clean: refusing BUILD='$(BUILD)'"; exit 1;; esac
 	$(RM) $(CORE_OBJ) $(SERVE_OBJ) $(ASM_OBJ)
-	$(RM) $(BUILD)/tools_mkfixture.o $(BUILD)/tools_gguf2qw4.o $(BUILD)/tools_ppcheck.o $(BUILD)/tools_benchrun.o $(BUILD)/tools_expertwalk.o $(BUILD)/tools_directread.o
+	$(RM) $(BUILD)/tools_mkfixture.o $(BUILD)/tools_gguf2qw4.o $(BUILD)/tools_ppcheck.o $(BUILD)/tools_benchrun.o $(BUILD)/tools_expertwalk.o $(BUILD)/tools_directread.o $(BUILD)/tools_safetensors2qw4.o $(BUILD)/tools_qw4out.o
 	$(RM) $(TARGETS)
 
 install: $(TARGET)

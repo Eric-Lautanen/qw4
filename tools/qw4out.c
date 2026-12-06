@@ -1,0 +1,258 @@
+/* Shared .qw4 container writer. See qw4out.h for the contract.
+ *
+ * The layout written here is byte-for-byte the one gguf2qw4.c has always
+ * produced (and src/container.c reads): 48-byte header, metadata text,
+ * 128-byte directory entries, data region 64-byte aligned, tensors in
+ * plan order each starting on a 64-byte boundary, then the two blobs.
+ * Offsets are 64-bit throughout: a container is tens of GB, and on
+ * Windows a 32-bit long ftell returns -1 past 2 GB, which once silently
+ * stopped the alignment padding and shifted every later tensor.
+ */
+#include "qw4out.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#define QSEEK _fseeki64
+#define QTELL _ftelli64
+#else
+#define QSEEK fseeko
+#define QTELL ftello
+#endif
+
+_Static_assert(sizeof(qw4_disk_hdr) == 48, "qw4_disk_hdr must be 48 bytes");
+_Static_assert(sizeof(qw4_tensor_hdr) == 128, "qw4_tensor_hdr must be 128 bytes");
+
+uint64_t qw4out_row_bytes(int dtype, uint32_t cols)
+{
+    switch (dtype) {
+    case QT_F32: return (uint64_t)cols * 4;
+    case QT_Q8:  return cols % QT_Q8_BLOCK ? 0 : (uint64_t)(cols / QT_Q8_BLOCK) * QT_Q8_BYTES;
+    case QT_Q4:  return cols % QT_Q4_BLOCK ? 0 : (uint64_t)(cols / QT_Q4_BLOCK) * QT_Q4_BYTES;
+    default:     return 0;
+    }
+}
+
+uint64_t qw4out_tensor_bytes(int dtype, uint32_t cols, uint64_t rows)
+{
+    return rows * qw4out_row_bytes(dtype, cols);
+}
+
+/* the requantisation rules, copied from gguf2qw4.c's requant_row so both
+ * converters emit identical blocks for identical f32 rows */
+void qw4out_requant_row(uint8_t *dst, const float *src, int cols, int dtype)
+{
+    int b, j;
+    if (dtype == QT_F32) { memcpy(dst, src, (size_t)cols * 4); return; }
+    if (cols % 32) { memset(dst, 0, (size_t)qw4out_row_bytes(dtype, (uint32_t)cols)); return; }
+    for (b = 0; b < cols / 32; b++) {
+        const float *row = src + (size_t)b * 32;
+        float amax = 0.0f, d;
+        for (j = 0; j < 32; j++) {
+            float v = row[j] < 0 ? -row[j] : row[j];
+            if (v > amax) amax = v;
+        }
+        if (dtype == QT_Q8) {
+            uint8_t *o = dst + (size_t)b * 36;
+            d = amax / 127.0f;
+            if (d == 0.0f) d = 1e-8f;
+            memcpy(o, &d, 4);
+            for (j = 0; j < 32; j++) {
+                float v = row[j] / d;
+                int q = (int)(v + (v >= 0 ? 0.5f : -0.5f));
+                if (q > 127) q = 127;
+                if (q < -127) q = -127;
+                ((int8_t *)(o + 4))[j] = (int8_t)q;
+            }
+        } else {
+            uint8_t *o = dst + (size_t)b * 20;
+            d = amax / 7.0f;
+            if (d == 0.0f) d = 1e-8f;
+            memcpy(o, &d, 4);
+            for (j = 0; j < 16; j++) {
+                float v0 = row[j] / d, v1 = row[j + 16] / d;
+                int lo = (int)(v0 + (v0 >= 0 ? 0.5f : -0.5f));
+                int hi = (int)(v1 + (v1 >= 0 ? 0.5f : -0.5f));
+                if (lo > 7) lo = 7;
+                if (lo < -8) lo = -8;
+                if (hi > 7) hi = 7;
+                if (hi < -8) hi = -8;
+                o[4 + j] = (uint8_t)((lo + 8) | ((hi + 8) << 4));
+            }
+        }
+    }
+}
+
+struct qw4out {
+    FILE    *f;
+    uint64_t *off;       /* ntensors + 2 planned offsets */
+    int      nt;         /* excluding the two blobs */
+    int      next_idx;   /* item qw4out_next() will pad to */
+    uint64_t file_size;
+};
+
+static uint64_t align64(uint64_t v) { return (v + 63) & ~(uint64_t)63; }
+
+static int pad_to(qw4out *w, uint64_t want)
+{
+    uint8_t zero[64] = {0};
+    long long pos = (long long)QTELL(w->f);
+    if (pos < 0) return -1;
+    while ((uint64_t)pos < want) {
+        size_t n = (size_t)(want - (uint64_t)pos);
+        if (n > sizeof(zero)) n = sizeof(zero);
+        if (fwrite(zero, 1, n, w->f) != n) return -1;
+        pos += (long long)n;
+    }
+    return 0;
+}
+
+uint64_t qw4out_layout(const qw4out_tensor *tensors, int ntensors,
+                       size_t meta_len, uint64_t vocab_bytes,
+                       uint64_t merges_bytes, uint64_t *offsets_out,
+                       uint64_t *data_off_out)
+{
+    uint64_t data_off = align64(48 + (uint64_t)meta_len +
+                                (uint64_t)(ntensors + 2) * 128);
+    uint64_t off = 0;
+    int i;
+    for (i = 0; i < ntensors; i++) {
+        if (offsets_out) offsets_out[i] = data_off + off;
+        off += align64(qw4out_tensor_bytes(tensors[i].dtype, tensors[i].cols,
+                                            tensors[i].rows));
+    }
+    if (offsets_out) offsets_out[ntensors] = data_off + off;
+    off += align64(vocab_bytes);
+    if (offsets_out) offsets_out[ntensors + 1] = data_off + off;
+    off += align64(merges_bytes);
+    if (data_off_out) *data_off_out = data_off;
+    return data_off + off;
+}
+
+qw4out *qw4out_open(const char *path, const char *meta, size_t meta_len,
+                    const qw4out_tensor *tensors, int ntensors,
+                    uint64_t vocab_bytes, uint64_t merges_bytes)
+{
+    qw4out *w;
+    qw4_disk_hdr h;
+    uint64_t data_off;
+    int i;
+
+    if (!path || ntensors < 0 || (ntensors && !tensors)) return NULL;
+    for (i = 0; i < ntensors; i++) {
+        if (!tensors[i].name || strlen(tensors[i].name) > QW4_NAME_MAX - 1) {
+            fprintf(stderr, "qw4out: tensor name too long: %s\n",
+                    tensors[i].name ? tensors[i].name : "(null)");
+            return NULL;
+        }
+        if (!qw4out_row_bytes(tensors[i].dtype, tensors[i].cols)) {
+            fprintf(stderr, "qw4out: bad cols/dtype for %s (cols %u, dtype %d)\n",
+                    tensors[i].name, tensors[i].cols, tensors[i].dtype);
+            return NULL;
+        }
+    }
+
+    w = (qw4out *)calloc(1, sizeof(*w));
+    if (!w) return NULL;
+    w->off = (uint64_t *)calloc((size_t)ntensors + 2, sizeof(uint64_t));
+    if (!w->off) { free(w); return NULL; }
+    w->nt = ntensors;
+    w->file_size = qw4out_layout(tensors, ntensors, meta_len, vocab_bytes,
+                                  merges_bytes, w->off, &data_off);
+
+    w->f = fopen(path, "wb");
+    if (!w->f) { free(w->off); free(w); return NULL; }
+
+    memset(&h, 0, sizeof(h));
+    memcpy(h.magic, "QW4C", 4);
+    h.version = QW4_VERSION;
+    h.n_tensors = (uint32_t)(ntensors + 2);
+    h.hdr_bytes = 128;
+    h.meta_len = meta_len;
+    h.meta_off = 48;
+    h.tensor_hdr_off = 48 + (uint64_t)meta_len;
+    h.data_off = data_off;
+    if (fwrite(&h, 1, sizeof(h), w->f) != sizeof(h)) goto fail;
+    if (meta_len && fwrite(meta, 1, meta_len, w->f) != meta_len) goto fail;
+
+    for (i = 0; i < ntensors + 2; i++) {
+        qw4_tensor_hdr th;
+        memset(&th, 0, sizeof(th));
+        if (i < ntensors) {
+            size_t nl = strlen(tensors[i].name);
+            memcpy(th.name, tensors[i].name, nl);
+            th.dtype = (uint32_t)tensors[i].dtype;
+            th.ndim = 2;
+            th.shape[0] = tensors[i].cols;
+            th.shape[1] = tensors[i].rows;
+            th.offset = w->off[i];
+            th.nbytes = qw4out_tensor_bytes(tensors[i].dtype, tensors[i].cols,
+                                             tensors[i].rows);
+        } else if (i == ntensors) {
+            memcpy(th.name, "__vocab", 8);
+            th.dtype = QT_RAW;
+            th.ndim = 1;
+            th.shape[0] = vocab_bytes;
+            th.offset = w->off[i];
+            th.nbytes = vocab_bytes;
+        } else {
+            memcpy(th.name, "__merges", 9);
+            th.dtype = QT_RAW;
+            th.ndim = 1;
+            th.shape[0] = merges_bytes;
+            th.offset = w->off[i];
+            th.nbytes = merges_bytes;
+        }
+        if (fwrite(&th, 1, sizeof(th), w->f) != sizeof(th)) goto fail;
+    }
+    return w;
+
+fail:
+    fclose(w->f);
+    free(w->off);
+    free(w);
+    return NULL;
+}
+
+int qw4out_next(qw4out *w)
+{
+    if (!w || w->next_idx > w->nt + 1) return -1;
+    if (pad_to(w, w->off[w->next_idx]) != 0) return -1;
+    w->next_idx++;
+    return 0;
+}
+
+int qw4out_write(qw4out *w, const void *buf, size_t n)
+{
+    if (!w || !buf) return -1;
+    return fwrite(buf, 1, n, w->f) == n ? 0 : -1;
+}
+
+int qw4out_write_u32(qw4out *w, uint32_t v)
+{
+    return qw4out_write(w, &v, 4);
+}
+
+uint64_t qw4out_offset(const qw4out *w, int tensor_idx)
+{
+    if (!w || tensor_idx < 0 || tensor_idx > w->nt + 1) return 0;
+    return w->off[tensor_idx];
+}
+
+uint64_t qw4out_file_size(const qw4out *w)
+{
+    return w ? w->file_size : 0;
+}
+
+int qw4out_close(qw4out *w)
+{
+    int rc = 0;
+    if (!w) return -1;
+    if (pad_to(w, w->file_size) != 0) rc = -1;
+    if (fclose(w->f) != 0) rc = -1;
+    free(w->off);
+    free(w);
+    return rc;
+}
