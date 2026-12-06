@@ -55,6 +55,15 @@ What it would take: a tiled kernel with an int8 microkernel (VNNI, i.e. item 1
 first), plus calling it from prefill for the attention/GDN projections. This is
 the "batch the attention projections" item on my list, with a published size.
 
+**Measured on this machine, and it demotes the idea (2026-12-05).** The prefill
+phase clock (`85a2a93`) on a 512-token prompt, hc-q8 container: `moe` 118.9 of
+147.8 ms/token, `proj` 11.8, `recur` 7.5, `hc` 5.3, `out` 4.3. The projections
+this section targets are 16% of prefill all told, and they run at 1.1 GB/s — the
+SSD's rate, not a compute rate — so dequantisation is not what costs the time
+and a tiled GEMM can only remove the arithmetic part of that 16%. The published
+3-7x assumes weights that fit in RAM; here they do not. What owns prefill is
+expert bytes at 2-2.6 GB/s, which is item 3's problem, not item 2's.
+
 ## 3. ik_llama.cpp is +74% decode and 3x prefill over llama.cpp on the same MoE.
 
 CPU-only, Qwen3.5-35B-A3B Q5, Asus ROG Flow Z13 (16 threads):
