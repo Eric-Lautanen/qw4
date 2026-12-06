@@ -51,15 +51,17 @@ hardware you do not have:
 
 ## Containers
 
-Every variant is a conversion of the same checkpoint. Sizes are measured files; decode
-is ctx 256, 8 threads, `--temp 0`, each file warmed on its own.
+Pre-2026-12-06 numbers (5.3457 / 5.2789 and the hc-q4 +0.42 nats comparison) were
+measured with the PLE gated term missing and are void; the corrected baseline is
+2.2273, see docs/experiments.md.
 
-| variant | flags | file | decode (evicted cache) |
-|---|---|---:|---:|
-| reference | `--ple` | 47.1 GiB | 2.15 |
-| slim | `--ple --ple-q4 --down-q4` | 33.9 GiB | 2.70–2.75 |
-| **hc-q8** (recommended) | the above plus `--hc-q8` | **33.0 GiB** | 8.7 warm (ctx-128 regression check) |
-| head-q4 | plus `--head-q4` | ≈33.4 GiB | +12–15% over slim in the same state |
+Every variant is a conversion of the same checkpoint. The container that exists
+today, built by `qw4-safetensors2qw4` from the official BF16 checkpoint with the
+slim-hcq8 recipe dtypes:
+
+| variant | flags | file | decode |
+|---|---|---:|---|
+| q4-bf16src (current) | safetensors2qw4 defaults | 35.78 GB | ~4.7–5.0 tok/s steady at a 685-token prompt, ctx 4096 (docs/experiments.md) |
 
 - **The win is bytes.** `--ple-q4 --down-q4` takes expert traffic from 760 to
   600 MiB a token for 26% less file and 26% more throughput where bytes bind.
@@ -67,10 +69,13 @@ is ctx 256, 8 threads, `--temp 0`, each file warmed on its own.
   1.31 GiB of f32 read every token, 39% of the ~3.4 GiB a token moves. q8 makes it
   0.37 GB a token, and warm decode goes 7.17 → 8.72 tok/s (+22%, three
   consecutive runs each, `mix` 37.2 → 14.6 ms/token, attention unchanged). The
-  accuracy check is below: **NLL 5.3457 f32 → 5.2789 q8**, i.e. neutral.
-- **`--hc-q4`** is faster again (warm decode 8.15 → 9.4 tok/s) and costs quality:
-  5.605 NLL against a 5.183 baseline on the same text revision (+0.42 nats). Do
-  not default it.
+  accuracy check is below: on the current container the corrected prose baseline
+  is **NLL 2.2273** (the pre-fix 5.3457 → 5.2789 comparison is void, see above).
+- **`--hc-q4`** is faster again (warm decode 8.15 → 9.4 tok/s) and costs quality.
+  The historical +0.42 nats figure is void (measured with the PLE gated term
+  missing) and must not be cited as precedent for quality bands — the +0.03/+0.06
+  gates elsewhere in the docs are the Human's call, not derived numbers. Do not
+  default it without a fresh paired measurement.
 - **A name is not a dtype.** `qwen4-q4-slim.qw4` carries a q8 output projection
   and q8 GDN because the source GGUF keeps those at Q6_K. Read `qw4 inspect`
   (`dt=0` f32, `dt=1` q8, `dt=2` q4), never the filename.
@@ -185,20 +190,21 @@ are f32 and were the largest single item — which is why `--hc-q8` exists.
 
 ### Accuracy
 
-`./build/qw4-ppcheck model.qw4 README.md 240 12` — mean NLL over the same 224
-scored tokens, 12 threads. Both rows were scored on the **2026-12-05 text of
-this file**; the rewrite changed its token stream, so a re-run is the gate and
-the numbers below are not comparable across revisions:
+`./build/qw4-ppcheck model.qw4 README.md 240 12` — mean NLL over 224 scored
+tokens, 12 threads. Measured 2026-12-06 on `build/qwen4-q4-bf16src.qw4`, paired
+in one window (control reproduced exactly on re-run):
 
-| container | hyper-connections | mean NLL | ppl | teacher-forced wall |
-|---|---|---:|---:|---:|
-| slim | f32, 1.37 GiB/token | 5.3457 | 209.7 | 62.0 s |
-| hc-q8 | q8, 0.43 GiB/token | **5.2789** | 196.1 | **51.0 s** |
+Pre-2026-12-06 numbers (5.3457 / 5.2789 and the hc-q4 +0.42 nats comparison) were
+measured with the PLE gated term missing and are void; the corrected baseline is
+2.2273, see docs/experiments.md.
 
-The difference is inside the ±0.2 standard error of 224 tokens, so the flag is
-quality-neutral on this text, and the wall column corroborates the +19% the phase
-clock predicts. These are not accuracy evaluations: no task suite has been run on
-any variant.
+| prompt | mean NLL | ppl |
+|---|---:|---:|
+| README.md (prose) | **2.2273** | 9.275 |
+| source-code head | 1.1964 | 3.308 |
+| arithmetic (generated) | 0.9744 | 2.649 |
+
+These are not accuracy evaluations: no task suite has been run on any variant.
 
 ### Kernels
 

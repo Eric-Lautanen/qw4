@@ -327,7 +327,10 @@ a mismatch is not a failure), and per-tensor relative RMS error printed by the
 converter so a single bad tensor cannot hide inside the mean.
 
 The threshold is not invented: `--hc-q4` cost **+0.42 nats** (+53% PPL) and was
-rejected; `--hc-q8` came in at **−0.07** (better than f32 on this text). Expert
+rejected; `--hc-q8` came in at **−0.07** (better than f32 on this text).
+**Void precedent (2026-12-06):** both figures were measured with the PLE gated
+term missing and must not be cited as measured precedent for the bands above —
+the +0.03/+0.06 lines are the Human's call, not derived numbers. Expert
 weights are the most error-tolerant matrices in the model — 256 of them, top-8
 routed, and the router itself stays q8 — so +0.03 is a reasonable line and +0.06
 is the point at which the bytes saved stop being worth the answer.

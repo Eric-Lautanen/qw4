@@ -1,5 +1,10 @@
 # qw4 — Frontier Audit
 
+> Historical handoff (2026-12-06 ~05:40 EST). Numbers below predate the PLE
+> gated-term fix and the BF16-container rebuild; the ppcheck figures
+> 5.3457 / 5.2789 in this file are void — see the correction in
+> docs/experiments.md. Live state is README.md + docs/experiments.md.
+
 Date: 2026-12-06 ~05:40 EST
 Tree: `main` @ `ad0c055` (plus `build/` artifacts, gitignored)
 Method: full read of the changed surface (`tools/safetensors2qw4.c` 1706 L,
