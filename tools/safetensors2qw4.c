@@ -35,6 +35,7 @@
 #include <inttypes.h>
 #include <stdarg.h>
 #include <math.h>
+#include <time.h>
 #include <dirent.h>
 #include <sys/stat.h>
 
@@ -76,6 +77,7 @@ static int       g_nshard;
 static uint64_t  g_shard_data_off[MAX_SHARD];   /* 8 + header length */
 static char      g_dir[512];
 static int       g_bad;
+static uint64_t  conv_rate_bps;   /* --max-mbps for the conversion read pacing */
 
 static uint64_t st_elems(const st_tensor *t)
 {
@@ -1322,7 +1324,45 @@ typedef struct {
     FILE   *sh[MAX_SHARD];
     uint8_t *scratch;
     size_t  scratch_cap;
+    /* read pacing (--max-mbps): sleep while ahead of the target rate so
+     * a 106 GiB conversion does not saturate the SSD under the user */
+    uint64_t rate_bps;        /* 0 = unlimited */
+    uint64_t bytes_read;
+    struct timespec t0;
+    int      t0_set;
 } file_reader;
+
+static double ts_elapsed(const struct timespec *a, const struct timespec *b)
+{
+    return (double)(b->tv_sec - a->tv_sec) + (double)(b->tv_nsec - a->tv_nsec) / 1e9;
+}
+
+static void pace_reads(file_reader *fr, uint64_t added)
+{
+    fr->bytes_read += added;
+    if (!fr->rate_bps) return;
+    if (!fr->t0_set) {
+        clock_gettime(CLOCK_MONOTONIC, &fr->t0);
+        fr->t0_set = 1;
+        return;
+    }
+    for (;;) {
+        struct timespec now;
+        double el, allow;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        el = ts_elapsed(&fr->t0, &now);
+        allow = (double)fr->bytes_read / (double)fr->rate_bps;
+        if (allow <= el) break;
+        {
+            double wait = allow - el;
+            struct timespec req;
+            if (wait > 0.25) wait = 0.25;
+            req.tv_sec = (time_t)wait;
+            req.tv_nsec = (long)((wait - (double)req.tv_sec) * 1e9);
+            nanosleep(&req, NULL);
+        }
+    }
+}
 
 static int read_rows_file(void *ctx, int src, uint64_t row0, uint64_t nrows,
                           float *dst, uint32_t cols)
@@ -1357,6 +1397,7 @@ static int read_rows_file(void *ctx, int src, uint64_t row0, uint64_t nrows,
         return failf("seek failed in %s", t->name);
     if (fread(fr->scratch, 1, (size_t)bytes, f) != (size_t)bytes)
         return failf("short read in %s", t->name);
+    pace_reads(fr, bytes);
 
     n = nrows * row_elems;
     if (t->dtype == STD_F32) {
@@ -1948,6 +1989,8 @@ static void usage(void)
            "  qw4-safetensors2qw4 <srcdir> <out.qw4> --vocab-blob F --merges-blob F [flags]\n"
            "flags: --hc-q8|--hc-q4|--hc-f32 --ple-q4|--ple-q8 --down-q4|--down-q8\n"
            "       --head-q4|--head-q8 --gdn-q4|--gdn-q8 --exp-q8 --shared-down-q4\n"
+           "       --max-mbps N  cap source read rate at N MB/s (AGENTS R8: 250 while\n"
+           "                     converting on a machine in use; 0/unset = unlimited)\n"
            "(defaults are the slim-hcq8 recipe table; --plan prints it)\n");
 }
 
@@ -1972,6 +2015,11 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--synthetic-test")) mode = MODE_SYNTH;
         else if (!strcmp(a, "--vocab-blob") && i + 1 < argc) vocabf = argv[++i];
         else if (!strcmp(a, "--merges-blob") && i + 1 < argc) mergesf = argv[++i];
+        else if (!strcmp(a, "--max-mbps") && i + 1 < argc) {
+            double mb = atof(argv[++i]);
+            if (mb <= 0) { printf("--max-mbps needs a positive number\n"); return 2; }
+            conv_rate_bps = (uint64_t)(mb * 1000000.0);
+        }
         else if (apply_flag(&rec, a)) { /* consumed */ }
         else if (a[0] == '-') { printf("unknown option %s\n", a); usage(); return 2; }
         else {
@@ -2027,6 +2075,7 @@ int main(int argc, char **argv)
             return 1;
         }
         memset(&fr, 0, sizeof(fr));
+        fr.rate_bps = conv_rate_bps;
         rc = convert_plan(g_o, g_no, read_rows_file, &fr, pos[1],
                           metabuf, meta_len, fv, fm);
         file_reader_close(&fr);

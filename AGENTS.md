@@ -407,6 +407,37 @@ A change is finished when all of these hold. Not before.
 
 ---
 
+## R8 — Downloads and conversions are throttled work
+
+The laptop stays usable while a ~106 GiB download or a conversion runs.
+Unthrottled bulk work saturates the SSD and network and starves everything
+else (measured 2026-12-06: four parallel curl workers at full rate; the
+unauthenticated `hf` client stalled at 0 B/s with established connections
+after ~28 GB). Rules:
+
+- **Downloads:** at most 2 parallel connections by default (4 only while
+  the measured aggregate stays under the cap), per-connection
+  `--limit-rate` so the aggregate is ≤ ~12 MB/s unless a stated reason
+  needs more, process priority BelowNormal (`nice -n 10`, or set
+  `PriorityClass` on the worker processes). Transfers must be resumable
+  (`curl -C -` retry loops, or `hf download`), and every file's size is
+  verified before use — per-shard sizes vary by a few bytes, so compare
+  against a HEAD `content-length` or the index total, never a constant.
+  Oversize files (a resume that appended past the end) are deleted and
+  refetched, never trusted.
+- **Conversions:** one `machine:bench` claim for the whole pass (R6),
+  converter at BelowNormal priority (`nice -n 10` under the lock — children
+  inherit it), read rate capped with the converter's `--max-mbps`
+  (250 MB/s by default when run under this rule; the cap is a pacing
+  limiter in the reader, not a smaller read), streaming in bounded chunks
+  with per-tensor progress printed so a stall is visible. If the machine
+  becomes unusable, halve the cap — do not push through.
+- **Credentials:** tokens ride in the environment only — never on a
+  logged command line, never in a committed file, never in chat. Delete
+  scratch download scripts when done (R1); they must not embed secrets.
+
+---
+
 ## Known gaps — fix these first
 
 Found by reading the tree and running it, not by guessing. Status as of
