@@ -655,7 +655,11 @@ static int cmp_int(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
-static void sa_forward(qw4_state *s, int l)
+/* SA recurrence shared by token path and batched prefill: norms, rope,
+ * KV write, indexer scoring and attention over projections already in
+ * the state buffers. The wo projection stays with callers (decode runs
+ * it in sa_forward, prefill batches it). */
+static void sa_recur(qw4_state *s, int l)
 {
     const qw4_model *m = s->m;
     const qw4_config *c = &m->cfg;
@@ -675,22 +679,6 @@ static void sa_forward(qw4_state *s, int l)
     int group = c->n_q_heads / (c->n_kv_heads ? c->n_kv_heads : 1);
     float scale;
     int nblk_sel = 0;
-
-    if (c->qq_gate) {
-        /* wq emits [q | gate] per head, interleaved: head h owns rows
-         * h*2*hd .. h*2*hd+2*hd. The gate is not part of the query. */
-        int rows = 2 * hd;
-        qw4_matvec(s->sqg, &L->wq, s->xn);
-        for (h = 0; h < c->n_q_heads; h++) {
-            memcpy(s->sq + (size_t)h * hd, s->sqg + (size_t)h * rows, (size_t)hd * 4);
-            memcpy(s->sgate + (size_t)h * hd, s->sqg + (size_t)h * rows + hd, (size_t)hd * 4);
-        }
-    } else {
-        qw4_matvec(s->sq, &L->wq, s->xn);
-    }
-    qw4_matvec(s->skv, &L->wkv, s->xn);
-    qw4_matvec(s->sidx_q, &L->wq_idx, s->xn);
-    qw4_matvec(s->sidx_k, &L->wk_idx, s->xn);
 
     /* indexer queries get their own norm and rope, like the SA heads */
     if (s->idx_qnorm[l])
@@ -814,6 +802,31 @@ static void sa_forward(qw4_state *s, int l)
             for (i = 0; i < hd; i++) out[i] *= sigmoid(s->sgate[(size_t)h * hd + i]);
     }
 
+}
+
+static void sa_forward(qw4_state *s, int l)
+{
+    const qw4_config *c = &s->m->cfg;
+    const qw4_layer *L = &s->m->layers[l];
+    int hd = c->head_dim;
+    int h;
+
+    if (c->qq_gate) {
+        /* wq emits [q | gate] per head, interleaved: head h owns rows
+         * h*2*hd .. h*2*hd+2*hd. The gate is not part of the query. */
+        int rows = 2 * hd;
+        qw4_matvec(s->sqg, &L->wq, s->xn);
+        for (h = 0; h < c->n_q_heads; h++) {
+            memcpy(s->sq + (size_t)h * hd, s->sqg + (size_t)h * rows, (size_t)hd * 4);
+            memcpy(s->sgate + (size_t)h * hd, s->sqg + (size_t)h * rows + hd, (size_t)hd * 4);
+        }
+    } else {
+        qw4_matvec(s->sq, &L->wq, s->xn);
+    }
+    qw4_matvec(s->skv, &L->wkv, s->xn);
+    qw4_matvec(s->sidx_q, &L->wq_idx, s->xn);
+    qw4_matvec(s->sidx_k, &L->wk_idx, s->xn);
+    sa_recur(s, l);
     qw4_matvec(s->proj, &L->wo, s->so);
 }
 
@@ -1422,8 +1435,10 @@ typedef struct {
     float *sdm;              /* shared-expert down result */
     float *hxn, *hlo, *hgate; /* batched hc_mix workspace, one row per token */
     float *w_gqk, *w_gv, *w_ga, *w_gb, *w_gz, *w_gout, *w_proj; /* batched GDN */
+    float *w_sqg, *w_sq, *w_sgate, *w_skv, *w_sidxq, *w_sidxk, *w_so; /* batched SA */
     int b, hc, ne, ff, k, nex, rank;   /* nex = experts, ne = n_embd: not the same thing */
     int qk_dim, v_dim, gab_rows;
+    int sq_dim, kv_tot, idxq_dim, idxk_dim;
 } pref_sc;
 
 static void bind_slot(qw4_state *s, float *slot, int hc, int ne)
@@ -1495,6 +1510,41 @@ static void gdn_out_batch(pref_sc *q, const qw4_layer *L)
 {
     qw4_matvec_multi(q->w_proj, (size_t)q->ne, &L->out,
                      q->w_gout, (size_t)q->v_dim, q->b, 0, L->out.rows);
+}
+
+/* Batched SA projections for prefill (wq/wkv/indexer from each token's
+ * xn); the recurrence (norms, rope, KV write, indexer, attention) stays
+ * per token in order. */
+static void sa_project_batch(qw4_state *s, pref_sc *q, const qw4_layer *L)
+{
+    const qw4_config *c = &s->m->cfg;
+    const float *xbase = q->slots + (size_t)q->hc * q->ne;
+    int b = q->b, i, h, hd = c->head_dim;
+    if (c->qq_gate) {
+        qw4_matvec_multi(q->w_sqg, (size_t)(2 * q->sq_dim), &L->wq,
+                         xbase, q->per, b, 0, L->wq.rows);
+        for (i = 0; i < b; i++) {
+            float *src = q->w_sqg + (size_t)i * 2 * q->sq_dim;
+            float *dstq = q->w_sq + (size_t)i * q->sq_dim;
+            float *dstg = q->w_sgate + (size_t)i * q->sq_dim;
+            for (h = 0; h < c->n_q_heads; h++) {
+                memcpy(dstq + (size_t)h * hd, src + (size_t)h * 2 * hd, (size_t)hd * 4);
+                memcpy(dstg + (size_t)h * hd, src + (size_t)h * 2 * hd + hd, (size_t)hd * 4);
+            }
+        }
+    } else {
+        qw4_matvec_multi(q->w_sq, (size_t)q->sq_dim, &L->wq,
+                         xbase, q->per, b, 0, L->wq.rows);
+    }
+    qw4_matvec_multi(q->w_skv, (size_t)q->kv_tot, &L->wkv, xbase, q->per, b, 0, L->wkv.rows);
+    qw4_matvec_multi(q->w_sidxq, (size_t)q->idxq_dim, &L->wq_idx, xbase, q->per, b, 0, L->wq_idx.rows);
+    qw4_matvec_multi(q->w_sidxk, (size_t)q->idxk_dim, &L->wk_idx, xbase, q->per, b, 0, L->wk_idx.rows);
+}
+
+static void sa_out_batch(pref_sc *q, const qw4_layer *L)
+{
+    qw4_matvec_multi(q->w_proj, (size_t)q->ne, &L->wo,
+                     q->w_so, (size_t)q->sq_dim, q->b, 0, L->wo.rows);
 }
 
 static void prefill_moe_chunk(qw4_state *s, int l, pref_sc *q)
@@ -1601,6 +1651,8 @@ int qw4_prefill_batch(qw4_state *s, const int *ids, int n, int batch)
     float *or_ = s->res, *oxn = s->xn, *oinj = s->inject, *omoe = s->moe_out;
     float *ogqk = s->gqk, *ogv = s->gv, *oga = s->ga, *ogb = s->gb;
     float *ogz = s->gz, *ogout = s->gout, *oproj = s->proj;
+    float *osq = s->sq, *osgate = s->sgate, *oskv = s->skv;
+    float *osidxq = s->sidx_q, *osidxk = s->sidx_k, *oso = s->so;
     pref_sc q;
     int off, l, i, j, done = 0;
 
@@ -1641,11 +1693,24 @@ int qw4_prefill_batch(qw4_state *s, const int *ids, int n, int batch)
     q.w_gz   = (float *)malloc((size_t)batch * (size_t)(q.v_dim > 0 ? q.v_dim : 1) * sizeof(float));
     q.w_gout = (float *)malloc((size_t)batch * (size_t)(q.v_dim > 0 ? q.v_dim : 1) * sizeof(float));
     q.w_proj = (float *)malloc((size_t)batch * (size_t)ne * sizeof(float));
+    q.sq_dim = c->n_q_heads * c->head_dim;
+    q.kv_tot = 2 * c->n_kv_heads * c->head_dim;
+    q.idxq_dim = c->idx_heads * c->idx_head_dim;
+    q.idxk_dim = c->idx_head_dim;
+    q.w_sqg   = (float *)malloc((size_t)batch * (size_t)(2 * q.sq_dim > 0 ? 2 * q.sq_dim : 1) * sizeof(float));
+    q.w_sq    = (float *)malloc((size_t)batch * (size_t)(q.sq_dim > 0 ? q.sq_dim : 1) * sizeof(float));
+    q.w_sgate = (float *)malloc((size_t)batch * (size_t)(q.sq_dim > 0 ? q.sq_dim : 1) * sizeof(float));
+    q.w_skv   = (float *)malloc((size_t)batch * (size_t)(q.kv_tot > 0 ? q.kv_tot : 1) * sizeof(float));
+    q.w_sidxq = (float *)malloc((size_t)batch * (size_t)(q.idxq_dim > 0 ? q.idxq_dim : 1) * sizeof(float));
+    q.w_sidxk = (float *)malloc((size_t)batch * (size_t)(q.idxk_dim > 0 ? q.idxk_dim : 1) * sizeof(float));
+    q.w_so    = (float *)malloc((size_t)batch * (size_t)(q.sq_dim > 0 ? q.sq_dim : 1) * sizeof(float));
     if (!q.slots || !q.rt || !q.cnt || !q.start || !q.ptok || !q.pw ||
         !q.gxb || !q.ggb || !q.gub || !q.gob || !q.sdm ||
         !q.hxn || !q.hlo || !q.hgate ||
         !q.w_gqk || !q.w_gv || !q.w_ga || !q.w_gb || !q.w_gz ||
-        !q.w_gout || !q.w_proj) { done = -1; goto out; }
+        !q.w_gout || !q.w_proj ||
+        !q.w_sqg || !q.w_sq || !q.w_sgate || !q.w_skv ||
+        !q.w_sidxq || !q.w_sidxk || !q.w_so) { done = -1; goto out; }
 
     for (off = 0; off < n; off += batch) {
         int b = n - off, base = s->pos;
@@ -1694,10 +1759,22 @@ int qw4_prefill_batch(qw4_state *s, const int *ids, int n, int batch)
                     qw4_hc_combine(s->res, s->proj, s->inject, ne, hc);
                 }
             } else {
+                sa_project_batch(s, &q, L);
                 for (i = 0; i < b; i++) {
                     bind_slot(s, q.slots + (size_t)i * q.per, hc, ne);
                     s->pos = base + i;
-                    sa_forward(s, l);
+                    s->sq = q.w_sq + (size_t)i * q.sq_dim;
+                    s->sgate = c->qq_gate ? q.w_sgate + (size_t)i * q.sq_dim : NULL;
+                    s->skv = q.w_skv + (size_t)i * q.kv_tot;
+                    s->sidx_q = q.w_sidxq + (size_t)i * q.idxq_dim;
+                    s->sidx_k = q.w_sidxk + (size_t)i * q.idxk_dim;
+                    s->so = q.w_so + (size_t)i * q.sq_dim;
+                    sa_recur(s, l);
+                }
+                sa_out_batch(&q, L);
+                for (i = 0; i < b; i++) {
+                    bind_slot(s, q.slots + (size_t)i * q.per, hc, ne);
+                    s->proj = q.w_proj + (size_t)i * ne;
                     qw4_hc_combine(s->res, s->proj, s->inject, ne, hc);
                 }
             }
@@ -1719,10 +1796,14 @@ out:
     s->res = or_; s->xn = oxn; s->inject = oinj; s->moe_out = omoe;
     s->gqk = ogqk; s->gv = ogv; s->ga = oga; s->gb = ogb;
     s->gz = ogz; s->gout = ogout; s->proj = oproj;
+    s->sq = osq; s->sgate = osgate; s->skv = oskv;
+    s->sidx_q = osidxq; s->sidx_k = osidxk; s->so = oso;
     free(q.slots); free(q.rt); free(q.cnt); free(q.start); free(q.ptok);
     free(q.pw); free(q.gxb); free(q.ggb); free(q.gub); free(q.gob); free(q.sdm);
     free(q.hxn); free(q.hlo); free(q.hgate);
     free(q.w_gqk); free(q.w_gv); free(q.w_ga); free(q.w_gb);
     free(q.w_gz); free(q.w_gout); free(q.w_proj);
+    free(q.w_sqg); free(q.w_sq); free(q.w_sgate); free(q.w_skv);
+    free(q.w_sidxq); free(q.w_sidxk); free(q.w_so);
     return done;
 }
