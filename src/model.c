@@ -862,11 +862,24 @@ static int fuse_gu_on(void)
     return v;
 }
 
+/* Silu epilogue in the gate+up worker (QW4_SILUEP=0 keeps the callers'
+ * serial silu loop): 163k serial silu() calls per token become part of
+ * the parallel row work they follow. Same values, same order per row. */
+static int siluep_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("QW4_SILUEP");
+        v = !(e && *e == '0');
+    }
+    return v;
+}
+
 typedef struct {
     const qw4_mat *mg, *mu;
     const float *x;
     float *gate, *up;
-    int col, rows, nt;
+    int col, rows, nt, siluep;
 } gu_task;
 
 static void gu_worker(void *ctx, int t)
@@ -878,6 +891,7 @@ static void gu_worker(void *ctx, int t)
     for (r = r0; r < r1; r++) {
         g->gate[r] = qw4_row_dot(g->x, g->mg, g->col + r);
         g->up[r] = qw4_row_dot(g->x, g->mu, g->col + r);
+        if (g->siluep) g->gate[r] = silu(g->gate[r]) * g->up[r];
     }
 }
 
@@ -888,6 +902,7 @@ static void matvec_gateup(float *gate, float *up, const qw4_mat *mg,
     int nt = qw4_pool_threads();
     g.mg = mg; g.mu = mu; g.x = x; g.gate = gate; g.up = up;
     g.col = col; g.rows = rows; g.nt = nt > 0 ? nt : 1;
+    g.siluep = siluep_on();
     if (nt > 1) qw4_parallel_for(nt, gu_worker, &g);
     else gu_worker(&g, 0);
 }
@@ -906,7 +921,8 @@ static void moe_shared(qw4_state *s, int l, const float *xn, float *out)
         qw4_matvec(s->gate, &L->sh_gate, xn);
         qw4_matvec(s->up, &L->sh_up, xn);
     }
-    for (j = 0; j < ff; j++) s->gate[j] = silu(s->gate[j]) * s->up[j];
+    if (!(fuse_gu_on() && siluep_on()))
+        for (j = 0; j < ff; j++) s->gate[j] = silu(s->gate[j]) * s->up[j];
     qw4_matvec(s->proj, &L->sh_down, s->gate);
     /* the shared expert has its own sigmoided gate: one scalar per token from a
      * [n_embd] vector, applied to the whole shared-expert output. Without it the
@@ -945,7 +961,8 @@ static void moe_expert(qw4_state *s, int l, const float *xn, int e, float w, flo
         qw4_matvec_ex(s->gate, mg, xn, col, col + ff);
         qw4_matvec_ex(s->up, mu, xn, col, col + ff);
     }
-    for (j = 0; j < ff; j++) s->gate[j] = silu(s->gate[j]) * s->up[j];
+    if (!(fuse_gu_on() && siluep_on()))
+        for (j = 0; j < ff; j++) s->gate[j] = silu(s->gate[j]) * s->up[j];
     qw4_matvec_ex(s->proj, md, s->gate, dcol, dcol + c->n_embd);
     for (j = 0; j < c->n_embd; j++) out[j] += w * s->proj[j];
 }
