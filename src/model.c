@@ -1342,19 +1342,26 @@ static size_t pin_mat(qw4_mat *m)
     return n;
 }
 
-/* mode 0: nothing, 1: the LM head only (the default), 2: every non-expert
- * weight. The three were measured against each other, and the answer was not
- * what the mechanism suggested:
+/* mode 0: nothing (the default), 1: the LM head only, 2: every non-expert
+ * weight. The default is 0 because unset QW4_PIN leaves `mode` at 0 and the
+ * function returns before pinning anything - so every published tok/s figure
+ * in this repo is mode 0, unpinned. Mode 1 is an opt-in arm that was measured;
+ * it is not the shipping configuration and was never anyone's headline number.
+ * The three were measured against each other, and the answer was not what the
+ * mechanism suggested:
  *
  *   head only   4.30-4.63 tok/s   head 22 ms -> 3.7 ms, MoE unchanged
  *   everything  1.63-1.76 tok/s   head 3.7 ms, but MoE 163 ms -> 509 ms
  *   nothing     4.30-4.63 tok/s   head 22 ms
  *
- * Copying the head pays because 254 MB is read in full every token and it is
- * small enough not to disturb anything. Copying the other 714 MB does not: those
+ * Copying the head removes its own fault cost - the head phase drops 22 -> 3.7
+ * ms - but it does not move the token time: head-only and nothing both read
+ * 4.30-4.63 tok/s. The saving is absorbed elsewhere and the absorber is
+ * unidentified (the row in docs/experiments.md says the same; do not read this
+ * comment as "pinning the head pays"). Copying the other 714 MB is worse: those
  * pages were already being served from the page cache, and taking a gigabyte
  * away from it costs the expert stream three times more than the copy saves.
- * RAM is already doing useful work; the head was the one tensor it did badly. */
+ * RAM is already doing useful work. */
 int qw4_model_pin_hot(qw4_model *m)
 {
     size_t total = 0;

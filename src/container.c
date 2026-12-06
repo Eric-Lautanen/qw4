@@ -731,7 +731,9 @@ int qw4_model_load(const char *path, qw4_model *m, char *err, size_t errlen)
     if (load_layers(m, err, errlen) != 0) goto fail;
 
     /* Put the weights every token reads into RAM once, so the expert stream
-     * cannot evict them. QW4_PIN=0 turns it off for comparison. */
+     * cannot evict them. Off by default: unset QW4_PIN is mode 0, nothing
+     * pinned. QW4_PIN=1 copies the LM head only (the measured arm), QW4_PIN=2
+     * copies every non-expert weight (measured, 1.63-1.76 tok/s - do not ship). */
     {
         {   /* mode 0/1/2 is decided inside qw4_model_pin_hot */
             int mb = qw4_model_pin_hot(m);
