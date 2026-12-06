@@ -36,7 +36,12 @@ ROOM=${BENCHLOCK_ROOM:-qwen4}
 KEY=${BENCHLOCK_KEY:-machine:bench}
 WAIT=${BENCHLOCK_WAIT:-3600}
 TTL=${BENCHLOCK_TTL:-1800}
-LOCAL=build/.benchlock
+# Absolute, from this script's own location: a relative path gives every cwd its
+# own lock, so two agents started from different directories serialise against
+# nothing and both run. That is not a theoretical flaw - it is how a session
+# holding the room claim and a session that never saw it ran side by side.
+ROOT=$(cd "$(dirname "$0")/.." 2>/dev/null && pwd) || ROOT=$(pwd)
+LOCAL=$ROOT/build/.benchlock
 WHO=${BENCHLOCK_WHO:-${USER:-benchlock}}
 
 now() { date +%s; }
@@ -141,7 +146,7 @@ case "$1" in
     echo "benchlock: key $KEY in room $ROOM"
     room_status
     h=$(local_holder)
-    if [ -z "$h" ]; then echo "  local layer: free"; else echo "  local layer: held by $h"; fi
+    if [ -z "$h" ]; then echo "  local layer: free ($LOCAL)"; else echo "  local layer: held by $h ($LOCAL)"; fi
     exit 0 ;;
 --release)
     local_release; room_release
@@ -158,15 +163,35 @@ case "$1" in
 
     deadline=$(( $(now) + WAIT ))
     said=0
+    fail=0
         while :; do
         room_claim "$note"
         rc=$?
         case $rc in
         0)  echo "benchlock: room claim ok ($KEY)" >&2; break ;;
-        2)  echo "benchlock: no room layer (token unset or server unreachable); local lock only" >&2; break ;;
-        3)  if [ "$(now)" -ge "$said" ]; then
-                echo "benchlock: room claim answered HTTP $CODE, retrying" >&2
-                said=$(( $(now) + 15 ))
+        2)  if [ -n "$BENCHLOCK_TOKEN" ]; then
+                # A token is set but no claim came back: expired token, wrong
+                # room, or server down. The local lock still works on this
+                # machine, but another machine is no longer excluded, and that
+                # has to be said out loud rather than implied by "local only".
+                echo "benchlock: WARNING room layer unavailable with a token set - local lock only, other machines are NOT excluded" >&2
+            else
+                echo "benchlock: no room layer (no BENCHLOCK_TOKEN); local lock only" >&2
+            fi
+            break ;;
+        3)  fail=$(( fail + 1 ))
+            # Seven attempts over ~20 s. Anything that is neither a claim nor a
+            # 409 is not going to become one by being asked again, and running
+            # the benchmark unlocked after silently retrying is the failure mode
+            # this whole file exists to prevent.
+            if [ $fail -ge 7 ]; then
+                echo "benchlock: room claim answered HTTP $CODE repeatedly; refusing to run unlocked" >&2
+                local_release
+                exit 75
+            fi
+            if [ "$(now)" -ge "$said" ]; then
+                echo "benchlock: room claim answered HTTP $CODE, retrying ($fail/7)" >&2
+                said=$(( $(now) + 5 ))
             fi ;;
         *)  if [ "$(now)" -ge "$said" ]; then
                 echo "benchlock: waiting for $HOLDER to release $KEY" >&2
