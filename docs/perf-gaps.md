@@ -197,6 +197,49 @@ The GDN conv's silu (328k of the 983k calls) lives in `src/model.c` and is not
 wired yet — `src/model.c` was held by another agent when this landed. The
 kernel is there; it is a two-line change for whoever holds that file.
 
+## Where the bytes a token moves actually go
+
+Computed from the tensor directory, not from the phase table or the conversion
+flags: `qw4 inspect build/qwen4-q4-slim.qw4`, every tensor's `dt` and size, with
+the expert slabs scaled by the 8-of-256 routing. Total **3.79 GB per token** on
+the slim container (decoding at ctx 128, which does not read the KV cache).
+
+| group | dtype | bytes/token |
+|---|---|---:|
+| hyper-connection matrices (80 tensors) | f32 | 1369 MB |
+| GDN `qk`/`v`/`z` (30 layers x 3) | q8 for 42, q4 for 48 | 648 MB |
+| `output.weight` (lm head) | q8 | 572 MB |
+| MoE expert gate+up+down (8 of 256) | q4 | 629 MB |
+| sparse-attention `q`, `o`, `kv`, indexer | q4 / f32 | 226 MB |
+| MoE shared expert + router | q8 / f32 | 199 MB |
+| GDN `out` + `a`/`b`/`conv` vectors | q4 / f32 | 165 MB |
+| embeddings, norms | q4 / f32 | lookups |
+
+That table is the whole optimisation surface for decode on this container, and
+it says three things:
+
+1. **f32 is 1.45 GB of it.** The hyper-connection matrices alone are 36% of the
+   traffic a token moves. `--hc-q8` cuts that to 0.43 GB in one flag; it is the
+   largest single item in the tree and the only one that needs no kernel.
+2. **The q8 tensors are exactly the Q6_K-sourced ones.** `dst_dtype()` returns
+   `QT_Q4` for a `GT_Q4_K` source before consulting any flag, so 48 of the 90
+   GDN projections are already q4 and the 42 that are not are the ones the
+   reference Q4_K_M quantiser keeps at 6 bits on purpose — the head and a
+   subset of the GDN projections. `--head-q4 --gdn-q4` takes all 1005 MB of
+   q8 down to 559 MB (446 MB, ~10 ms a token at the measured 43 GB/s), but
+   that is a quality experiment and needs `ppcheck` before anyone quotes it.
+3. **Nothing else is cheap.** After those two, the expert slabs (629 MB, disk
+   and DRAM bound) and the GDN q4 projections are the floor of this container
+   format. The remaining lever is bytes per expert: 3-bit, or the 2-bit cousin
+   measured as 6.5x slower per element above.
+
+One correction this produced: the `--gdn-q4` help text says "276 MB -> 138 MB".
+The container has 30 GDN layers, so the real group is 648 MB, and the 42 tensors
+the flag can move are 396 MB of it. The help text predates the fix in README
+("matched the source name instead of the destination"), i.e. it was sized for a
+build where the flag was a no-op; both the text and the size want redoing on
+the next conversion.
+
 ## Rejected: rolling slab prefetch in the decode MoE path
 
 Prefetching expert i+1's three slabs (`qw4_prefetch_rows`, i.e.
