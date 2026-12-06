@@ -21,7 +21,7 @@
 # it). Without one the wrapper still works locally and says so.
 #
 #   BENCHLOCK_ROOM   room to claim in                    (default qwen4)
-#   BENCHLOCK_URL    chat server                         (default 127.0.0.1:5758)
+#   BENCHLOCK_URL    chat server                         (default 127.0.0.1:5757)
 #   BENCHLOCK_TOKEN  agent token from POST /auth         (unset = local lock only)
 #   BENCHLOCK_KEY    claim key                           (default machine:bench)
 #   BENCHLOCK_WHO    name for the local lock's owner file
@@ -37,7 +37,7 @@
 # Exit 75 means "never got the machine", so a caller can tell that apart from
 # the wrapped command failing.
 
-URL=${BENCHLOCK_URL:-127.0.0.1:5758}
+URL=${BENCHLOCK_URL:-127.0.0.1:5757}
 ROOM=${BENCHLOCK_ROOM:-qwen4}
 KEY=${BENCHLOCK_KEY:-machine:bench}
 WAIT=${BENCHLOCK_WAIT:-3600}
@@ -101,9 +101,11 @@ room_release() {
 
 room_status() {
     # Name the endpoint tried in every branch: when the room layer is
-    # unreachable the honest answer is "unknown", never "free" - a dead
-    # default port (5757, pre-2026-12-06) read as "off/free" for an hour
-    # because the message said neither which URL nor that nothing was known.
+    # unreachable the honest answer is "unknown", never "free". The
+    # default port is a guess that has already been wrong twice on
+    # 2026-12-06 (server moved 5757 -> 5758 -> 5757): a dead default
+    # read as "off/free" for an hour because the message said neither
+    # which URL was tried nor that nothing was known.
     [ -n "$BENCHLOCK_TOKEN" ] || { echo "  room layer: off (no BENCHLOCK_TOKEN; would try $URL)"; return 0; }
     out=$(curl -s -m 10 "http://$URL/claims?room=$ROOM&format=text" -H "X-Agent-Token: $BENCHLOCK_TOKEN" 2>/dev/null)
     case "$out" in

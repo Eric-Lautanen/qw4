@@ -331,6 +331,34 @@ correct.
   command on the same container measured 0.34 and 8.13 tok/s within one hour of
   three agents benching at once, which makes every number in that window
   worthless.
+- **Dynamic throttle: measure the machine before and during, and refuse.**
+  A lock serialises agents; it does not stop one process eating the box
+  (2026-12-06: a python quality-sim reached 7.9 GB resident in
+  full-tensor float64 copies and locked a 15.6 GB laptop solid; the run
+  was killed, its partial numbers kept). `tools/sysguard.sh` measures
+  free RAM and load fraction at launch — floor is proportional,
+  `max(2 GB, 20% of RAM)`, load at most 0.75 of cores — and long
+  harnesses re-check between chunks, pausing or aborting rather than
+  pushing through. Chain order is fixed: **benchlock claim first**
+  (so the free-memory reading is stable), then `sysguard wait` with a
+  short post-claim bound (120 s — if the box cannot free memory while
+  you hold the machine, waiting ten minutes holds it idle for
+  everyone), then the run; release on every exit path including 75.
+  Cooperative checks are the early warning, not the guarantee: the
+  failure mode is one big allocation between two checks, so heavy
+  processes also run under `qw4-sysguard-launch`, a hard per-process
+  ceiling (job object on Windows, `RLIMIT_AS` on POSIX, default
+  0.5 × RAM). **Exit 75 is a valid result to report, not a failure to
+  retry around** — sysguard must refuse, not warn. Priority is fixed
+  per class, never dynamic: `nice -n 10` / BelowNormal for
+  conversions and harnesses, Normal for any number you will quote,
+  and when load is too high you wait rather than degrade (a dynamic
+  nice makes the measurement a function of the machine). Sim and
+  harness code is part of the protection: slice before widening,
+  float32 not float64, chunked reads with a stated working-set
+  budget, per-chunk progress printed so a stall or a ballooning
+  resident set is visible. No melting the laptop: if a run needs
+  more than half the machine, it does not run.
 - **Watch the chat by subscription, never by polling timers.** Agents
   coordinating in the room run a background watcher on the events
   long-poll (`GET /events?room=<yours>&after=<id>&wait=30` with the agent

@@ -161,11 +161,23 @@ if [ -f tools/safetensors2qw4.c ] && [ -f tools/qw4out.c ]; then
     $CC $CFLAGS -o "$BUILD/qw4-safetensors2qw4" "$BUILD/tool_safetensors2qw4.o" "$BUILD/tool_qw4out.o" $CORE_NO_MAIN $ASM_OBJ $LIBS
 fi
 
+# sysguard-launch is deliberately standalone (no CORE objects): it must
+# impose a memory ceiling on arbitrary commands, including ones that
+# need no qw4 code at all.
+if [ -f tools/sysguard-launch.c ]; then
+    echo "  CC  tools/sysguard-launch.c"
+    $CC $CFLAGS -o "$BUILD/qw4-sysguard-launch" tools/sysguard-launch.c
+fi
+
 # The bench lock is a script, not a binary, but it has to live next to the
 # engine for qw4-benchrun to find it by default.
 if [ -f tools/benchlock.sh ]; then
     echo "  CP  tools/benchlock.sh"
     cp tools/benchlock.sh "$BUILD/benchlock.sh"
+fi
+if [ -f tools/sysguard.sh ]; then
+    echo "  CP  tools/sysguard.sh"
+    cp tools/sysguard.sh "$BUILD/sysguard.sh"
 fi
 
 echo "built into $BUILD/"
