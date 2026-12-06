@@ -261,6 +261,20 @@ scattered through the source were taken in different states and do not.
 It is off unless the variable is set, and the off path is one predictable branch
 per phase, so it never sits inside a measured run.
 
+The same switch now clocks the chunked prefill path as well (`qw4_prefill_batch`,
+used when `--prefill-batch > 0`, default 64), printing a second table of six
+stages: `embed`, `hc`, `proj` (the batched GDN/SA projections), `recur` (the
+per-token recurrence, which stays serial and in order), `out`, and `moe`. A
+prefill token is not a decode token: the projections run once per chunk with the
+weight rows staying in L1, while the recurrence and the expert reads do not, so
+the decode table cannot say where a prefill second goes.
+
+Prefill numbers need a container with residual streams. The `tiny` fixture has
+`hc == 0`, so `qw4_prefill_batch` refuses it and the prompt runs the per-token
+fallback instead — 793 ms for 42 tokens against 11 ms on a
+`mkfixture build/x.qw4 hc` model. That fallback is a different code path and not
+what the new table measures.
+
 Ryzen 7 8840HS, 8 threads, head-q4 container, ctx 128, 16 tokens, `--temp 0`,
 warm (one warm-up run first), blocked row partitioning + gate/up fusion
 (both default): 123.4 ms/token wall = 8.10 tok/s. Bytes are counted from
