@@ -321,6 +321,10 @@ void qw4_hc_combine_ref(float *res, const float *delta, const float *inject,
                         int n_embd, int n_stream);
 int  qw4_hc_selftest(void);
 
+/* The prefill instrument prints MiB/token beside GiB/s; the two must be one
+ * rate in one unit. Exposed so selftest can prove it, not just the print path. */
+int  qw4_moe_units_ok(double mib_per_token, double ms_per_token, double gib_per_s);
+
 /* ---- expert cache -------------------------------------------------------
  * When the model is larger than RAM, mapping it and letting the OS page in
  * whatever it likes is the slowest possible policy: every token touches a new

@@ -122,6 +122,29 @@ static void pf_close(qw4_state *s, int k, double t0)
     s->pf_ms[k] += qw4_time_ms() - t0;
 }
 
+/* The two figures on the moe line are the same bytes in the same unit:
+ * MiB/token at ms/token, scaled by 1000/1024, is GiB/s. They are computed from
+ * separate divisors so that agreement is a real check and not a tautology, and
+ * qw4_moe_units_ok is a selftest case - a column relabelled without its divisor
+ * (the "96.9 MB/token at 1.69 GiB/s" that sat in the README for a day) fails it
+ * instead of printing two numbers that disagree.
+ *
+ * 2^20 and 2^30 rather than 1e6 and 1e9: every size this line is read against
+ * is binary - the 1.875 MiB expert slab and its 640 KiB matrices, the 8.34 GiB/s
+ * buffered and 1.54 GiB/s unbuffered rates from qw4-directread - so MiB/token
+ * lets a reader divide 96.9 by 1.875 and get the 51.7 slabs a token reads. */
+#define MOE_MIB 1048576.0
+#define MOE_GIB 1073741824.0
+
+int qw4_moe_units_ok(double mib_per_token, double ms_per_token, double gib_per_s)
+{
+    double implied;
+    if (!(mib_per_token > 0.0) || !(ms_per_token > 0.0) || !(gib_per_s > 0.0))
+        return 0;
+    implied = mib_per_token / ms_per_token * 1000.0 / 1024.0;
+    return fabs(implied - gib_per_s) <= 0.005 * gib_per_s + 0.005;
+}
+
 /* ms per prefill token per stage, so it adds up against the wall clock the same
  * way ph_report does: the stages are the whole of what the chunk path calls. */
 static void pf_report(const qw4_state *s)
@@ -135,13 +158,19 @@ static void pf_report(const qw4_state *s)
         fprintf(stdout, "  %-6s %8.2f ms/token %5.1f%%\n", pf_name[k],
                 s->pf_ms[k] / n, sum > 0.0 ? 100.0 * s->pf_ms[k] / sum : 0.0);
     if (s->pf_layers > 0 && s->pf_union_bytes > 0.0) {
-        double gb = s->pf_union_bytes / 1073741824.0;
-        double sec = s->pf_ms[PF_MOE] / 1000.0;
+        double ms_tok = s->pf_ms[PF_MOE] / n;
+        double mib_tok = s->pf_union_bytes / (MOE_MIB * n);
+        double gib_s = ms_tok > 0.0
+                     ? s->pf_union_bytes / MOE_GIB / (ms_tok / 1000.0) : 0.0;
         fprintf(stdout,
                 "  moe reads: %.1f experts/layer/chunk, %.1f MiB/token, "
                 "%.2f GiB/s over the moe phase\n",
-                (double)s->pf_union / (double)s->pf_layers,
-                s->pf_union_bytes / (1048576.0 * n), sec > 0.0 ? gb / sec : 0.0);
+                (double)s->pf_union / (double)s->pf_layers, mib_tok, gib_s);
+        if (!qw4_moe_units_ok(mib_tok, ms_tok, gib_s))
+            fprintf(stderr,
+                    "qw4: moe instrument units disagree: %.1f MiB/token at"
+                    " %.2f ms/token is %.2f GiB/s\n",
+                    mib_tok, ms_tok, mib_tok / ms_tok * 1000.0 / 1024.0);
     }
 }
 

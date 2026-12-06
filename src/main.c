@@ -874,6 +874,16 @@ static int cmd_selftest(void)
     /* The hyper-connection fast path against a plain-loop reference. */
     fails += qw4_hc_selftest();
 
+    /* The prefill byte column and its rate must share a byte base, or the pair
+     * reads as one number in two units - which is how "96.9 MB/token, 1.69
+     * GiB/s" passed review. Read as decimal MB the same column implies 1.78
+     * GiB/s, and that has to be rejected. */
+    if (qw4_moe_units_ok(96.9, 55.8, 1.696) &&
+        !qw4_moe_units_ok(101.6, 55.8, 1.696))
+        printf("  ok   %-14s 96.9 MiB/token at 55.8 ms/token is 1.70 GiB/s\n",
+               "moe units");
+    else { printf("  FAIL moe units\n"); fails++; }
+
     return fails ? 1 : 0;
 }
 
