@@ -1,26 +1,33 @@
 /* What does the drive actually deliver to this engine, with the page cache out
- * of the picture? The two numbers in the tree disagree by 5x and neither was
+ * of the picture? The two numbers in the tree disagreed by 5x and neither was
  * taken on the engine's own read path:
  *
  *   docs/perf-roofline.md     1.38 GB/s, through PrefetchVirtualMemory and
  *                             page faults over a cold 512 MB region
  *   docs/perf-gaps.md         5.6-7.8 GB/s, through qw4_pread_at on expert
- *                             slabs - but page-cache assisted, so it bounds
- *                             the device from above and measures the OS as much
- *                             as the disk
+ *                             slabs - but page-cache assisted, so it measures
+ *                             the OS as much as the disk
  *
- * This reads the same bytes twice, once each way. The direct handle is opened
- * with FILE_FLAG_NO_BUFFERING (Windows) or O_DIRECT (POSIX), so every read has
- * to reach the drive: the rate it reports is the device's, and the buffered
- * rate next to it is what the engine gets today. The two buffers are compared
- * byte for byte before anything is printed - an unbuffered read that returns
- * the wrong bytes is not a slow read, and a rate from it would be a fiction.
+ * The same bytes are read twice, once each way. Only the handle differs: the
+ * unbuffered one is opened with FILE_FLAG_NO_BUFFERING (Windows) or O_DIRECT
+ * (POSIX), and everything after that is the engine's own qw4_pread_at and
+ * qw4_parallel_for, so this measures the drive under the engine's read idiom
+ * rather than a probe's idea of one. The two buffers are compared byte for byte
+ * before any rate is printed - an unbuffered read that returns the wrong bytes
+ * is not a slow read, and a rate from it would be a fiction.
  *
- * Both handles see the same region: one layer's three expert tensors, the 480
- * MiB a token's routing walks, plus one expert slab (1.875 MiB) because that
- * is the size the cache fills. Unbuffered reads need sector alignment, so the
- * region is expanded to 4 KiB boundaries and the expansion is counted in the
- * byte total rather than silently dropped.
+ * Both handles see one layer's three expert tensors, the 480 MiB a token's
+ * routing walks, plus one expert slab (1.88 MiB) because that is the size the
+ * cache fills. Unbuffered reads need sector alignment, so the span is expanded
+ * to 4 KiB boundaries and the expansion is counted, not dropped.
+ *
+ * The slab is timed unbuffered only. A buffered slab number moves between cache
+ * states - 1.86 and 3.98 GB/s across two windows on the same bytes - so it
+ * measures what else has been read recently, not the drive. Its buffered read
+ * still happens, as the reference the unbuffered bytes are compared against.
+ * What the slab timing is for: a 1.88 MiB fill at 0.94-0.97 GB/s against the
+ * 484 MiB sweep at 0.96-0.98 says the fill size is not what costs the cold
+ * path. If it ever separates from the sweep, the cache's fill is the problem.
  *
  *   qw4-directread <container.qw4> [--layer N] [--threads N] [--reps N]
  *                  [--dry-run]
@@ -44,12 +51,9 @@ typedef struct {
     size_t   total;     /* aligned byte count */
     int      nt;
     int      err;
-#ifdef _WIN32
-    void   **ev;        /* one event per thread, as sys.c does */
-#endif
 } dread_t;
 
-/* ---------------- platform: unbuffered positioned reads ---------------- */
+/* ---------------- platform: the handle, and nothing else ---------------- */
 #ifdef _WIN32
 #include <windows.h>
 
@@ -67,23 +71,6 @@ static intptr_t direct_open(const char *path)
                            OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, NULL);
     return h == INVALID_HANDLE_VALUE ? (intptr_t)-1 : (intptr_t)h;
 }
-static int direct_read_at(intptr_t fd, uint64_t off, void *dst, size_t n, void *ev)
-{
-    OVERLAPPED ov;
-    DWORD got = 0;
-    memset(&ov, 0, sizeof ov);
-    ov.Offset = (DWORD)(off & 0xffffffffu);
-    ov.OffsetHigh = (DWORD)(off >> 32);
-    ov.hEvent = (HANDLE)ev;
-    if (!ReadFile((HANDLE)fd, dst, (DWORD)n, NULL, &ov) &&
-        GetLastError() != ERROR_IO_PENDING)
-        return 0;
-    /* Asks for the result even when ReadFile returned TRUE: an OVERLAPPED read
-     * that completes inline still reports its byte count here, and the count is
-     * the only evidence the whole slice arrived. */
-    if (!GetOverlappedResult((HANDLE)fd, &ov, &got, TRUE)) return 0;
-    return got == (DWORD)n;
-}
 #else
 #include <fcntl.h>
 #include <unistd.h>
@@ -98,21 +85,11 @@ static intptr_t direct_open(const char *path)
 {
     return open(path, O_RDONLY | O_DIRECT);
 }
-static int direct_read_at(intptr_t fd, uint64_t off, void *dst, size_t n, void *ev)
-{
-    uint8_t *p = (uint8_t *)dst;
-    (void)ev;
-    while (n) {
-        ssize_t r = pread((int)fd, p, n, (off_t)off);
-        if (r <= 0) return 0;
-        p += r; off += (uint64_t)r; n -= (size_t)r;
-    }
-    return 1;
-}
 #endif
 
-/* Each task takes one sector-aligned slice of the region. qw4_task_fn passes
- * the context first and the task index second. */
+/* Each task reads one sector-aligned slice through qw4_pread_at, the same call
+ * the expert cache fills with. The slicing is this tool's because a slice has
+ * to stay sector aligned for an unbuffered handle. */
 static void dread_worker(void *ctx, int t)
 {
     dread_t *d = (dread_t *)ctx;
@@ -120,11 +97,7 @@ static void dread_worker(void *ctx, int t)
     size_t beg = (size_t)t * chunk;
     size_t len = (t == d->nt - 1) ? d->total - beg : chunk;
     if (beg >= d->total) return;
-#ifdef _WIN32
-    if (!direct_read_at(d->fd, d->off + beg, d->base + beg, len, d->ev[t])) d->err = 1;
-#else
-    if (!direct_read_at(d->fd, d->off + beg, d->base + beg, len, NULL)) d->err = 1;
-#endif
+    if (!qw4_pread_at(d->fd, d->off + beg, d->base + beg, len)) d->err = 1;
 }
 
 static int dread_run(dread_t *d)
@@ -155,18 +128,6 @@ static double median(double *v, int n)
     return n & 1 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
 }
 
-/* Same formula as moe_cache.c's static helper, which is not exported. */
-static size_t row_bytes_of(const qw4_mat *m)
-{
-    switch (m->dtype) {
-    case QT_F32: return (size_t)m->cols * 4u;
-    case QT_F16: return (size_t)m->cols * 2u;
-    case QT_Q8:  return (size_t)(m->cols / QT_Q8_BLOCK) * QT_Q8_BYTES;
-    case QT_Q4:  return (size_t)(m->cols / QT_Q4_BLOCK) * QT_Q4_BYTES;
-    default:     return 0;
-    }
-}
-
 int main(int argc, char **argv)
 {
     const char *path = NULL;
@@ -174,12 +135,11 @@ int main(int argc, char **argv)
     qw4_model m;
     char err[256] = {0};
     intptr_t bfd, dfd;
-    uint64_t off, aoff;
-    size_t span, aspan, head;
+    uint64_t off, aoff, slab_off, slab_aoff;
+    size_t span, aspan, slab_len, slab_span;
     uint8_t *bvia, *dvia;
     dread_t d;
-    double tb[16], td[16], sb[16], sd[16];
-    uint64_t slab_off, slab_len;
+    double tb[16], td[16], sd[16];
 
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--dry-run")) dry = 1;
@@ -197,7 +157,10 @@ int main(int argc, char **argv)
     if (reps < 1) reps = 1;
     if (reps > 16) reps = 16;
     if (threads < 1) threads = 1;
-    if (threads > 16) threads = 16;
+    if (threads > 32) {
+        fprintf(stderr, "clamping threads to 32 (the pool is the limit, not the drive)\n");
+        threads = 32;
+    }
 
     qw4_kernels_init();
     memset(&m, 0, sizeof m);
@@ -216,26 +179,22 @@ int main(int argc, char **argv)
         const qw4_mat *g = &m.layers[layer].e_gate;
         const qw4_mat *u = &m.layers[layer].e_up;
         const qw4_mat *dn = &m.layers[layer].e_down;
-        size_t rb, erows;
+        size_t gb = qw4_row_bytes(g), ub = qw4_row_bytes(u), db = qw4_row_bytes(dn);
         uint64_t end;
-        if (row_bytes_of(g) == 0) {
-            fprintf(stderr, "gate tensor dtype %u unsupported\n", g->dtype);
+        if (!gb || !ub || !db) {
+            fprintf(stderr, "unsupported expert dtype (%u/%u/%u)\n",
+                    g->dtype, u->dtype, dn->dtype);
             return 1;
         }
-        rb = row_bytes_of(g);
-        erows = (size_t)g->rows / (size_t)m.cfg.n_expert;
-        slab_len = 0;
-        slab_len += (size_t)erows * rb;
-        slab_len += (size_t)erows * row_bytes_of(u);
-        slab_len += (size_t)(dn->rows / m.cfg.n_expert) * row_bytes_of(dn);
+        slab_len = (size_t)(g->rows / m.cfg.n_expert) * gb
+                 + (size_t)(u->rows / m.cfg.n_expert) * ub
+                 + (size_t)(dn->rows / m.cfg.n_expert) * db;
         slab_off = g->off;
         off = g->off < u->off ? g->off : u->off;
         if (dn->off < off) off = dn->off;
-        end = g->off + (uint64_t)g->rows * rb;
-        if (u->off + (uint64_t)u->rows * row_bytes_of(u) > end)
-            end = u->off + (uint64_t)u->rows * row_bytes_of(u);
-        if (dn->off + (uint64_t)dn->rows * row_bytes_of(dn) > end)
-            end = dn->off + (uint64_t)dn->rows * row_bytes_of(dn);
+        end = g->off + (uint64_t)g->rows * gb;
+        if (u->off + (uint64_t)u->rows * ub > end) end = u->off + (uint64_t)u->rows * ub;
+        if (dn->off + (uint64_t)dn->rows * db > end) end = dn->off + (uint64_t)dn->rows * db;
         span = (size_t)(end - off);
         printf("qw4-directread: %s layer %d\n", path, layer);
         printf("  span %.1f MiB from offset %llu | slab %.2f MiB at %llu\n",
@@ -245,8 +204,9 @@ int main(int argc, char **argv)
     }
 
     aoff = off & ~(uint64_t)(SECTOR - 1);
-    head = (size_t)(off - aoff);
-    aspan = ((head + span + SECTOR - 1) / SECTOR) * SECTOR;
+    aspan = ((size_t)(off - aoff) + span + SECTOR - 1) / SECTOR * SECTOR;
+    slab_aoff = slab_off & ~(uint64_t)(SECTOR - 1);
+    slab_span = ((size_t)(slab_off - slab_aoff) + slab_len + SECTOR - 1) / SECTOR * SECTOR;
 
     if (dry) {
         printf("--dry-run: %.1f MiB aligned span, nothing read, nothing timed\n",
@@ -274,18 +234,8 @@ int main(int argc, char **argv)
 
     memset(&d, 0, sizeof d);
     d.fd = dfd; d.base = dvia; d.off = aoff; d.total = aspan; d.nt = threads;
-#ifdef _WIN32
-    {
-        void **ev = (void **)calloc((size_t)threads, sizeof *ev);
-        int k;
-        if (!ev) return 1;
-        for (k = 0; k < threads; k++)
-            ev[k] = CreateEventA(NULL, TRUE, FALSE, NULL);
-        d.ev = ev;
-    }
-#endif
 
-    /* One buffered and one direct pass over the same bytes, compared. */
+    /* Reference pass: buffered bytes first, then unbuffered, compared. */
     if (qw4_pread_parallel(bfd, aoff, bvia, aspan) != 1) {
         fprintf(stderr, "buffered read of the span failed\n");
         return 1;
@@ -296,57 +246,57 @@ int main(int argc, char **argv)
                         " no rate from this run is usable\n");
         return 1;
     }
-    printf("  verify: unbuffered bytes identical to the buffered read\n");
+    if (qw4_pread_at(bfd, slab_aoff, bvia, slab_span) != 1) {
+        fprintf(stderr, "buffered read of the slab failed\n");
+        return 1;
+    }
+    {
+        size_t head = (size_t)(slab_off - slab_aoff);
+        d.off = slab_aoff; d.total = slab_span; d.nt = 1;
+        if (!dread_run(&d)) { fprintf(stderr, "unbuffered read of the slab failed\n"); return 1; }
+        if (memcmp(bvia + head, dvia + head, slab_len) != 0) {
+            fprintf(stderr, "MISMATCH: slab bytes differ between the two paths\n");
+            return 1;
+        }
+        d.nt = threads;
+    }
+    printf("  verify: unbuffered bytes identical to the buffered read (span and slab)\n");
 
     for (r = 0; r < reps; r++) {
         double t0 = qw4_time_ms();
         if (qw4_pread_parallel(bfd, aoff, bvia, aspan) != 1) return 1;
         tb[r] = qw4_time_ms() - t0;
+
         t0 = qw4_time_ms();
         d.off = aoff; d.total = aspan;
         if (!dread_run(&d)) return 1;
         td[r] = qw4_time_ms() - t0;
 
         t0 = qw4_time_ms();
-        if (qw4_pread_at(bfd, slab_off, bvia, slab_len) != 1) return 1;
-        sb[r] = qw4_time_ms() - t0;
-        t0 = qw4_time_ms();
-        d.off = slab_off & ~(uint64_t)(SECTOR - 1);
-        d.total = ((size_t)(slab_off - d.off) + slab_len + SECTOR - 1) / SECTOR * SECTOR;
-        d.nt = 1;                       /* one slab is one serial fill, as the cache does */
+        d.off = slab_aoff; d.total = slab_span; d.nt = 1;
         if (!dread_run(&d)) return 1;
         sd[r] = qw4_time_ms() - t0;
         d.nt = threads;
-        if (memcmp(bvia, dvia + (size_t)(slab_off - (slab_off & ~(uint64_t)(SECTOR - 1))),
-                   slab_len) != 0) {
-            fprintf(stderr, "MISMATCH: slab bytes differ between the two paths\n");
-            return 1;
-        }
     }
 
     {
         double mb = (double)aspan / 1048576.0;
-        double mb1 = (double)slab_len / 1048576.0;
-        double b = median(tb, reps), dd = median(td, reps);
-        double b1 = median(sb, reps), d1 = median(sd, reps);
+        double b = median(tb, reps), dd = median(td, reps), d1 = median(sd, reps);
+        double rate = gbs(mb, dd);
         printf("\n  span, buffered qw4_pread_parallel   %7.1f MiB %9.1f ms  %.2f GB/s\n", mb, b, gbs(mb, b));
-        printf("  span, unbuffered %d threads        %7.1f MiB %9.1f ms  %.2f GB/s\n", threads, mb, dd, gbs(mb, dd));
-        printf("  slab, buffered qw4_pread_at        %7.2f MiB %9.3f ms  %.2f GB/s\n", mb1, b1, gbs(mb1, b1));
-        printf("  slab, unbuffered serial            %7.2f MiB %9.3f ms  %.2f GB/s\n", mb1, d1, gbs(mb1, d1));
-        printf("\n  device/engine ratio on the span: %.2fx  (%.2f GB/s against %.2f)\n",
-               gbs(mb, b) > 0.0 ? gbs(mb, dd) / gbs(mb, b) : 0.0, gbs(mb, dd), gbs(mb, b));
+        printf("  span, unbuffered %d threads        %7.1f MiB %9.1f ms  %.2f GB/s\n", threads, mb, dd, rate);
+        printf("  slab, unbuffered serial            %7.2f MiB %9.3f ms  %.2f GB/s\n",
+               (double)slab_span / 1048576.0, d1, gbs((double)slab_span / 1048576.0, d1));
+        printf("\n  buffered/device ratio on the span: %.2fx  (%.2f GB/s against %.2f)\n",
+               rate > 0.0 ? gbs(mb, b) / rate : 0.0, gbs(mb, b), rate);
         printf("  one token's fill at the device rate: %.0f ms of moe (480 MiB)\n",
-               480.0 / (gbs(mb, dd) > 0.0 ? gbs(mb, dd) : 1.0) * 1000.0 / 1024.0);
+               480.0 / (rate > 0.0 ? rate : 1.0) * 1000.0 / 1024.0);
     }
 
     align_free(dvia);
     free(bvia);
     qw4_fd_close(bfd);
-#ifdef _WIN32
-    CloseHandle((HANDLE)dfd);
-#else
-    close((int)dfd);
-#endif
+    qw4_fd_close(dfd);
     qw4_model_free(&m);
     return 0;
 }

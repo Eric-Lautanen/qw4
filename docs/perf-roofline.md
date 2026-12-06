@@ -209,16 +209,25 @@ the same day to say 1.38 GB/s was a call-path artefact, because the engine's
 buffered pread path was quoted in `perf-gaps.md` at 5.6–7.8 GB/s on the same
 slabs. That amendment was wrong, and the unbuffered probe is what settled it.
 `qw4-directread` opens the container with `FILE_FLAG_NO_BUFFERING`, reads the
-same 484 MiB the engine reads (one layer's three expert tensors), compares those
-bytes against a buffered read of the same span before it prints anything, and
-reports **1.54–1.58 GB/s** across two windows at 8 threads, and 1.09–1.12 GB/s
-on a single 1.88 MiB slab. The buffered path reads the same bytes in the same
-window at 8.4–8.7 GB/s, which is the page cache, not the drive — and so were
-the 5.6–7.8 GB/s fill figures. What the direct number adds is the warm/cold
-split: 480 MiB of expert traffic per token is ~300 ms of device time against a
-~9.4 GB/s cached read, i.e. ~1.5 tok/s streaming against 9.5 when the slabs are
-already in RAM. The conclusion stands as written: no I/O headroom, and only
-fewer bytes per token moves it.
+same 484 MiB the engine reads (one layer's three expert tensors) through the
+engine's own `qw4_pread_at`, compares those bytes against a buffered read of the
+same span before it prints anything, and reports **0.96–0.98 GB/s** at 8, 16 and
+32 threads, with a single 1.88 MiB slab at 0.94–0.97. The buffered path reads
+the same bytes in the same window at 8.0–8.7 GB/s, which is the page cache, not
+the drive — and so were the 5.6–7.8 GB/s fill figures.
+
+A third number fell out of it: the same probe, with one large unbuffered request
+per thread instead of the 1 MiB chunks `qw4_pread_at` cuts and waits on,
+measured **1.54–1.58 GB/s** on the same bytes. More threads do not close that
+gap — 8, 16 and 32 are the same rate — so the engine's read path is paying about
+40% for request size. That is a candidate for `sys.c` with its own measurement,
+not a conclusion: it has not been tried on the fill path.
+
+What the direct number adds here is the warm/cold split: 480 MiB of expert
+traffic per token is ~480 ms of device time against a ~9.4 GB/s cached read,
+i.e. ~1 tok/s streaming against 9.5 when the slabs are already in RAM. The
+conclusion stands as written: no I/O headroom, and only fewer bytes per token
+moves it.
 
 An earlier version of this probe reported a buffered read of 3.01 GB/s and I
 nearly wrote it up as a 4.3x win. It was wrong: the baseline read had already
@@ -229,10 +238,11 @@ only a measurement if the state it was taken in is the state you claim.
 ## 8. What that leaves for the cold path
 
 Cold decode cannot exceed ~1.8 tok/s with 4-bit experts on this drive, whatever
-the CPU does: an unbuffered read of the same expert bytes reaches 1.54–1.58 GB/s
-(§7), which is the 1.38 GB/s this section started from plus the difference
-between warming through faults and issuing parallel preads. Moving the number
-requires fewer bytes per token:
+the CPU does. The unbuffered probe in §7 brackets that 1.38 GB/s from both
+sides: the engine's own `qw4_pread_at` path reaches 0.96–0.98 GB/s and the same
+bytes with one large request per thread reach 1.54–1.58, so the drive is ~1.5
+and the engine's cold read path is running ~30% below it. Moving the number
+requires fewer bytes per token, or a fill that asks the drive for larger reads:
 
 | expert width | per-token expert bytes | cold ceiling |
 |---|---:|---:|

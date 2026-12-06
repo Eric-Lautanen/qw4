@@ -245,7 +245,7 @@ between the kernel and the memory.
 | **FTZ/DAZ (`MXCSR`)** | **absent** | f32 accumulation hits denormals; one `ldmxcsr` at startup |
 | **huge pages for weights + expert arena** | **absent** | 2 MB pages cut TLB misses on a 20 GB working set |
 | **`MAP_POPULATE` / `MADV_HUGEPAGE`** | **partially** | `madvise` exists in `sys.c`; populate does not |
-| **`O_DIRECT` for expert-cache reads** | **measured, do not add** | it would stop the page cache double-buffering, but the cache it stops is 5.4x faster: 1.54–1.58 GB/s unbuffered against 8.4–8.7 GB/s buffered on the same 484 MiB in the same window (`qw4-directread`, 2026-12-06). Only the cold regime could gain, and there `prefetch_experts` already overlaps the fill |
+| **`O_DIRECT` for expert-cache reads** | **measured, do not add** | it would stop the page cache double-buffering, but the cache it stops is 8.4x faster: 0.96–0.98 GB/s unbuffered against 8.0–8.7 GB/s buffered on the same 484 MiB in the same window (`qw4-directread`, 2026-12-06). Only the cold regime could gain, and there `prefetch_experts` already overlaps the fill |
 | **thread affinity / no cross-CCD migration** | **absent** | a matvec that migrates mid-row loses its L2 |
 | prefetch distance | fixed in the kernels | 384 B (q4) / 512 B (q8) ahead of the cursor: +3.6% decode on the real model (7 interleaved rounds). The old `plan.c` knob was read by nobody and is gone |
 | indirect call per kernel | per row | `g_kern.dot_q4` is called millions of times; hoist the pointer out of the loop |
@@ -262,6 +262,16 @@ correct.
 
 ## R6 — Measure, timestamp, and don't lie with the fixture
 
+- **A number is a headline only at a size a user would run.** Context 128 with a
+  five-word prompt measures the loop, not the model: 12 tokens at ctx 128 is a
+  regression check, useful for A/B'ing a kernel and worthless as a speed claim.
+  Headline figures come from a real prompt (a document, a source file, a
+  question) at a context deep enough to be used — 512-token prefill and 4K/16K
+  decode — and every table says which. If a change only shows at ctx 128, say
+  so and look for the usable-sized measurement before calling it an improvement;
+  a ctx-128 win that does not appear at 4K is a curiosity, not a result. Scrub
+  ctx-128 numbers from headline claims and from bench tables: they are for
+  regression, not for the README.
 - **Never quote `build/tiny.qw4` for tokens/second.** It is an
   architecture-identical toy. Cache hit rates from it are meaningful; throughput
   is not. The README already states this — do not break that honesty.

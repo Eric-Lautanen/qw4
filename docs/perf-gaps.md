@@ -388,15 +388,19 @@ What it settles:
   600 MiB over 40 layers, and at the measured 6.7 GB/s single-expert fill rate
   that is ~90 ms/token - the right order for the measured 61 ms once the engine's
   `prefetch_experts` overlap is credited. C (no overlap, no hits) is 102 ms.
-  **But those fill rates were page-cache assisted.** The same bytes through an
-  unbuffered handle (`qw4-directread`, NO_BUFFERING, byte-compared against the
-  buffered read before it reports anything) run at **1.54-1.58 GB/s** over
-  484 MiB with 8 threads and 1.09-1.12 GB/s on a single 1.88 MiB slab, against
-  8.4-8.7 GB/s buffered in the same window. So the device fills a token's
-  480 MiB in ~300 ms, and the 51-61 ms `moe` quoted above is a
-  page-cache-warm figure, not a streaming one: a decode that misses its slabs
-  is bounded by the drive at ~1.5 tok/s no matter what the CPU does, while one
-  whose slabs are cached in RAM runs at 9.5.
+  **But those fill rates were page-cache assisted.** Through an unbuffered
+  handle driven by the engine's own `qw4_pread_at` (`qw4-directread`,
+  NO_BUFFERING, byte-compared against the buffered read before it reports
+  anything), the same 484 MiB runs at **0.96-0.98 GB/s** at 8, 16 and 32
+  threads, against 8.0-8.7 GB/s buffered in the same window, and a single
+  1.88 MiB slab at 0.94-0.97 - the fill size is not the penalty, the device is.
+  The drive does reach **1.54-1.58 GB/s** when each thread issues one large
+  request instead of the 1 MiB chunks `qw4_pread_at` cuts and waits on, and the
+  gap does not close with more threads: that is a request-size loss in the read
+  path worth ~40% of the cold fill, and it needs its own measurement before any
+  change to `sys.c`. What is already settled: a decode that misses its slabs is
+  bounded by the drive at ~1 tok/s, not by the CPU, and the 51-61 ms `moe`
+  above is a page-cache-warm figure rather than a streaming one.
 - **The ceiling, if every routed slab were resident:** B x 40 = 18.4 ms/token,
   so `moe` 61 -> ~18 ms would take a 183 ms token to ~140 ms, about **+30%**
   decode. That was the largest single number left on the table; the next
