@@ -280,6 +280,22 @@ correct.
   these numbers by up to 1.7x. Numbers taken while someone else was compiling are
   not measurements. Use `BUILD=<yourdir> ./build.sh` — never `rm -rf build`,
   which is shared scratch and will delete another agent's fixture mid-run.
+- **One bencher at a time: take the lock.** `tools/benchlock.sh` claims
+  `machine:bench` in the coordination room (the server answers a second agent
+  with 409) and holds a local directory lock underneath, so a run either has
+  the machine or waits for it. Wrap every bench, ppcheck and conversion:
+
+  ```sh
+  BENCHLOCK_TOKEN=$AGENT_TOKEN sh tools/benchlock.sh --status
+  BENCHLOCK_TOKEN=$AGENT_TOKEN sh tools/benchlock.sh ./build/qw4.exe bench
+  ```
+
+  Exit 75 means the lock was never acquired, so it is distinguishable from the
+  wrapped command failing. Without `BENCHLOCK_TOKEN` the wrapper still locks
+  locally and says the room layer is off. This is not ceremony: the same
+  command on the same container measured 0.34 and 8.13 tok/s within one hour of
+  three agents benching at once, which makes every number in that window
+  worthless.
 - **A within-run spread check cannot detect machine-wide contention.** Comparing
   min against median catches the one batch the OS stole, but not a 2.75 GB
   download or another agent's build that lasts the whole run. Two consecutive
