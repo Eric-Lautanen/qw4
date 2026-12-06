@@ -280,7 +280,10 @@ static int load_shards(const char *dir)
     g_nshard = 0;
     while ((e = readdir(d)) != NULL) {
         size_t L = strlen(e->d_name);
-        if (L > 13 && !strcmp(e->d_name + L - 11, ".safetensors")) {
+        /* the suffix is 12 bytes; L-11 compared "safetensors" with
+         * ".safetensors" and so matched nothing, which is why every run
+         * reported 0 shards from a directory full of them */
+        if (L > 12 && !strcmp(e->d_name + L - 12, ".safetensors")) {
             if (g_nshard >= MAX_SHARD) { printf("too many shards\n"); closedir(d); return -1; }
             snprintf(names[g_nshard], sizeof(names[0]), "%s", e->d_name);
             g_nshard++;
@@ -510,21 +513,27 @@ static int load_config(const char *dir, hf_cfg *c)
 
     lt = json_find(text, "layer_types");
     if (!lt) { printf("config missing layer_types\n"); free(text); return -1; }
-    for (i = 0; i < c->n_layer; i++) {
-        char tmp[64];
+    /* the bracket opens the list once; it must not be tested per element,
+     * which passed only while the mtp bug pinned n_layer to 1 */
+    {
         js j;
         j.p = lt;
         js_ws(&j);
         if (*j.p != '[') { printf("bad layer_types\n"); free(text); return -1; }
         lt = j.p + 1;
-        {
-            js jj;
-            jj.p = lt;
-            if (js_string(&jj, tmp, sizeof(tmp)) < 0) { printf("bad layer_types entry\n"); free(text); return -1; }
-            lt = jj.p;
-        }
-        while (*lt == ' ' || *lt == ',') lt++;
-        c->is_full[i] = !strcmp(tmp, "full_attention");
+    }
+    for (i = 0; i < c->n_layer; i++) {
+        char tmp[64];
+        js jj;
+        jj.p = lt;
+        if (js_string(&jj, tmp, sizeof(tmp)) < 0) { printf("bad layer_types entry\n"); free(text); return -1; }
+        lt = jj.p;
+        while (*lt == ' ' || *lt == '\t' || *lt == '\n' || *lt == '\r' || *lt == ',') lt++;
+        /* an unlisted kind used to become GDN by default: a wrong plan,
+         * built quietly. The two the engine implements are the only two. */
+        if (!strcmp(tmp, "full_attention")) c->is_full[i] = 1;
+        else if (!strcmp(tmp, "linear_attention")) c->is_full[i] = 0;
+        else { printf("unknown layer_types entry '%s'\n", tmp); free(text); return -1; }
     }
     /* invariant: num_hidden_layers must equal the layer_types count, or
      * a mis-scoped key (see above) builds a wrong-sized plan silently */
