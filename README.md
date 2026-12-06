@@ -139,6 +139,9 @@ warming its own file first so a new file's first touch is not part of the number
 | slim | `--ple --ple-q4 --down-q4` | 34.7 GB | **2.70, 2.75** | `Paris.` |
 | head-q4 | the above plus `--head-q4` | 34.5 GB | 1.22, 2.38 (slim 1.06, 2.12) | `Paris.` |
 
+The `head-q4` file was deleted during a disk emergency and regenerates with that
+one flag (~25 min).
+
 - **PLE and the expert down projections at q4 carry the whole win**: 26% smaller
   file, 26% more throughput where bytes are the limit, and no change once the
   model is warm (5.1–5.3 tok/s either way). Per-token expert traffic falls from
@@ -174,11 +177,17 @@ warming its own file first so a new file's first touch is not part of the number
   container is the recommended one for this machine: −22% file, +22% warm
   decode, unchanged attention and head numbers; q4 remains an
   explicitly-flagged trade.
-- **After that, what is left is small.** The slim container is 32.6 GB of q4,
-  400 MB of q8 (`gdn.qk/v/z` and a few others) and 1.46 GB of f32, of which
-  the hyper-connections are 1.31 GB. Going below the slab types it has means
-  a **3-bit slab type**, which is a new kernel in four ISA tiers plus its
-  scalar twin (R2), not a converter flag.
+- **After that, what is left is small.** Measured from the tensor directory
+  (`qw4 inspect`, per token): 3.79 GB total, of which 1.45 GB is f32 (1.37 of it
+  hyper-connections) and 1.0 GB is q8 — 572 MB `output.weight`, 648 MB of GDN
+  `qk/v/z` (396 q8 + 252 already q4), 37 MB shared-expert down. Going below the
+  slab types it has means a **3-bit slab type**, which is a new kernel in four
+  ISA tiers plus its scalar twin (R2), not a converter flag.
+- **A container's name is not its dtype.** `qwen4-q4-slim.qw4` carries a q8
+  output projection and q8 GDN `qk/v/z`, because those are the tensors the source
+  GGUF keeps at Q6_K and `--head-q4`/`--gdn-q4` were not used. Read `qw4 inspect`
+  (`dt=0` f32, `dt=1` q8, `dt=2` q4), never the file name: this file's q8 head is
+  254 MB a token that the name had been credited with removing.
 - **f16 is a trap.** The container carries `QT_F16`, but `qw4_row_dot` has no asm
   kernel for it and falls back to a scalar per-element loop, so halving the bytes
   makes those tensors slower.
