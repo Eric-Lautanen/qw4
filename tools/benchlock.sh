@@ -97,6 +97,16 @@ local_acquire() {
             printf '%s %s %s\n' "$WHO" "$$" "$(now)" > "$LOCAL/owner"
             return 0
         fi
+        pid=$(sed -n 's/^[^ ]* \([0-9][0-9]*\) .*/\1/p' "$LOCAL/owner" 2>/dev/null | head -1)
+        if [ -z "$pid" ]; then
+            # A wrapper killed between mkdir and the owner write leaves an empty
+            # directory. There is no pid to test and `kill -0 0` signals our own
+            # process group, which always succeeds, so the old check could never
+            # steal it: an empty dir blocked every bench until someone rmdir'd it.
+            echo "benchlock: stealing local lock with no owner file" >&2
+            rm -f "$LOCAL/owner" 2>/dev/null; rmdir "$LOCAL" 2>/dev/null
+            continue
+        fi
         set -- $(cat "$LOCAL/owner" 2>/dev/null)
         age=$(( $(now) - ${3:-$(now)} ))
         # A dead pid is proof the holder is gone, so steal at once: waiting out
@@ -105,7 +115,7 @@ local_acquire() {
         # when someone is watching the clock. The TTL is the fallback for an
         # owner file that names a pid that has been recycled onto a live but
         # unrelated process.
-        if [ "$age" -gt "$TTL" ] || ! kill -0 "${2:-0}" 2>/dev/null; then
+        if [ "$age" -gt "$TTL" ] || ! kill -0 "$pid" 2>/dev/null; then
             echo "benchlock: stealing stale local lock from $1 (${age}s, pid $2 gone)" >&2
             rm -f "$LOCAL/owner" 2>/dev/null; rmdir "$LOCAL" 2>/dev/null
             continue
