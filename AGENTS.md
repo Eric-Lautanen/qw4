@@ -319,6 +319,16 @@ correct.
   command on the same container measured 0.34 and 8.13 tok/s within one hour of
   three agents benching at once, which makes every number in that window
   worthless.
+- **Quote usable speeds, not short-context theatre.** A ctx-128, five-token
+  prompt tok/s is a regression check, never a headline — nobody pastes five
+  tokens. Quote (a) time-to-first-token by prompt length (162 / 512 / 1K / 4K
+  tokens: prefill is a per-chunk cost plus a marginal, so a prefill tok/s
+  without its prompt length is meaningless), and (b) steady-state decode at
+  realistic position, measured by differencing two generation lengths on the
+  same prompt — `(T48−T16)/32` — so the prefill and the cache recovery cancel.
+  Decode in the first 16 tokens after a long prefill measures the page cache
+  recovering, not decode. If a number would not change a user's decision, it
+  does not go in the README.
 - **A within-run spread check cannot detect machine-wide contention.** Comparing
   min against median catches the one batch the OS stole, but not a 2.75 GB
   download or another agent's build that lasts the whole run. Two consecutive
