@@ -240,6 +240,18 @@ the flag can move are 396 MB of it. The help text predates the fix in README
 build where the flag was a no-op; both the text and the size want redoing on
 the next conversion.
 
+## Why the expert cache stays off by default
+
+`plan` sets `expert_cache_mb = 0` and points users at `--expert-cache` on a
+thrashed machine. It was measured once and it lost (2.93-3.04 tok/s with the
+cache against 3.81-3.98 without). The reason is structural rather than a tuning
+miss: the OS page cache is already an LRU over the *same* 2.4 MB objects, and the
+hottest 8 experts per layer are exactly the most recently used pages, so residency
+is what LRU already gets right. A userspace slot cache on top of that can only
+add a 2.4 MB `memcpy` and a lookup per slab to save a hit it was going to get
+anyway. Only revisit if the cache becomes the thing that *reads* (O_DIRECT, no
+page cache), which is a different design and would cost the warm case.
+
 ## Rejected: rolling slab prefetch in the decode MoE path
 
 Prefetching expert i+1's three slabs (`qw4_prefetch_rows`, i.e.
