@@ -33,6 +33,8 @@ uint64_t qw4out_row_bytes(int dtype, uint32_t cols)
     case QT_F16: return (uint64_t)cols * 2;
     case QT_Q8:  return cols % QT_Q8_BLOCK ? 0 : (uint64_t)(cols / QT_Q8_BLOCK) * QT_Q8_BYTES;
     case QT_Q4:  return cols % QT_Q4_BLOCK ? 0 : (uint64_t)(cols / QT_Q4_BLOCK) * QT_Q4_BYTES;
+    case QT_Q8H: return cols % QT_Q8_BLOCK ? 0 : (uint64_t)(cols / QT_Q8_BLOCK) * QT_Q8H_BYTES;
+    case QT_Q4H: return cols % QT_Q4_BLOCK ? 0 : (uint64_t)(cols / QT_Q4_BLOCK) * QT_Q4H_BYTES;
     default:     return 0;
     }
 }
@@ -42,12 +44,68 @@ uint64_t qw4out_tensor_bytes(int dtype, uint32_t cols, uint64_t rows)
     return rows * qw4out_row_bytes(dtype, cols);
 }
 
+/* fp32 -> fp16, round-to-nearest-even. Scales are finite (amax-derived,
+ * floored by the caller), but the conversion is complete: subnormals,
+ * overflow to inf and NaN payloads follow IEEE. */
+static uint16_t f32_to_half_rn(float f)
+{
+    uint32_t x, sign, mant, hm;
+    int exp;
+    memcpy(&x, &f, 4);
+    sign = (x >> 16) & 0x8000u;
+    exp = (int)((x >> 23) & 0xFFu) - 112;
+    mant = x & 0x7FFFFFu;
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00u | (mant ? 0x200u : 0u));
+    if (exp <= 0) {
+        int shift;
+        uint32_t rem, halfway;
+        if (exp < -10) return (uint16_t)sign;
+        mant |= 0x800000u;
+        shift = 14 - exp;
+        hm = mant >> shift;
+        rem = mant & ((1u << shift) - 1u);
+        halfway = 1u << (shift - 1);
+        if (rem > halfway || (rem == halfway && (hm & 1u))) hm++;
+        return (uint16_t)(sign | hm);
+    }
+    hm = mant >> 13;
+    if ((mant & 0x1FFFu) > 0x1000u || ((mant & 0x1FFFu) == 0x1000u && (hm & 1u))) {
+        hm++;
+        if (hm & 0x400u) {
+            hm = 0;
+            if (++exp >= 31) return (uint16_t)(sign | 0x7C00u);
+        }
+    }
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | (hm & 0x3FFu));
+}
+
+static float half_to_f32_w(uint16_t h)
+{
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    int32_t e2 = (h >> 10) & 0x1F;
+    uint32_t mant = h & 0x3FFu, bits;
+    float f;
+    if (e2 == 0) {
+        if (mant == 0) bits = sign;
+        else {
+            e2 = 1;
+            while (!(mant & 0x400u)) { mant <<= 1; e2--; }
+            mant &= 0x3FFu;
+            bits = sign | ((uint32_t)(e2 + 112) << 23) | (mant << 13);
+        }
+    } else if (e2 == 31) bits = sign | 0x7F800000u | (mant << 13);
+    else bits = sign | ((uint32_t)(e2 + 112) << 23) | (mant << 13);
+    memcpy(&f, &bits, 4);
+    return f;
+}
+
 /* the requantisation rules, copied from gguf2qw4.c's requant_row so both
  * converters emit identical blocks for identical f32 rows */
 int qw4out_requant_row_checked(uint8_t *dst, const float *src, int cols, int dtype)
 {
     int b, j;
-    if (dtype != QT_F32 && dtype != QT_Q8 && dtype != QT_Q4) return -1;
+    if (dtype != QT_F32 && dtype != QT_Q8 && dtype != QT_Q4 &&
+        dtype != QT_Q8H && dtype != QT_Q4H) return -1;
     /* NaN/Inf would take the (int) quantiser casts into UB and silently
      * write garbage blocks; refuse the row instead (frontier audit 1.7) */
     for (j = 0; j < cols; j++)
@@ -72,6 +130,44 @@ int qw4out_requant_row_checked(uint8_t *dst, const float *src, int cols, int dty
                 if (q > 127) q = 127;
                 if (q < -127) q = -127;
                 ((int8_t *)(o + 4))[j] = (int8_t)q;
+            }
+        } else if (dtype == QT_Q8H) {
+            /* f16 scale: quantise against the ROUNDED scale (what the
+             * reader will decode), not the f32 ideal, so the stored
+             * scale error does not also shift every value. */
+            uint8_t *o = dst + (size_t)b * QT_Q8H_BYTES;
+            uint16_t sh;
+            d = amax / 127.0f;
+            if (d == 0.0f) d = 1e-8f;
+            sh = f32_to_half_rn(d);
+            d = half_to_f32_w(sh);
+            if (d == 0.0f) { sh = 1; d = half_to_f32_w(sh); }
+            memcpy(o, &sh, 2);
+            for (j = 0; j < 32; j++) {
+                float v = row[j] / d;
+                int q = (int)(v + (v >= 0 ? 0.5f : -0.5f));
+                if (q > 127) q = 127;
+                if (q < -127) q = -127;
+                ((int8_t *)(o + 2))[j] = (int8_t)q;
+            }
+        } else if (dtype == QT_Q4H) {
+            uint8_t *o = dst + (size_t)b * QT_Q4H_BYTES;
+            uint16_t sh;
+            d = amax / 7.0f;
+            if (d == 0.0f) d = 1e-8f;
+            sh = f32_to_half_rn(d);
+            d = half_to_f32_w(sh);
+            if (d == 0.0f) { sh = 1; d = half_to_f32_w(sh); }
+            memcpy(o, &sh, 2);
+            for (j = 0; j < 16; j++) {
+                float v0 = row[j] / d, v1 = row[j + 16] / d;
+                int lo = (int)(v0 + (v0 >= 0 ? 0.5f : -0.5f));
+                int hi = (int)(v1 + (v1 >= 0 ? 0.5f : -0.5f));
+                if (lo > 7) lo = 7;
+                if (lo < -8) lo = -8;
+                if (hi > 7) hi = 7;
+                if (hi < -8) hi = -8;
+                o[2 + j] = (uint8_t)((lo + 8) | ((hi + 8) << 4));
             }
         } else {
             uint8_t *o = dst + (size_t)b * 20;
@@ -148,9 +244,10 @@ uint64_t qw4out_layout(const qw4out_tensor *tensors, int ntensors,
     return data_off + off;
 }
 
-qw4out *qw4out_open(const char *path, const char *meta, size_t meta_len,
-                    const qw4out_tensor *tensors, int ntensors,
-                    uint64_t vocab_bytes, uint64_t merges_bytes)
+qw4out *qw4out_open_ex(const char *path, const char *meta, size_t meta_len,
+                       const qw4out_tensor *tensors, int ntensors,
+                       uint64_t vocab_bytes, uint64_t merges_bytes,
+                       uint32_t version)
 {
     qw4out *w;
     qw4_disk_hdr h;
@@ -190,7 +287,7 @@ qw4out *qw4out_open(const char *path, const char *meta, size_t meta_len,
 
     memset(&h, 0, sizeof(h));
     memcpy(h.magic, "QW4C", 4);
-    h.version = QW4_VERSION;
+    h.version = version;
     h.n_tensors = (uint32_t)(ntensors + 2);
     h.hdr_bytes = 128;
     h.meta_len = meta_padded;
@@ -238,6 +335,14 @@ fail:
     free(w->off);
     free(w);
     return NULL;
+}
+
+qw4out *qw4out_open(const char *path, const char *meta, size_t meta_len,
+                    const qw4out_tensor *tensors, int ntensors,
+                    uint64_t vocab_bytes, uint64_t merges_bytes)
+{
+    return qw4out_open_ex(path, meta, meta_len, tensors, ntensors,
+                          vocab_bytes, merges_bytes, QW4_VERSION);
 }
 
 int qw4out_next(qw4out *w)

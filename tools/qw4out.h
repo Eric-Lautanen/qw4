@@ -52,6 +52,13 @@ qw4out *qw4out_open(const char *path, const char *meta, size_t meta_len,
                     const qw4out_tensor *tensors, int ntensors,
                     uint64_t vocab_bytes, uint64_t merges_bytes);
 
+/* same, with an explicit container version (QW4_VERSION_F16 for f16-scale
+ * dtypes); qw4out_open is the v1 spelling */
+qw4out *qw4out_open_ex(const char *path, const char *meta, size_t meta_len,
+                       const qw4out_tensor *tensors, int ntensors,
+                       uint64_t vocab_bytes, uint64_t merges_bytes,
+                       uint32_t version);
+
 /* pad with zeros to the next tensor/blob offset and advance to it */
 int qw4out_next(qw4out *w);
 /* append bytes at the current position (call after qw4out_next) */

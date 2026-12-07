@@ -18,12 +18,13 @@
 #include <stdio.h>
 
 #define QW4_MAGIC0 'Q'
-#define QW4_VERSION 1
+#define QW4_VERSION 1      /* default emit version (f32 scales) */
+#define QW4_VERSION_F16 2  /* f16-scale blocks (QT_Q8H/QT_Q4H); loader accepts 1 and 2 */
 #define QW4_NAME_MAX 72
 #define QW4_MAX_DIMS 4
 
 /* storage types inside the container */
-enum { QT_F32 = 0, QT_Q8 = 1, QT_Q4 = 2, QT_F16 = 3, QT_RAW = 4 };
+enum { QT_F32 = 0, QT_Q8 = 1, QT_Q4 = 2, QT_F16 = 3, QT_RAW = 4, QT_Q8H = 5, QT_Q4H = 6 };
 
 /* Q8 block: fp32 scale + 32 int8       (36 bytes) */
 #define QT_Q8_BLOCK 32
@@ -32,6 +33,10 @@ enum { QT_F32 = 0, QT_Q8 = 1, QT_Q4 = 2, QT_F16 = 3, QT_RAW = 4 };
  * elem j+16 = high nibble of byte j (same convention as ggml Q4_0) */
 #define QT_Q4_BLOCK 32
 #define QT_Q4_BYTES 20
+/* f16-scale blocks (container v2): fp16 scale + payload, same quantisers.
+ * 34 bytes = 8.5 bpw, 18 bytes = 4.5 bpw. */
+#define QT_Q8H_BYTES 34
+#define QT_Q4H_BYTES 18
 
 typedef struct {
     char     name[QW4_NAME_MAX];
@@ -237,6 +242,8 @@ typedef struct {
     float (*dot_f32)(const float *, const float *, int);
     float (*dot_q8)(const float *, const void *, int);
     float (*dot_q4)(const float *, const void *, int);
+    float (*dot_q8h)(const float *, const void *, int); /* f16-scale blocks */
+    float (*dot_q4h)(const float *, const void *, int);
     void  (*rmsnorm)(float *, const float *, const float *, int, float);
     void  (*vec_add)(float *, const float *, int);
     void  (*vec_scale)(float *, float, int);
@@ -264,6 +271,8 @@ int  qw4_selftest_tiers(void);
 float qw4_dot_f32_scalar(const float *a, const float *b, int n);
 float qw4_dot_q8_scalar(const float *a, const void *blk, int n);
 float qw4_dot_q4_scalar(const float *a, const void *blk, int n);
+float qw4_dot_q8h_scalar(const float *a, const void *blk, int n);
+float qw4_dot_q4h_scalar(const float *a, const void *blk, int n);
 void  qw4_rmsnorm_scalar(float *out, const float *in, const float *w, int n, float eps);
 void  qw4_vec_add_scalar(float *dst, const float *src, int n);
 void  qw4_rmsnorm_avx2(float *out, const float *in, const float *w, int n, float eps);

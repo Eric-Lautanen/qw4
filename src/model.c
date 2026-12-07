@@ -1459,6 +1459,8 @@ static void ngram_add(qw4_state *s)
         case QT_F16: rb = (size_t)m->ngram.cols * 2u; break;
         case QT_Q8:  rb = (size_t)(m->ngram.cols / 32) * QT_Q8_BYTES; break;
         case QT_Q4:  rb = (size_t)(m->ngram.cols / 32) * QT_Q4_BYTES; break;
+        case QT_Q8H: rb = (size_t)(m->ngram.cols / 32) * QT_Q8H_BYTES; break;
+        case QT_Q4H: rb = (size_t)(m->ngram.cols / 32) * QT_Q4H_BYTES; break;
         default:     break;
         }
         if (rb && base < (uint64_t)m->ngram.rows) {
@@ -1572,6 +1574,8 @@ static size_t mat_bytes_(const qw4_mat *m)
     case QT_F16: return (size_t)m->rows * (size_t)m->cols * 2u;
     case QT_Q8:  return (size_t)m->rows * (size_t)(m->cols / QT_Q8_BLOCK) * QT_Q8_BYTES;
     case QT_Q4:  return (size_t)m->rows * (size_t)(m->cols / QT_Q4_BLOCK) * QT_Q4_BYTES;
+    case QT_Q8H: return (size_t)m->rows * (size_t)(m->cols / QT_Q8_BLOCK) * QT_Q8H_BYTES;
+    case QT_Q4H: return (size_t)m->rows * (size_t)(m->cols / QT_Q4_BLOCK) * QT_Q4H_BYTES;
     default:     return 0;
     }
 }

@@ -151,6 +151,26 @@ static void meta_get_u64_list(const char *meta, size_t len, const char *key,
 /* ------------------------------------------------------------------ */
 /* dequantisation                                                      */
 /* ------------------------------------------------------------------ */
+static float half_to_f32_c(uint16_t h)
+{
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    int32_t e2 = (h >> 10) & 0x1F;
+    uint32_t mant = h & 0x3FFu, bits;
+    float f;
+    if (e2 == 0) {
+        if (mant == 0) bits = sign;
+        else {
+            e2 = 1;
+            while (!(mant & 0x400u)) { mant <<= 1; e2--; }
+            mant &= 0x3FFu;
+            bits = sign | ((uint32_t)(e2 + 112) << 23) | (mant << 13);
+        }
+    } else if (e2 == 31) bits = sign | 0x7F800000u | (mant << 13);
+    else bits = sign | ((uint32_t)(e2 + 112) << 23) | (mant << 13);
+    memcpy(&f, &bits, 4);
+    return f;
+}
+
 void qw4_dequant_row(float *dst, const qw4_mat *m, int row)
 {
     int j;
@@ -182,6 +202,36 @@ void qw4_dequant_row(float *dst, const qw4_mat *m, int row)
             for (j = 0; j < 16; j++) {
                 dst[b * QT_Q4_BLOCK + j] = d * (float)((int)(q[4 + j] & 0x0F) - 8);
                 dst[b * QT_Q4_BLOCK + j + 16] = d * (float)((int)(q[4 + j] >> 4) - 8);
+            }
+        }
+        break;
+    }
+    case QT_Q8H: {
+        const uint8_t *src = m->p + (size_t)row * (size_t)(m->cols / QT_Q8_BLOCK) * QT_Q8H_BYTES;
+        int nb = m->cols / QT_Q8_BLOCK, b;
+        for (b = 0; b < nb; b++) {
+            uint16_t sh;
+            float d;
+            memcpy(&sh, src + (size_t)b * QT_Q8H_BYTES, 2);
+            d = half_to_f32_c(sh);
+            for (j = 0; j < QT_Q8_BLOCK; j++)
+                dst[b * QT_Q8_BLOCK + j] =
+                    d * (float)((const int8_t *)(src + (size_t)b * QT_Q8H_BYTES + 2))[j];
+        }
+        break;
+    }
+    case QT_Q4H: {
+        const uint8_t *src = m->p + (size_t)row * (size_t)(m->cols / QT_Q4_BLOCK) * QT_Q4H_BYTES;
+        int nb = m->cols / QT_Q4_BLOCK, b;
+        for (b = 0; b < nb; b++) {
+            const uint8_t *q = src + (size_t)b * QT_Q4H_BYTES;
+            uint16_t sh;
+            float d;
+            memcpy(&sh, q, 2);
+            d = half_to_f32_c(sh);
+            for (j = 0; j < 16; j++) {
+                dst[b * QT_Q4_BLOCK + j] = d * (float)((int)(q[2 + j] & 0x0F) - 8);
+                dst[b * QT_Q4_BLOCK + j + 16] = d * (float)((int)(q[2 + j] >> 4) - 8);
             }
         }
         break;
@@ -226,6 +276,10 @@ float qw4_row_dot(const float *x, const qw4_mat *m, int row)
         return g_kern.dot_q8(x, m->p + (size_t)row * (size_t)(m->cols / 32) * QT_Q8_BYTES, m->cols);
     case QT_Q4:
         return g_kern.dot_q4(x, m->p + (size_t)row * (size_t)(m->cols / 32) * QT_Q4_BYTES, m->cols);
+    case QT_Q8H:
+        return g_kern.dot_q8h(x, m->p + (size_t)row * (size_t)(m->cols / 32) * QT_Q8H_BYTES, m->cols);
+    case QT_Q4H:
+        return g_kern.dot_q4h(x, m->p + (size_t)row * (size_t)(m->cols / 32) * QT_Q4H_BYTES, m->cols);
     case QT_F16: {
         float acc = 0.0f;
         const uint16_t *src = (const uint16_t *)m->p + (size_t)row * m->cols;
@@ -409,6 +463,8 @@ size_t qw4_row_bytes(const qw4_mat *m)
     switch (m->dtype) {
     case QT_Q8:  return (size_t)(m->cols / QT_Q8_BLOCK) * QT_Q8_BYTES;
     case QT_Q4:  return (size_t)(m->cols / QT_Q4_BLOCK) * QT_Q4_BYTES;
+    case QT_Q8H: return (size_t)(m->cols / QT_Q8_BLOCK) * QT_Q8H_BYTES;
+    case QT_Q4H: return (size_t)(m->cols / QT_Q4_BLOCK) * QT_Q4H_BYTES;
     case QT_F32: return (size_t)m->cols * 4;
     case QT_F16: return (size_t)m->cols * 2;
     default: return 0;
@@ -574,7 +630,7 @@ int qw4_model_load(const char *path, qw4_model *m, char *err, size_t errlen)
 
     h = (const qw4_disk_hdr *)m->map;
     if (memcmp(h->magic, "QW4C", 4) != 0) { set_err(err, errlen, "bad magic (expected QW4C)"); goto fail; }
-    if (h->version != QW4_VERSION) { set_err(err, errlen, "unsupported container version"); goto fail; }
+    if (h->version != QW4_VERSION && h->version != QW4_VERSION_F16) { set_err(err, errlen, "unsupported container version"); goto fail; }
     if (h->hdr_bytes != sizeof(qw4_tensor_hdr)) { set_err(err, errlen, "tensor header size mismatch"); goto fail; }
     if (h->tensor_hdr_off + (uint64_t)h->n_tensors * h->hdr_bytes > m->map_size) {
         set_err(err, errlen, "tensor directory out of range"); goto fail;
@@ -598,10 +654,12 @@ int qw4_model_load(const char *path, qw4_model *m, char *err, size_t errlen)
          * would drop a remainder and return a wrong dot instead of failing.
          * Refuse it here, and name the tensor: a 1000-tensor file otherwise
          * gives no clue which one is broken. */
-        if ((t->dtype == QT_Q8 || t->dtype == QT_Q4) && (t->shape[0] % 32) != 0) {
+        if ((t->dtype == QT_Q8 || t->dtype == QT_Q4 || t->dtype == QT_Q8H || t->dtype == QT_Q4H) && (t->shape[0] % 32) != 0) {
             if (err && errlen)
                 snprintf(err, errlen, "tensor '%.*s': %s width %llu is not a multiple of 32",
-                         QW4_NAME_MAX - 1, t->name, t->dtype == QT_Q8 ? "q8" : "q4",
+                         QW4_NAME_MAX - 1, t->name,
+                         t->dtype == QT_Q8 ? "q8" : t->dtype == QT_Q8H ? "q8h" :
+                         t->dtype == QT_Q4H ? "q4h" : "q4",
                          (unsigned long long)t->shape[0]);
             goto fail;
         }

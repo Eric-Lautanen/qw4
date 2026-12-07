@@ -121,7 +121,7 @@ static int check_tier(const char *isa)
     static const int lens_odd[] = { 1, 2, 3, 5, 6, 7, 17, 33, 100, 1024 };
     const int nmax = 1024;
     float *a, *b, *w, *ref, *out;
-    uint8_t *q8, *q4;
+    uint8_t *q8, *q4, *q8h, *q4h;
     int li, fails = 0, i;
 
     /* +3 floats of pad so the misaligned pass below can offset every
@@ -133,9 +133,11 @@ static int check_tier(const char *isa)
     out = (float *)malloc((size_t)(nmax + 3) * sizeof(float));
     q8  = (uint8_t *)malloc((size_t)(nmax / 32) * QT_Q8_BYTES);
     q4  = (uint8_t *)malloc((size_t)(nmax / 32) * QT_Q4_BYTES);
-    if (!a || !b || !w || !ref || !out || !q8 || !q4) {
+    q8h = (uint8_t *)malloc((size_t)(nmax / 32) * QT_Q8H_BYTES);
+    q4h = (uint8_t *)malloc((size_t)(nmax / 32) * QT_Q4H_BYTES);
+    if (!a || !b || !w || !ref || !out || !q8 || !q4 || !q8h || !q4h) {
         printf("  FAIL %-9s out of memory\n", isa);
-        free(a); free(b); free(w); free(ref); free(out); free(q8); free(q4);
+        free(a); free(b); free(w); free(ref); free(out); free(q8); free(q4); free(q8h); free(q4h);
         return 1;
     }
     for (i = 0; i < nmax; i++) {
@@ -144,8 +146,16 @@ static int check_tier(const char *isa)
         w[i] = 0.5f + 0.5f * rnd();
     }
     for (i = 0; i < nmax / 32; i++) {
+        uint16_t sh = 0x3400; /* fp16 0.25, exact */
+        int j;
         make_q8(q8 + (size_t)i * QT_Q8_BYTES, b + (size_t)i * 32);
         make_q4(q4 + (size_t)i * QT_Q4_BYTES, b + (size_t)i * 32);
+        memcpy(q8h + (size_t)i * QT_Q8H_BYTES, &sh, 2);
+        memcpy(q4h + (size_t)i * QT_Q4H_BYTES, &sh, 2);
+        for (j = 0; j < 32; j++)
+            ((int8_t *)(q8h + (size_t)i * QT_Q8H_BYTES + 2))[j] = (int8_t)(int)(rnd() * 64.0f);
+        for (j = 0; j < 16; j++)
+            q4h[(size_t)i * QT_Q4H_BYTES + 2 + j] = (uint8_t)(uint32_t)(rnd() * 128.0f + 128.0f);
     }
 
     for (li = 0; li < (int)(sizeof(lens) / sizeof(lens[0])); li++) {
@@ -156,6 +166,10 @@ static int check_tier(const char *isa)
                          qw4_dot_q8_scalar(a, q8, n));
         fails += cmp_rel(isa, "dot_q4", g_kern.dot_q4(a, q4, n),
                          qw4_dot_q4_scalar(a, q4, n));
+        fails += cmp_rel(isa, "dot_q8h", g_kern.dot_q8h(a, q8h, n),
+                         qw4_dot_q8h_scalar(a, q8h, n));
+        fails += cmp_rel(isa, "dot_q4h", g_kern.dot_q4h(a, q4h, n),
+                         qw4_dot_q4h_scalar(a, q4h, n));
     }
     for (li = 0; li < (int)(sizeof(lens_odd) / sizeof(lens_odd[0])); li++) {
         int n = lens_odd[li];
@@ -221,6 +235,12 @@ static int check_tier(const char *isa)
             snprintf(opn, sizeof(opn), "dot_q4u%d", off);
             fails += cmp_rel(isa, opn, g_kern.dot_q4(ao, q4, mn),
                              qw4_dot_q4_scalar(ao, q4, mn));
+            snprintf(opn, sizeof(opn), "dot_q8hu%d", off);
+            fails += cmp_rel(isa, opn, g_kern.dot_q8h(ao, q8h, mn),
+                             qw4_dot_q8h_scalar(ao, q8h, mn));
+            snprintf(opn, sizeof(opn), "dot_q4hu%d", off);
+            fails += cmp_rel(isa, opn, g_kern.dot_q4h(ao, q4h, mn),
+                             qw4_dot_q4h_scalar(ao, q4h, mn));
 
             qw4_rmsnorm_scalar(ro, ao, wo, en, 1e-6f);
             g_kern.rmsnorm(oo, ao, wo, en, 1e-6f);
@@ -261,7 +281,7 @@ static int check_tier(const char *isa)
         }
     }
 
-    free(a); free(b); free(w); free(ref); free(out); free(q8); free(q4);
+    free(a); free(b); free(w); free(ref); free(out); free(q8); free(q4); free(q8h); free(q4h);
     return fails;
 }
 
@@ -275,6 +295,26 @@ int qw4_selftest_tiers(void)
     int i, fails = 0, ran = 0;
 
     printf("tier selftest (each tier vs scalar reference)\n");
+    {   /* f16-scale blocks against hand-computed values, independent of
+         * the tier loop (stage 1 dispatch is the scalar twin on every
+         * tier, so the loop above would only compare it to itself).
+         * Scale 0.5 (fp16 0x3800) is exact; sums are exact in fp32. */
+        uint8_t blk8[QT_Q8H_BYTES], blk4[QT_Q4H_BYTES];
+        float a1[32], want8 = 0.0f;
+        uint16_t sh = 0x3800;
+        int j;
+        memcpy(blk8, &sh, 2);
+        memcpy(blk4, &sh, 2);
+        for (j = 0; j < 32; j++) {
+            ((int8_t *)(blk8 + 2))[j] = (int8_t)(j - 16);
+            a1[j] = 1.0f;
+            want8 += 0.5f * (float)(j - 16);
+        }
+        for (j = 0; j < 16; j++)
+            blk4[2 + j] = (uint8_t)(((j - 8) + 8) | (8 << 4)); /* lo=j-8, hi=0 */
+        fails += cmp_rel("scalar", "dot_q8hX", qw4_dot_q8h_scalar(a1, blk8, 32), want8);
+        fails += cmp_rel("scalar", "dot_q4hX", qw4_dot_q4h_scalar(a1, blk4, 32), -4.0f);
+    }
     for (i = 0; i < (int)(sizeof(tiers) / sizeof(tiers[0])); i++) {
         int f;
         if (qw4_kernels_select(tiers[i]) != 0) {

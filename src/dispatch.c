@@ -334,6 +334,11 @@ void qw4_kernels_init(void)
     g_kern.dot_f32   = qw4_dot_f32_scalar;
     g_kern.dot_q8    = qw4_dot_q8_scalar;
     g_kern.dot_q4    = qw4_dot_q4_scalar;
+    /* f16-scale blocks run the scalar twins on every tier for now; the
+     * asm variants (vcvtph2ps per block) are stage 2, gated on the
+     * quality measurement, and will be assigned in select_tier. */
+    g_kern.dot_q8h   = qw4_dot_q8h_scalar;
+    g_kern.dot_q4h   = qw4_dot_q4h_scalar;
     g_kern.rmsnorm   = qw4_rmsnorm_scalar;
     g_kern.vec_add   = qw4_vec_add_scalar;
     g_kern.vec_scale = qw4_vec_scale_scalar;

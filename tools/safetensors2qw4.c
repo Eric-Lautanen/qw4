@@ -79,6 +79,14 @@ static uint64_t  g_shard_data_off[MAX_SHARD];   /* 8 + header length */
 static char      g_dir[512];
 static int       g_bad;
 static uint64_t  conv_rate_bps;   /* --max-mbps for the conversion read pacing */
+static int       conv_f16scales;  /* --f16-scales: QT_Q8/QT_Q4 -> QT_Q8H/QT_Q4H, container v2 */
+
+/* effective output dtype under the recipe + --f16-scales */
+static int eff_dtype(int d)
+{
+    if (!conv_f16scales) return d;
+    return d == QT_Q8 ? QT_Q8H : d == QT_Q4 ? QT_Q4H : d;
+}
 
 static uint64_t st_elems(const st_tensor *t)
 {
@@ -687,7 +695,7 @@ static int add_out(const char *name, int group, const recipe_t *rec, uint32_t co
     o = &g_o[g_no];
     memset(o, 0, sizeof(*o));
     snprintf(o->name, sizeof(o->name), "%s", name);
-    o->dtype = rec->dtype[group];
+    o->dtype = eff_dtype(rec->dtype[group]);
     o->cols = cols;
     o->group = group;
     return g_no++;
@@ -1313,7 +1321,7 @@ static int build_meta(const hf_cfg *cfg, char *buf, size_t cap, size_t *out_len)
 
     mf = meta_app(buf, cap, &used,
              "arch = qwen4exp\n"
-             "quant_version = 1\n"
+             "quant_version = %d\n"
              "n_layer = %" PRId64 "\n"
              "n_embd = %" PRId64 "\n"
              "vocab = %" PRId64 "\n"
@@ -1345,6 +1353,7 @@ static int build_meta(const hf_cfg *cfg, char *buf, size_t cap, size_t *out_len)
              "ctx_max = %" PRId64 "\n"
              "eos = %" PRId64 "\n"
              "bos = %" PRId64 "\n",
+             (int)(conv_f16scales ? QW4_VERSION_F16 : QW4_VERSION),
              cfg->n_layer, cfg->n_embd, cfg->vocab,
              cfg->gdn_qk, cfg->gdn_v, cfg->gdn_head_dim, cfg->gdn_conv,
              cfg->q_heads, cfg->kv_heads, cfg->head_dim, cfg->rope_dim,
@@ -1587,6 +1596,26 @@ static int copy_stream(qw4out *w, FILE *in, uint64_t expect)
     return done == expect ? 0 : -1;
 }
 
+static float half_to_f32_local(uint16_t h)
+{
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    int32_t e2 = (h >> 10) & 0x1F;
+    uint32_t mant = h & 0x3FFu, bits;
+    float f;
+    if (e2 == 0) {
+        if (mant == 0) bits = sign;
+        else {
+            e2 = 1;
+            while (!(mant & 0x400u)) { mant <<= 1; e2--; }
+            mant &= 0x3FFu;
+            bits = sign | ((uint32_t)(e2 + 112) << 23) | (mant << 13);
+        }
+    } else if (e2 == 31) bits = sign | 0x7F800000u | (mant << 13);
+    else bits = sign | ((uint32_t)(e2 + 112) << 23) | (mant << 13);
+    memcpy(&f, &bits, 4);
+    return f;
+}
+
 /* inverse of qw4out_requant_row, for the per-tensor error report */
 static void dequant_row_local(float *dst, const uint8_t *src, int cols, int dtype)
 {
@@ -1599,6 +1628,29 @@ static void dequant_row_local(float *dst, const uint8_t *src, int cols, int dtyp
             memcpy(&d, blk, 4);
             for (j = 0; j < 32; j++)
                 dst[b * 32 + j] = d * (float)((const int8_t *)(blk + 4))[j];
+        }
+    } else if (dtype == QT_Q8H) {
+        for (b = 0; b < cols / 32; b++) {
+            const uint8_t *blk = src + (size_t)b * QT_Q8H_BYTES;
+            uint16_t sh;
+            float d;
+            memcpy(&sh, blk, 2);
+            d = half_to_f32_local(sh);
+            for (j = 0; j < 32; j++)
+                dst[b * 32 + j] = d * (float)((const int8_t *)(blk + 2))[j];
+        }
+    } else if (dtype == QT_Q4H) {
+        for (b = 0; b < cols / 32; b++) {
+            const uint8_t *blk = src + (size_t)b * QT_Q4H_BYTES;
+            uint16_t sh;
+            float d;
+            memcpy(&sh, blk, 2);
+            d = half_to_f32_local(sh);
+            for (j = 0; j < 16; j++) {
+                uint8_t byte = blk[2 + j];
+                dst[b * 32 + j] = d * (float)((int)(byte & 15) - 8);
+                dst[b * 32 + 16 + j] = d * (float)((int)(byte >> 4) - 8);
+            }
         }
     } else {
         for (b = 0; b < cols / 32; b++) {
@@ -1641,7 +1693,8 @@ static int convert_plan(otensor2 *plan, int nplan, row_reader rd, void *rctx,
         qt[i].rows = plan[i].rows;
         if (plan[i].cols > maxcols) maxcols = plan[i].cols;
     }
-    w = qw4out_open(outpath, meta, meta_len, qt, nplan, vbytes, mbytes);
+    w = qw4out_open_ex(outpath, meta, meta_len, qt, nplan, vbytes, mbytes,
+                       conv_f16scales ? QW4_VERSION_F16 : QW4_VERSION);
     free(qt);
     if (!w) { printf("cannot create %s\n", outpath); return -1; }
 
@@ -2024,6 +2077,7 @@ static int synthetic_test(void)
 static const char *dtype_name(int d)
 {
     return d == QT_F32 ? "f32" : d == QT_Q8 ? "q8" : d == QT_Q4 ? "q4" :
+           d == QT_Q8H ? "q8h" : d == QT_Q4H ? "q4h" :
            d == QT_F16 ? "f16" : d == QT_RAW ? "raw" : "?";
 }
 
@@ -2032,10 +2086,12 @@ static void print_recipe(const recipe_t *rec)
     int g;
     printf("recipe (default table; flags override single rows):\n");
     for (g = 0; g < GRP_N; g++) {
-        double bpv = rec->dtype[g] == QT_F32 ? 4.0 :
-                     rec->dtype[g] == QT_Q8 ? 36.0 / 32.0 : 20.0 / 32.0;
+        int ed = eff_dtype(rec->dtype[g]);
+        double bpv = ed == QT_F32 ? 4.0 :
+                     ed == QT_Q8 ? 36.0 / 32.0 : ed == QT_Q8H ? 34.0 / 32.0 :
+                     ed == QT_Q4H ? 18.0 / 32.0 : 20.0 / 32.0;
         printf("  %-14s %-4s %.4f B/value\n", group_name(g),
-               dtype_name(rec->dtype[g]), bpv);
+               dtype_name(ed), bpv);
     }
 }
 
@@ -2066,7 +2122,7 @@ static int verify_container(const char *path)
 
     if (!f) { printf("VERIFY FAIL: cannot open %s\n", path); return 1; }
     if (fread(&dh, 1, sizeof(dh), f) != sizeof(dh)) { printf("VERIFY FAIL: short header\n"); fclose(f); return 1; }
-    if (memcmp(dh.magic, "QW4C", 4) || dh.version != QW4_VERSION || dh.hdr_bytes != 128) {
+    if (memcmp(dh.magic, "QW4C", 4) || (dh.version != QW4_VERSION && dh.version != QW4_VERSION_F16) || dh.hdr_bytes != 128) {
         printf("VERIFY FAIL: bad magic/version/hdr_bytes\n"); fclose(f); return 1;
     }
     if (dh.n_tensors != (uint32_t)(g_no + 2)) {
@@ -2212,6 +2268,7 @@ static void usage(void)
            "  qw4-safetensors2qw4 <srcdir> <out.qw4> --vocab-blob F --merges-blob F [flags]\n"
            "flags: --hc-q8|--hc-q4|--hc-f32 --ple-q4|--ple-q8 --down-q4|--down-q8\n"
            "       --head-q4|--head-q8 --gdn-q4|--gdn-q8 --exp-q8 --shared-down-q4\n"
+           "       --f16-scales  emit container v2 with fp16 block scales (4.5/8.5 bpw)\n"
            "       --max-mbps N  cap source read rate at N MB/s (AGENTS R8: 250 while\n"
            "                     converting on a machine in use; 0/unset = unlimited)\n"
            "(defaults are the slim-hcq8 recipe table; --plan prints it)\n");
@@ -2238,6 +2295,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--synthetic-test")) mode = MODE_SYNTH;
         else if (!strcmp(a, "--vocab-blob") && i + 1 < argc) vocabf = argv[++i];
         else if (!strcmp(a, "--merges-blob") && i + 1 < argc) mergesf = argv[++i];
+        else if (!strcmp(a, "--f16-scales")) conv_f16scales = 1;
         else if (!strcmp(a, "--max-mbps") && i + 1 < argc) {
             double mb = atof(argv[++i]);
             if (mb <= 0) { printf("--max-mbps needs a positive number\n"); return 2; }
