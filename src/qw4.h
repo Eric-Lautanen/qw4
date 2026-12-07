@@ -308,6 +308,8 @@ void  qw4_vec_axpy_scalar(float *dst, float s, const float *src, int n);
 float qw4_dot_f32_avx2(const float *a, const float *b, int n);
 float qw4_dot_q8_avx2(const float *a, const void *blk, int n);
 float qw4_dot_q4_avx2(const float *a, const void *blk, int n);
+float qw4_dot_q8h_avx2(const float *a, const void *blk, int n);
+float qw4_dot_q4h_avx2(const float *a, const void *blk, int n);
 void  qw4_vec_add_avx2(float *dst, const float *src, int n);
 void  qw4_vec_scale_avx2(float *x, float s, int n);
 void  qw4_vec_sigmoid_avx2(float *x, int n);
@@ -317,6 +319,8 @@ void  qw4_vec_axpy_avx2(float *dst, float s, const float *src, int n);
 float qw4_dot_f32_avx512(const float *a, const float *b, int n);
 float qw4_dot_q8_avx512(const float *a, const void *blk, int n);
 float qw4_dot_q4_avx512(const float *a, const void *blk, int n);
+float qw4_dot_q8h_avx512(const float *a, const void *blk, int n);
+float qw4_dot_q4h_avx512(const float *a, const void *blk, int n);
 
 /* Fallback rungs of the x86 ladder. The SSE2 set is the x86-64 baseline, so
  * it is what a pre-2013 machine or a VM without AVX2 gets instead of scalar
@@ -335,6 +339,8 @@ void  qw4_vec_axpy_sse2(float *dst, float s, const float *src, int n);
 float qw4_dot_f32_avx2_nofma(const float *a, const float *b, int n);
 float qw4_dot_q8_avx2_nofma(const float *a, const void *blk, int n);
 float qw4_dot_q4_avx2_nofma(const float *a, const void *blk, int n);
+float qw4_dot_q8h_avx2_nofma(const float *a, const void *blk, int n);
+float qw4_dot_q4h_avx2_nofma(const float *a, const void *blk, int n);
 void  qw4_rmsnorm_avx2_nofma(float *out, const float *in, const float *w, int n, float eps);
 
 float qw4_dot_f32_neon(const float *a, const float *b, int n);

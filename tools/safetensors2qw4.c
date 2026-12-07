@@ -79,13 +79,14 @@ static uint64_t  g_shard_data_off[MAX_SHARD];   /* 8 + header length */
 static char      g_dir[512];
 static int       g_bad;
 static uint64_t  conv_rate_bps;   /* --max-mbps for the conversion read pacing */
-static int       conv_f16scales;  /* --f16-scales: QT_Q8/QT_Q4 -> QT_Q8H/QT_Q4H, container v2 */
+static int       conv_f16mode;    /* --f16-scales: Q4->Q4H only (1); --f16-all: also Q8->Q8H (2) */
 
-/* effective output dtype under the recipe + --f16-scales */
+/* effective output dtype under the recipe + f16 flags */
 static int eff_dtype(int d)
 {
-    if (!conv_f16scales) return d;
-    return d == QT_Q8 ? QT_Q8H : d == QT_Q4 ? QT_Q4H : d;
+    if (conv_f16mode >= 2) return d == QT_Q8 ? QT_Q8H : d == QT_Q4 ? QT_Q4H : d;
+    if (conv_f16mode == 1) return d == QT_Q4 ? QT_Q4H : d;
+    return d;
 }
 
 static uint64_t st_elems(const st_tensor *t)
@@ -1353,7 +1354,7 @@ static int build_meta(const hf_cfg *cfg, char *buf, size_t cap, size_t *out_len)
              "ctx_max = %" PRId64 "\n"
              "eos = %" PRId64 "\n"
              "bos = %" PRId64 "\n",
-             (int)(conv_f16scales ? QW4_VERSION_F16 : QW4_VERSION),
+             (int)(conv_f16mode ? QW4_VERSION_F16 : QW4_VERSION),
              cfg->n_layer, cfg->n_embd, cfg->vocab,
              cfg->gdn_qk, cfg->gdn_v, cfg->gdn_head_dim, cfg->gdn_conv,
              cfg->q_heads, cfg->kv_heads, cfg->head_dim, cfg->rope_dim,
@@ -1662,7 +1663,7 @@ static int convert_plan(otensor2 *plan, int nplan, row_reader rd, void *rctx,
         if (plan[i].cols > maxcols) maxcols = plan[i].cols;
     }
     w = qw4out_open_ex(outpath, meta, meta_len, qt, nplan, vbytes, mbytes,
-                       conv_f16scales ? QW4_VERSION_F16 : QW4_VERSION);
+                       conv_f16mode ? QW4_VERSION_F16 : QW4_VERSION);
     free(qt);
     if (!w) { printf("cannot create %s\n", outpath); return -1; }
     qw4out_scale_stats_reset();
@@ -2243,7 +2244,8 @@ static void usage(void)
            "  qw4-safetensors2qw4 <srcdir> <out.qw4> --vocab-blob F --merges-blob F [flags]\n"
            "flags: --hc-q8|--hc-q4|--hc-f32 --ple-q4|--ple-q8 --down-q4|--down-q8\n"
            "       --head-q4|--head-q8 --gdn-q4|--gdn-q8 --exp-q8 --shared-down-q4\n"
-           "       --f16-scales  emit container v2 with fp16 block scales (4.5/8.5 bpw)\n"
+           "       --f16-scales  emit container v2 with fp16 scales on q4 tensors only\n"
+           "       --f16-all     fp16 scales on q4 and q8 tensors (v2)\n"
            "       --max-mbps N  cap source read rate at N MB/s (AGENTS R8: 250 while\n"
            "                     converting on a machine in use; 0/unset = unlimited)\n"
            "(defaults are the slim-hcq8 recipe table; --plan prints it)\n");
@@ -2270,7 +2272,8 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--synthetic-test")) mode = MODE_SYNTH;
         else if (!strcmp(a, "--vocab-blob") && i + 1 < argc) vocabf = argv[++i];
         else if (!strcmp(a, "--merges-blob") && i + 1 < argc) mergesf = argv[++i];
-        else if (!strcmp(a, "--f16-scales")) conv_f16scales = 1;
+        else if (!strcmp(a, "--f16-scales")) conv_f16mode = 1;
+        else if (!strcmp(a, "--f16-all")) conv_f16mode = 2;
         else if (!strcmp(a, "--max-mbps") && i + 1 < argc) {
             double mb = atof(argv[++i]);
             if (mb <= 0) { printf("--max-mbps needs a positive number\n"); return 2; }

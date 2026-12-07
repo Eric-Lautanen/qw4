@@ -49,7 +49,7 @@ qw4_kernels g_kern;
 enum { T_SCALAR = 0, T_SSE2, T_AVX2, T_AVX2FMA, T_AVX512 };
 
 /* Probed once, at init. */
-static int cap_sse2, cap_avx2, cap_fma, cap_avx512f;
+static int cap_sse2, cap_avx2, cap_fma, cap_avx512f, cap_f16c;
 
 #ifdef QW4_X86_HOST
 /* XCR0 bits: 1 SSE, 2 AVX (YMM), 5 opmask, 6 ZMM_Hi256, 7 Hi16_ZMM. */
@@ -77,6 +77,7 @@ static void probe_x86(void)
     __cpuid_count(1, 0, a, b, c, d);
     l1_sse2  = (d & (1u << 26)) ? 1 : 0;   /* SSE2 */
     l1_fma   = (c & (1u << 12)) ? 1 : 0;   /* FMA3 */
+    cap_f16c = (c & (1u << 29)) ? 1 : 0;   /* F16C (leaf 1 ECX), gated on AVX below */
     osxsave  = (c & (1u << 27)) ? 1 : 0;   /* OSXSAVE: XGETBV is legal */
     l1_avx   = (c & (1u << 28)) ? 1 : 0;   /* AVX */
     cap_sse2 = l1_sse2;
@@ -94,7 +95,7 @@ static void probe_x86(void)
         cap_avx512f = (b & (1u << 16)) ? 1 : 0;   /* AVX512F */
     }
 
-    if (!l1_avx) { cap_avx2 = 0; cap_avx512f = 0; }
+    if (!l1_avx) { cap_avx2 = 0; cap_avx512f = 0; cap_f16c = 0; }
     if (!ymm)    { cap_avx2 = 0; cap_avx512f = 0; }              /* no YMM state */
     /* The 512-bit kernels use vfmadd231ps, so they need FMA too. */
     if (!cap_fma) cap_avx512f = 0;
@@ -143,6 +144,8 @@ static void select_tier(int tier)
         g_kern.dot_f32 = qw4_dot_f32_avx512;
         g_kern.dot_q8  = qw4_dot_q8_avx512;
         g_kern.dot_q4  = qw4_dot_q4_avx512;
+        g_kern.dot_q8h = cap_f16c ? qw4_dot_q8h_avx512 : qw4_dot_q8h_scalar;
+        g_kern.dot_q4h = cap_f16c ? qw4_dot_q4h_avx512 : qw4_dot_q4h_scalar;
         /* No 512-bit twin for the elementwise kernels; the 256-bit ones are
          * already the wide path and the AVX-to-AVX transition is free. */
         g_kern.rmsnorm   = qw4_rmsnorm_avx2;
@@ -157,6 +160,8 @@ static void select_tier(int tier)
         g_kern.dot_f32   = qw4_dot_f32_avx2;
         g_kern.dot_q8    = qw4_dot_q8_avx2;
         g_kern.dot_q4    = qw4_dot_q4_avx2;
+        g_kern.dot_q8h   = cap_f16c ? qw4_dot_q8h_avx2 : qw4_dot_q8h_scalar;
+        g_kern.dot_q4h   = cap_f16c ? qw4_dot_q4h_avx2 : qw4_dot_q4h_scalar;
         g_kern.rmsnorm   = qw4_rmsnorm_avx2;
         g_kern.vec_add   = qw4_vec_add_avx2;
         g_kern.vec_scale = qw4_vec_scale_avx2;
@@ -171,6 +176,8 @@ static void select_tier(int tier)
         g_kern.dot_f32   = qw4_dot_f32_avx2_nofma;
         g_kern.dot_q8    = qw4_dot_q8_avx2_nofma;
         g_kern.dot_q4    = qw4_dot_q4_avx2_nofma;
+        g_kern.dot_q8h   = cap_f16c ? qw4_dot_q8h_avx2_nofma : qw4_dot_q8h_scalar;
+        g_kern.dot_q4h   = cap_f16c ? qw4_dot_q4h_avx2_nofma : qw4_dot_q4h_scalar;
         g_kern.rmsnorm   = qw4_rmsnorm_avx2_nofma;
         /* These two never used a fused multiply-add, so the FMA build of
          * them is the same code. */
@@ -182,6 +189,9 @@ static void select_tier(int tier)
         g_kern.dot_f32   = qw4_dot_f32_sse2;
         g_kern.dot_q8    = qw4_dot_q8_sse2;
         g_kern.dot_q4    = qw4_dot_q4_sse2;
+        /* No SSE2 f16-scale asm: scalar twins (R3 degrade). */
+        g_kern.dot_q8h   = qw4_dot_q8h_scalar;
+        g_kern.dot_q4h   = qw4_dot_q4h_scalar;
         g_kern.rmsnorm   = qw4_rmsnorm_sse2;
         g_kern.vec_add   = qw4_vec_add_sse2;
         g_kern.vec_scale = qw4_vec_scale_sse2;
@@ -195,6 +205,8 @@ static void select_tier(int tier)
         g_kern.dot_f32   = qw4_dot_f32_scalar;
         g_kern.dot_q8    = qw4_dot_q8_scalar;
         g_kern.dot_q4    = qw4_dot_q4_scalar;
+        g_kern.dot_q8h   = qw4_dot_q8h_scalar;
+        g_kern.dot_q4h   = qw4_dot_q4h_scalar;
         g_kern.rmsnorm   = qw4_rmsnorm_scalar;
         g_kern.vec_add   = qw4_vec_add_scalar;
         g_kern.vec_scale = qw4_vec_scale_scalar;
@@ -334,9 +346,8 @@ void qw4_kernels_init(void)
     g_kern.dot_f32   = qw4_dot_f32_scalar;
     g_kern.dot_q8    = qw4_dot_q8_scalar;
     g_kern.dot_q4    = qw4_dot_q4_scalar;
-    /* f16-scale blocks run the scalar twins on every tier for now; the
-     * asm variants (vcvtph2ps per block) are stage 2, gated on the
-     * quality measurement, and will be assigned in select_tier. */
+    /* f16-scale defaults are the scalar twins; select_tier replaces them
+     * with the asm variants on F16C tiers (stage 2). */
     g_kern.dot_q8h   = qw4_dot_q8h_scalar;
     g_kern.dot_q4h   = qw4_dot_q4h_scalar;
     g_kern.rmsnorm   = qw4_rmsnorm_scalar;

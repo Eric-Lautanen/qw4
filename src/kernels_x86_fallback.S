@@ -811,6 +811,142 @@ FUNC(qw4_dot_q4_avx2_nofma, .-qw4_dot_q4_avx2_nofma)
     EXIT_CALLEE
 
 /* ------------------------------------------------------------------ */
+/* float qw4_dot_q8h_avx2_nofma(const float *x, const void *blk, int n) */
+/* block = { f16 d; int8 qs[32]; }  (34 bytes)                         */
+/* Mirrors qw4_dot_q8_avx2_nofma except scale conversion and stride.   */
+/* F16C required (dispatch gates). PRECONDITION: n % 32 == 0.           */
+/* ------------------------------------------------------------------ */
+FUNC(qw4_dot_q8h_avx2_nofma, .-qw4_dot_q8h_avx2_nofma)
+    ENTER_CALLEE
+#ifdef _WIN32
+    mov     rdi, rcx
+    mov     r10, r8
+    mov     rsi, rdx
+    mov     edx, r10d
+#endif
+    vxorps  ymm0, ymm0, ymm0
+    shr     edx, 5
+    jz      .Lq8h3_done
+    xor     eax, eax
+    mov     r11d, edx
+.Lq8h3_loop:
+    imul    r10, rax, 34
+    mov     r9, rax
+    shl     r9, 7                   /* x byte offset = block * 128 */
+    movzx  r8d, word ptr [rsi + r10]
+    vmovd   xmm5, r8d
+    vcvtph2ps xmm5, xmm5
+    vbroadcastss ymm5, xmm5         /* d */
+    vpmovsxbd ymm1, qword ptr [rsi + r10 + 2]
+    vpmovsxbd ymm2, qword ptr [rsi + r10 + 10]
+    vpmovsxbd ymm3, qword ptr [rsi + r10 + 18]
+    vpmovsxbd ymm4, qword ptr [rsi + r10 + 26]
+    vcvtdq2ps ymm1, ymm1
+    vcvtdq2ps ymm2, ymm2
+    vcvtdq2ps ymm3, ymm3
+    vcvtdq2ps ymm4, ymm4
+    vmulps  ymm1, ymm1, [rdi + r9]
+    vmulps  ymm2, ymm2, [rdi + r9 + 32]
+    vmulps  ymm3, ymm3, [rdi + r9 + 64]
+    vmulps  ymm4, ymm4, [rdi + r9 + 96]
+    vaddps  ymm1, ymm1, ymm2
+    vaddps  ymm3, ymm3, ymm4
+    vaddps  ymm1, ymm1, ymm3
+    vmulps  ymm1, ymm1, ymm5
+    vaddps  ymm0, ymm0, ymm1
+    inc     eax
+    cmp     eax, r11d
+    jb      .Lq8h3_loop
+
+    vextractf128 xmm1, ymm0, 1
+    vaddps  xmm0, xmm0, xmm1
+    vpermilps xmm1, xmm0, 0x4E
+    vaddps  xmm0, xmm0, xmm1
+    vpermilps xmm1, xmm0, 0xB1
+    vaddps  xmm0, xmm0, xmm1
+    vzeroupper
+    EXIT_CALLEE
+.Lq8h3_done:
+    vxorps  xmm0, xmm0, xmm0
+    vzeroupper
+    EXIT_CALLEE
+
+/* ------------------------------------------------------------------ */
+/* float qw4_dot_q4h_avx2_nofma(const float *x, const void *blk, int n) */
+/* block = { f16 d; uint8 qs[16]; } (18 bytes); nibble convention as q4. */
+/* Mirrors qw4_dot_q4_avx2_nofma except scale conversion and stride.   */
+/* F16C required (dispatch gates). PRECONDITION: n % 32 == 0.           */
+/* ------------------------------------------------------------------ */
+FUNC(qw4_dot_q4h_avx2_nofma, .-qw4_dot_q4h_avx2_nofma)
+    ENTER_CALLEE
+#ifdef _WIN32
+    mov     rdi, rcx
+    mov     r10, r8
+    mov     rsi, rdx
+    mov     edx, r10d
+#endif
+    vxorps  ymm0, ymm0, ymm0
+    vpcmpeqd ymm2, ymm2, ymm2
+    vpsrld  ymm2, ymm2, 28          /* 0x0000000F in every dword */
+    vpcmpeqd ymm3, ymm3, ymm3
+    vpsrld  ymm3, ymm3, 31          /* 1 in every dword */
+    vpslld  ymm3, ymm3, 3           /* 8 in every dword */
+    shr     edx, 5
+    jz      .Lq4h3_done
+    xor     eax, eax
+    mov     r11d, edx
+.Lq4h3_loop:
+    imul    r10, rax, 18
+    mov     r9, rax
+    shl     r9, 7
+    /* first eight packed bytes -> elements 0..7 and 16..23 */
+    vpmovzxbd ymm4, qword ptr [rsi + r10 + 2]
+    vpand   ymm5, ymm4, ymm2
+    vpsrld  ymm4, ymm4, 4
+    vpsubd  ymm5, ymm5, ymm3
+    vpsubd  ymm4, ymm4, ymm3
+    vcvtdq2ps ymm5, ymm5
+    vcvtdq2ps ymm4, ymm4
+    vmulps  ymm5, ymm5, [rdi + r9 + 0]
+    vmulps  ymm4, ymm4, [rdi + r9 + 64]
+    vaddps  ymm5, ymm5, ymm4
+    vmovaps ymm1, ymm5              /* first-half partial, unscaled */
+    /* next eight packed bytes -> elements 8..15 and 24..31 */
+    vpmovzxbd ymm4, qword ptr [rsi + r10 + 10]
+    vpand   ymm5, ymm4, ymm2
+    vpsrld  ymm4, ymm4, 4
+    vpsubd  ymm5, ymm5, ymm3
+    vpsubd  ymm4, ymm4, ymm3
+    vcvtdq2ps ymm5, ymm5
+    vcvtdq2ps ymm4, ymm4
+    vmulps  ymm5, ymm5, [rdi + r9 + 32]
+    vmulps  ymm4, ymm4, [rdi + r9 + 96]
+    vaddps  ymm5, ymm5, ymm4
+    vaddps  ymm5, ymm5, ymm1        /* both halves, still unscaled */
+    movzx  r8d, word ptr [rsi + r10]
+    vmovd   xmm1, r8d
+    vcvtph2ps xmm1, xmm1
+    vbroadcastss ymm1, xmm1         /* d, converted last (as in q4) */
+    vmulps  ymm5, ymm5, ymm1
+    vaddps  ymm0, ymm0, ymm5
+    inc     eax
+    cmp     eax, r11d
+    jb      .Lq4h3_loop
+
+    vextractf128 xmm1, ymm0, 1
+    vaddps  xmm0, xmm0, xmm1
+    vpermilps xmm1, xmm0, 0x4E
+    vaddps  xmm0, xmm0, xmm1
+    vpermilps xmm1, xmm0, 0xB1
+    vaddps  xmm0, xmm0, xmm1
+    vzeroupper
+    EXIT_CALLEE
+.Lq4h3_done:
+    vxorps  xmm0, xmm0, xmm0
+    vzeroupper
+    EXIT_CALLEE
+
+/* ------------------------------------------------------------------ */
 /* void qw4_rmsnorm_avx2_nofma(float *out, const float *in,          */
 /*                              const float *w, int n, float eps)      */
 /* out = in * (1/sqrt(mean(in^2)+eps)) * w                             */
