@@ -33,7 +33,7 @@ static void usage(void)
 "      --tokens <n>            tokens to generate (default: 32)\n"
 "      --ctx <n>               context size (default: from the plan)\n"
 "      --threads <n>, -t <n>   worker threads (default: from the plan)\n"
-"      --temp <f>              temperature (default: 0.7)\n"
+"      --temp <f>              temperature (default: 0.7; 0 = greedy)\n"
 "      --top-k <n>             default 20\n"
 "      --top-p <f>             default 0.80\n"
 "      --seed <n>              default 12345\n"

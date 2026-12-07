@@ -35,7 +35,21 @@ int qw4_sample(const qw4_sampler *sp, const float *logits, int n, const uint8_t 
     int k = sp->top_k > 0 ? sp->top_k : n;
     pick small[512], *heap = small; /* per-token path allocates nothing at top-k <= 512 */
     int nh = 0, i, j, pen = recent && sp->presence_penalty > 0.0f;
-    float inv = 1.0f / (sp->temp > 0.0f ? sp->temp : 1.0f);
+    float inv;
+
+    /* temp <= 0 is greedy. The old guard mapped it to inv = 1.0, which
+     * sampled at T=1 with top-k/top-p/presence applied - deterministic only
+     * because the seed is fixed. R2 keeps this in C on purpose. */
+    if (sp->temp <= 0.0f) {
+        int best = 0;
+        float bv = logits[0] - (pen && recent[0] ? sp->presence_penalty : 0.0f);
+        for (i = 1; i < n; i++) {
+            float v = logits[i] - (pen && recent[i] ? sp->presence_penalty : 0.0f);
+            if (v > bv) { bv = v; best = i; }
+        }
+        return best;
+    }
+    inv = 1.0f / sp->temp;
 
     if (k > n) k = n;
     if (k > 512) { heap = (pick *)malloc(sizeof(pick) * (size_t)k); if (!heap) return 0; }
