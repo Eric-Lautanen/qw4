@@ -1488,6 +1488,18 @@ static int forward_hc(qw4_state *s, int token, float **logits, int head)
     }
 
     qw4_hc_mix(s->xn, NULL, s->res, &m->hc_head, n_embd, hc, c->rms_eps, s->hc_scratch);
+    {   /* QW4_DUMP_HIDDEN=<path>: exact pre-head hidden (this s->xn is the
+         * vector lm_head consumes below), f32 records, head=1 calls only. */
+        static FILE *hdump;
+        static int htried;
+        if (!htried) {
+            const char *hp;
+            htried = 1;
+            hp = getenv("QW4_DUMP_HIDDEN");
+            if (hp) hdump = fopen(hp, "wb");
+        }
+        if (hdump && head) fwrite(s->xn, sizeof(float), (size_t)n_embd, hdump);
+    }
     t = ph_t0(s);
     if (head) qw4_matvec(s->logits, &m->lm_head, s->xn);
     ph_close(s, PH_HEAD, t);
