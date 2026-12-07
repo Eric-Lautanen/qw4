@@ -293,12 +293,10 @@ FUNC(qw4_dot_q8h_avx2, .-qw4_dot_q8h_avx2)
 
 /* ------------------------------------------------------------------ */
 /* float qw4_dot_q4h_avx2(const float *x, const void *blk, int n)      */
-/* PRECONDITION: n % 32 == 0 (see q8 above).                            */
-/* block = { f16 d; uint8 qs[16]; } (18 bytes); nibble convention as q4. */
-/* Mirrors qw4_dot_q4_avx2 (scale converted where the f32 broadcast     */
-/* was, loaded last). Requires F16C (dispatch gates). Loads stay        */
-/* inside their own block (see the q8h note: blocks are >= 8 bytes).    */
-/* ------------------------------------------------------------------ */
+/* PRECONDITION: n % 32 == 0. block = { f16 d; uint8 qs[16]; } (18 B);  */
+/* nibble convention as q4. Pre-pass variant of qw4_dot_q4h_avx2: all  */
+/* scales converted to a stack f32 array first (see the avx512 twin    */
+/* for the layout and the bit-equality argument). F16C required.       */
 FUNC(qw4_dot_q4h_avx2, .-qw4_dot_q4h_avx2)
     ENTER_CALLEE
 #ifdef _WIN32
@@ -315,8 +313,50 @@ FUNC(qw4_dot_q4h_avx2, .-qw4_dot_q4h_avx2)
     vpslld  ymm3, ymm3, 3           /* 8 in every dword */
     shr     edx, 5
     jz      .Ldq4h_done
-    xor     eax, eax
     mov     r11d, edx
+    mov     eax, edx
+    shl     eax, 2
+    add     eax, 15
+    and     eax, -16
+    sub     rsp, rax
+    push    rax                             /* [rsp] = alloc size */
+    xor     r8d, r8d                        /* pre-pass block counter */
+.Ldq4hp_loop:
+    mov     eax, edx
+    sub     eax, r8d
+    cmp     eax, 8
+    jb      .Ldq4hp_tail
+    imul    r10, r8, 18
+    movzx   eax, word ptr [rsi + r10]
+    vmovd   xmm1, eax
+    movzx   eax, word ptr [rsi + r10 + 18]
+    pinsrw  xmm1, eax, 1
+    movzx   eax, word ptr [rsi + r10 + 36]
+    pinsrw  xmm1, eax, 2
+    movzx   eax, word ptr [rsi + r10 + 54]
+    pinsrw  xmm1, eax, 3
+    movzx   eax, word ptr [rsi + r10 + 72]
+    pinsrw  xmm1, eax, 4
+    movzx   eax, word ptr [rsi + r10 + 90]
+    pinsrw  xmm1, eax, 5
+    movzx   eax, word ptr [rsi + r10 + 108]
+    pinsrw  xmm1, eax, 6
+    movzx   eax, word ptr [rsi + r10 + 126]
+    pinsrw  xmm1, eax, 7
+    vcvtph2ps ymm1, xmm1
+    vmovups [rsp + r8*4 + 8], ymm1
+    add     r8d, 8
+    jmp     .Ldq4hp_loop
+.Ldq4hp_tail:
+    cmp     r8d, edx
+    jae     .Ldq4hp_done
+    imul    r10, r8, 18
+    vcvtph2ps xmm1, qword ptr [rsi + r10]
+    vmovss  dword ptr [rsp + r8*4 + 8], xmm1
+    inc     r8d
+    jmp     .Ldq4hp_tail
+.Ldq4hp_done:
+    xor     eax, eax
 .Ldq4h_loop:
     imul    r10, rax, 18
     prefetcht0 [rsi + r10 + 384]
@@ -346,8 +386,7 @@ FUNC(qw4_dot_q4h_avx2, .-qw4_dot_q4h_avx2)
     vmulps  ymm4, ymm4, [rdi + r9 + 96]
     vaddps  ymm5, ymm5, ymm4
     vaddps  ymm5, ymm5, ymm1        /* both halves, still unscaled */
-    vcvtph2ps xmm4, qword ptr [rsi + r10]
-    vbroadcastss ymm4, xmm4         /* d, converted last (as in q4) */
+    vbroadcastss ymm4, dword ptr [rsp + rax*4 + 8]  /* d, from pre-pass */
     vfmadd231ps ymm0, ymm5, ymm4    /* ONE FMA on the loop-carried chain */
     inc     eax
     cmp     eax, r11d
@@ -359,6 +398,8 @@ FUNC(qw4_dot_q4h_avx2, .-qw4_dot_q4h_avx2)
     vaddps  xmm0, xmm0, xmm1
     vpermilps xmm1, xmm0, 0xB1
     vaddps  xmm0, xmm0, xmm1
+    mov     eax, dword ptr [rsp]
+    lea     rsp, [rsp + rax + 8]
     vzeroupper
     EXIT_CALLEE
 .Ldq4h_done:
@@ -970,8 +1011,13 @@ FUNC(qw4_dot_q8h_avx512, .-qw4_dot_q8h_avx512)
 
 /* float qw4_dot_q4h_avx512(const float *x, const void *blk, int n) */
 /* PRECONDITION: n % 32 == 0. block = { f16 d; uint8 qs[16]; } (18 B). */
-/* Mirrors qw4_dot_q4_avx512 except scale conversion and stride;      */
-/* F16C required (dispatch gates).                                    */
+/* Pre-pass variant: every block scale is converted to f32 on the      */
+/* stack first (8 at a time, tail scalar), then the loop body is the   */
+/* qw4_dot_q4_avx512 body with stack scales - same summation order,    */
+/* so exact-subset bit equality with dot_q4_avx512 holds. Experiment:  */
+/* does removing the per-block convert chain recover the m64 residual? */
+/* F16C required (dispatch gates).                                     */
+/* Stack: [rsp] = alloc size, f32 scales at rsp+8, restored at exit.   */
 FUNC(qw4_dot_q4h_avx512, .-qw4_dot_q4h_avx512)
     ENTER_CALLEE
 #ifdef _WIN32
@@ -988,16 +1034,56 @@ FUNC(qw4_dot_q4h_avx512, .-qw4_dot_q4h_avx512)
     vpslld  zmm17, zmm17, 3                /* 8 per dword */
     shr     edx, 5
     jz      .Ldq4h5_done
-    xor     eax, eax
     mov     r11d, edx
-
+    mov     eax, edx
+    shl     eax, 2
+    add     eax, 15
+    and     eax, -16
+    sub     rsp, rax
+    push    rax                             /* [rsp] = alloc size */
+    xor     r8d, r8d                        /* pre-pass block counter */
+.Ldq4h5p_loop:
+    mov     eax, edx
+    sub     eax, r8d
+    cmp     eax, 8
+    jb      .Ldq4h5p_tail
+    imul    r10, r8, 18
+    movzx   eax, word ptr [rsi + r10]
+    vmovd   xmm1, eax
+    movzx   eax, word ptr [rsi + r10 + 18]
+    pinsrw  xmm1, eax, 1
+    movzx   eax, word ptr [rsi + r10 + 36]
+    pinsrw  xmm1, eax, 2
+    movzx   eax, word ptr [rsi + r10 + 54]
+    pinsrw  xmm1, eax, 3
+    movzx   eax, word ptr [rsi + r10 + 72]
+    pinsrw  xmm1, eax, 4
+    movzx   eax, word ptr [rsi + r10 + 90]
+    pinsrw  xmm1, eax, 5
+    movzx   eax, word ptr [rsi + r10 + 108]
+    pinsrw  xmm1, eax, 6
+    movzx   eax, word ptr [rsi + r10 + 126]
+    pinsrw  xmm1, eax, 7
+    vcvtph2ps ymm1, xmm1
+    vmovups [rsp + r8*4 + 8], ymm1
+    add     r8d, 8
+    jmp     .Ldq4h5p_loop
+.Ldq4h5p_tail:
+    cmp     r8d, edx
+    jae     .Ldq4h5p_done
+    imul    r10, r8, 18
+    vcvtph2ps xmm1, qword ptr [rsi + r10]
+    vmovss  dword ptr [rsp + r8*4 + 8], xmm1
+    inc     r8d
+    jmp     .Ldq4h5p_tail
+.Ldq4h5p_done:
+    xor     eax, eax
 .Ldq4h5_loop:
     imul    r10, rax, 18
     prefetcht0 [rsi + r10 + 384]
     mov     r9, rax
     shl     r9, 7
-    vcvtph2ps xmm5, qword ptr [rsi + r10]
-    vbroadcastss zmm5, xmm5
+    vbroadcastss zmm5, dword ptr [rsp + rax*4 + 8]
     vpmovzxbd zmm2, xmmword ptr [rsi + r10 + 2]
     vpandd  zmm3, zmm2, zmm16
     vpsrld  zmm2, zmm2, 4                  /* already 0..15 */
@@ -1021,6 +1107,8 @@ FUNC(qw4_dot_q4h_avx512, .-qw4_dot_q4h_avx512)
     vaddps  xmm0, xmm0, xmm1
     vpermilps xmm1, xmm0, 0xB1
     vaddps  xmm0, xmm0, xmm1
+    mov     eax, dword ptr [rsp]
+    lea     rsp, [rsp + rax + 8]
     vzeroupper
     EXIT_CALLEE
 .Ldq4h5_done:
