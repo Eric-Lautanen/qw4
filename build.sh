@@ -161,6 +161,14 @@ if [ -f tools/safetensors2qw4.c ] && [ -f tools/qw4out.c ]; then
     $CC $CFLAGS -o "$BUILD/qw4-safetensors2qw4" "$BUILD/tool_safetensors2qw4.o" "$BUILD/tool_qw4out.o" $CORE_NO_MAIN $ASM_OBJ $LIBS
 fi
 
+# qw4-requant links the shared writer too (container -> container rewrite).
+if [ -f tools/qw4-requant.c ] && [ -f tools/qw4out.c ]; then
+    echo "  CC  tools/qw4-requant.c"
+    $CC $CFLAGS -Isrc -c tools/qw4-requant.c -o "$BUILD/tool_qw4-requant.o"
+    echo "  LD  qw4-requant"
+    $CC $CFLAGS -o "$BUILD/qw4-requant" "$BUILD/tool_qw4-requant.o" "$BUILD/tool_qw4out.o" $CORE_NO_MAIN $ASM_OBJ $LIBS
+fi
+
 # sysguard-launch is deliberately standalone (no CORE objects): it must
 # impose a memory ceiling on arbitrary commands, including ones that
 # need no qw4 code at all.
