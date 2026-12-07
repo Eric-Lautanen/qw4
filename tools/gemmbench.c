@@ -26,7 +26,27 @@ static void fill_lcg(float *x, int n, uint32_t *s)
 }
 
 /* variants B2/B run on the same thread pool as matvec_multi so the
- * comparison isolates loop order + dequant sharing, not threading. */
+ * comparison isolates loop order + dequant sharing, not threading.
+ * dot8: 8 partial sums break the float reduction dependency chain the
+ * compiler cannot reassociate at -O2 without fast-math. */
+static inline float dot8(const float *__restrict__ wv,
+                         const float *__restrict__ xv, int cols)
+{
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    int j;
+    for (j = 0; j < cols; j += 8) {
+        a0 += wv[j] * xv[j];
+        a1 += wv[j + 1] * xv[j + 1];
+        a2 += wv[j + 2] * xv[j + 2];
+        a3 += wv[j + 3] * xv[j + 3];
+        a4 += wv[j + 4] * xv[j + 4];
+        a5 += wv[j + 5] * xv[j + 5];
+        a6 += wv[j + 6] * xv[j + 6];
+        a7 += wv[j + 7] * xv[j + 7];
+    }
+    return ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+}
 typedef struct {
     const qw4_mat *m;
     const float *x;
@@ -46,10 +66,9 @@ static void deq1_worker(void *ctx, int t)
         qw4_dequant_row(rowbuf, b->m, r);
         for (i = 0; i < b->n; i++) {
             const float *xv = b->x + (size_t)i * b->xs;
-            float acc = 0.0f;
-            for (j = 0; j < b->m->cols; j++) acc += rowbuf[j] * xv[j];
-            b->out[(size_t)i * b->os + (size_t)r] = acc;
+            b->out[(size_t)i * b->os + (size_t)r] = dot8(rowbuf, xv, b->m->cols);
         }
+        (void)j;
     }
     free(rowbuf);
 }
@@ -78,10 +97,10 @@ static void tiled_worker(void *ctx, int t)
                 const float *wv = blkbuf + (size_t)rr * (size_t)b->m->cols;
                 for (i = tb; i < t2; i++) {
                     const float *xv = b->x + (size_t)i * b->xs;
-                    float acc = 0.0f;
-                    for (j = 0; j < b->m->cols; j++) acc += wv[j] * xv[j];
-                    b->out[(size_t)i * b->os + (size_t)(r0 + rr)] = acc;
+                    b->out[(size_t)i * b->os + (size_t)(r0 + rr)] =
+                        dot8(wv, xv, b->m->cols);
                 }
+                (void)j;
             }
         }
     }
