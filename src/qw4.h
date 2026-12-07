@@ -196,6 +196,7 @@ void       qw4_expert_cache_stats(const qw4_state *s, uint64_t *hits, uint64_t *
                                   uint64_t *bytes_read, int *slots);
 float     *qw4_logits(qw4_state *s);
 int        qw4_pos(const qw4_state *s);
+const int *qw4_state_hist(const qw4_state *s);
 /* Prefix-state snapshot for KV/prefix reuse: saves every piece of state a
  * later prompt sharing this prefix must not recompute (hist, SA KV slices,
  * GDN S/conv, HC residual streams, PLE ring, indexer pool, logits).

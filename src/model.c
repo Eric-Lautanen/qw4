@@ -413,6 +413,7 @@ void qw4_state_free(qw4_state *s)
 }
 
 int qw4_pos(const qw4_state *s) { return s ? s->pos : 0; }
+const int *qw4_state_hist(const qw4_state *s) { return s ? s->hist : NULL; }
 float *qw4_logits(qw4_state *s) { return s ? s->logits : NULL; }
 
 double qw4_kv_bytes(const qw4_state *s)

@@ -514,17 +514,37 @@ static int gen_run(slot *S, genjob *j, qw4_conn *c, sbuf *out_text)
     if (j->max_tokens > S->n_ctx - j->n_ids) j->max_tokens = S->n_ctx - j->n_ids;
     if (j->max_tokens < 1) j->max_tokens = 1;
 
-    if (qw4_reset(S->state) != 0) return -1;
+    /* Prefix reuse: if the live state already consumed exactly this
+     * prompt's first tokens (hist matches), skip re-forwarding them.
+     * Exact by construction - same state object, nothing restored from
+     * elsewhere. Any mismatch resets and runs the full prefill. */
+    int start = 0;
+    {
+        const int *hist = qw4_state_hist(S->state);
+        int spos = qw4_pos(S->state);
+        if (hist && spos > 0 && spos < j->n_ids &&
+            memcmp(hist, j->ids, (size_t)spos * sizeof(int)) == 0)
+            start = spos;
+    }
+    if (start == 0 && qw4_reset(S->state) != 0) return -1;
 
     if (j->sp.presence_penalty > 0.0f) {
         recent = (uint8_t *)calloc((size_t)S->model.cfg.vocab, 1);
         if (!recent) return -1;
     }
 
+    if (recent && start > 0) {
+        int ri;
+        for (ri = 0; ri < start; ri++) {
+            int t = j->ids[ri];
+            if (t < 0 || t >= S->model.cfg.vocab) t = 0;
+            recent[t] = 1;
+        }
+    }
     if (c && j->stream && j->is_chat) emit_role(c, j);
 
     t0 = qw4_time_ms();
-    for (i = 0; i < j->n_ids; i++) {
+    for (i = start; i < j->n_ids; i++) {
         float *lg = NULL;
         int tok = j->ids[i];
         if (tok < 0 || tok >= S->model.cfg.vocab) tok = 0;
