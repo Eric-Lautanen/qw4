@@ -171,28 +171,42 @@ static int check_tier(const char *isa)
         fails += cmp_rel(isa, "dot_q4h", g_kern.dot_q4h(a, q4h, n),
                          qw4_dot_q4h_scalar(a, q4h, n));
     }
-    /* Exact subset, same tier (auditor #2025): where this tier's f16
-     * kernels are asm, they must be BIT-IDENTICAL to the tier's f32-scale
-     * asm on identical payloads when the scale is exact in f16 (0.25
-     * here: fp16 0x3400). The asm mirrors the f32 kernels' summation
-     * order, so equality is exact, not tolerance. On scalar-fallback
-     * tiers (SSE2/no-F16C) this is skipped: different summation orders
-     * are both correct and cannot be bitwise equal. */
+    /* Exact subset, same tier (auditor #2025, savant #2039): where this
+     * tier's f16 kernels are asm, they must be BIT-IDENTICAL to the
+     * tier's f32-scale asm on identical payloads when the scale is
+     * exact in f16 (0.25 here: fp16 0x3400). The asm mirrors the f32
+     * kernels' summation order, so equality is exact, not tolerance.
+     * Lengths 32/96/256 cover multi-block accumulation, the case that
+     * actually runs. On scalar-fallback tiers (SSE2/no-F16C) this is
+     * skipped: different summation orders are both correct and cannot
+     * be bitwise equal. (Container exact-scale coverage - fraction of
+     * converter scales representable exactly - comes from the
+     * converter counters, not this test; it was 13.95% on the q4h-only
+     * conversion.) */
     if (g_kern.dot_q8h != qw4_dot_q8h_scalar || g_kern.dot_q4h != qw4_dot_q4h_scalar) {
-        uint8_t blkf8[QT_Q8_BYTES], blkf4[QT_Q4_BYTES];
+        static const int exact_lens[] = { 32, 96, 256 };
+        uint8_t blkf8[8 * QT_Q8_BYTES], blkf4[8 * QT_Q4_BYTES];
         float sc = 0.25f;
-        memcpy(blkf8, &sc, 4);
-        memcpy(blkf4, &sc, 4);
-        memcpy(blkf8 + 4, q8h + 2, 32);
-        memcpy(blkf4 + 4, q4h + 2, 16);
-        if (g_kern.dot_q8(a, blkf8, 32) != g_kern.dot_q8h(a, q8h, 32)) {
-            printf("  FAIL %-9s dot_q8h exact-subset not bit-identical to dot_q8\n", isa);
-            fails++;
+        int li2, before = fails;
+        for (li2 = 0; li2 < 3; li2++) {
+            int n = exact_lens[li2], nb = n / 32, b;
+            for (b = 0; b < nb; b++) {
+                memcpy(blkf8 + (size_t)b * QT_Q8_BYTES, &sc, 4);
+                memcpy(blkf8 + (size_t)b * QT_Q8_BYTES + 4, q8h + (size_t)b * QT_Q8H_BYTES + 2, 32);
+                memcpy(blkf4 + (size_t)b * QT_Q4_BYTES, &sc, 4);
+                memcpy(blkf4 + (size_t)b * QT_Q4_BYTES + 4, q4h + (size_t)b * QT_Q4H_BYTES + 2, 16);
+            }
+            if (g_kern.dot_q8(a, blkf8, n) != g_kern.dot_q8h(a, q8h, n)) {
+                printf("  FAIL %-9s dot_q8h exact-subset n=%d not bit-identical to dot_q8\n", isa, n);
+                fails++;
+            }
+            if (g_kern.dot_q4(a, blkf4, n) != g_kern.dot_q4h(a, q4h, n)) {
+                printf("  FAIL %-9s dot_q4h exact-subset n=%d not bit-identical to dot_q4\n", isa, n);
+                fails++;
+            }
         }
-        if (g_kern.dot_q4(a, blkf4, 32) != g_kern.dot_q4h(a, q4h, 32)) {
-            printf("  FAIL %-9s dot_q4h exact-subset not bit-identical to dot_q4\n", isa);
-            fails++;
-        }
+        if (fails == before)
+            printf("  %-9s f16 exact-subset bitwise ok (n=32,96,256)\n", isa);
     }
     for (li = 0; li < (int)(sizeof(lens_odd) / sizeof(lens_odd[0])); li++) {
         int n = lens_odd[li];
