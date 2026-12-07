@@ -815,6 +815,8 @@ FUNC(qw4_dot_q4_avx2_nofma, .-qw4_dot_q4_avx2_nofma)
 /* block = { f16 d; int8 qs[32]; }  (34 bytes)                         */
 /* Mirrors qw4_dot_q8_avx2_nofma except scale conversion and stride.   */
 /* F16C required (dispatch gates). PRECONDITION: n % 32 == 0.           */
+/* Every qword load sits inside its own block (blocks are >= 8 bytes   */
+/* by format), so no per-tensor padding or final-block guard is needed. */
 /* ------------------------------------------------------------------ */
 FUNC(qw4_dot_q8h_avx2_nofma, .-qw4_dot_q8h_avx2_nofma)
     ENTER_CALLEE
@@ -876,6 +878,7 @@ FUNC(qw4_dot_q8h_avx2_nofma, .-qw4_dot_q8h_avx2_nofma)
 /* block = { f16 d; uint8 qs[16]; } (18 bytes); nibble convention as q4. */
 /* Mirrors qw4_dot_q4_avx2_nofma except scale conversion and stride.   */
 /* F16C required (dispatch gates). PRECONDITION: n % 32 == 0.           */
+/* Loads stay inside their own block (see the q8h note).               */
 /* ------------------------------------------------------------------ */
 FUNC(qw4_dot_q4h_avx2_nofma, .-qw4_dot_q4h_avx2_nofma)
     ENTER_CALLEE

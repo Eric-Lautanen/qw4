@@ -234,6 +234,9 @@ FUNC(qw4_dot_q4_avx2, .-qw4_dot_q4_avx2)
 /* scale load (vcvtph2ps broadcast) and the 34-byte stride, so the      */
 /* summation order - and therefore exact-subset bit equality with the   */
 /* f32-scale kernel - is preserved. Requires F16C (dispatch gates).     */
+/* Load-width invariant: every qword load sits inside its own block     */
+/* (scale 2B + payload >= 16B here); blocks are >= 8 bytes by format,   */
+/* so no per-tensor padding or final-block guard is needed.            */
 /* ------------------------------------------------------------------ */
 FUNC(qw4_dot_q8h_avx2, .-qw4_dot_q8h_avx2)
     ENTER_CALLEE
@@ -295,7 +298,8 @@ FUNC(qw4_dot_q8h_avx2, .-qw4_dot_q8h_avx2)
 /* PRECONDITION: n % 32 == 0 (see q8 above).                            */
 /* block = { f16 d; uint8 qs[16]; } (18 bytes); nibble convention as q4. */
 /* Mirrors qw4_dot_q4_avx2 (scale converted where the f32 broadcast     */
-/* was, loaded last). Requires F16C (dispatch gates).                   */
+/* was, loaded last). Requires F16C (dispatch gates). Loads stay        */
+/* inside their own block (see the q8h note: blocks are >= 8 bytes).    */
 /* ------------------------------------------------------------------ */
 FUNC(qw4_dot_q4h_avx2, .-qw4_dot_q4h_avx2)
     ENTER_CALLEE
