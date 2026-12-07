@@ -1,0 +1,37 @@
+# qw4
+
+**A CPU inference engine for Qwen4-35B-A3B, written from scratch in C11 and
+hand-written assembly.** No BLAS, no ggml, no third-party code — libc and `cc`.
+It runs the real checkpoint on a 15.6 GB laptop by streaming the experts it
+needs, and degrades by measured ISA tier from AVX-512 down to scalar C.
+
+| | |
+|---|---|
+| Model | Qwen4-35B-A3B: 40 layers (30 Gated DeltaNet + 10 block-sparse attention), 256 experts top-8 |
+| Container | **33.0 GiB** `.qw4` (hc-q8) from a 33.5 GiB GGUF; 962 tensors |
+| Decode | **8.2 tok/s** at 1.8K context (steady state, 12 threads); 1.0–2.0 on real tasks at ctx 512 with the mapping evicted |
+| Prefill | 512 tokens in **46.9 s** (10.9 tok/s) on the same container |
+| Source | 19,585 lines, 12.0% of them assembly (`wc -l`); every weight×activation operation is assembly |
+| Verified | every ISA tier checked against a scalar oracle; output byte-identical at 1–8 threads |
+
+Every number below is from **Ryzen 7 8840HS** (Zen 4, 8C/16T, 16 MB L3),
+15.6 GB RAM, Windows 11 / mingw, `-O3`, AVX-512 tier selected at runtime, on a
+quiet machine. Benchers take `machine:bench` (see `AGENTS.md` R6); `docs/experiments.md`
+records what was tried and rejected, with the number that killed it.
+
+Sizes and rates are **GiB** (2^30), the units `qw4 inspect` prints, except the
+drive figure, which is quoted in GB/s as it was measured. Context 128 appears
+nowhere in this file: it is a cache-resident regression check and lives in
+`docs/experiments.md`.
+
+Container format is fixed from commit `8fe1122`: the merge table is now a
+self-delimiting pair record, so a `.qw4` built before it will not tokenize
+correctly. Rebuild containers; do not A/B against an old one.
+
+## Build and run
+
+```sh
+./build.sh                                            # ~20 s, no dependencies
+./build/qw4 selftest                                  # correctness gate
+./build/qw4-tok build/Qwen4-35B-A3B build/tok/vocab.bin build/tok/merges.bin --check
+./build/qw4-safetensors2qw4 buil

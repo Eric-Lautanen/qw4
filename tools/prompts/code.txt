@@ -1,0 +1,43 @@
+static int moe_route(qw4_state *s, int l, const float *xn, route *top)
+{
+    const qw4_model *m = s->m;
+    const qw4_config *c = &m->cfg;
+    const qw4_layer *L = &m->layers[l];
+    int ne = c->n_expert;
+    int k = c->n_expert_used;
+    int i, e;
+    float mx = -1e30f, sum = 0.0f;
+
+    qw4_matvec(s->router, &L->router, xn);
+    for (i = 0; i < ne; i++) if (s->router[i] > mx) mx = s->router[i];
+    for (i = 0; i < ne; i++) { s->router[i] = qw4_expf(s->router[i] - mx); sum += s->router[i]; }
+
+    if (k > 32) k = 32;
+    for (i = 0; i < k; i++) { top[i].w = -1.0f; top[i].e = ne > 0 ? (i % ne) : 0; }
+
+    for (e = 0; e < ne; e++) {
+        float p = s->router[e] / sum;
+        int worst = 0;
+        for (i = 1; i < k; i++) if (top[i].w < top[worst].w) worst = i;
+        if (p > top[worst].w) { top[worst].w = p; top[worst].e = e; }
+    }
+    {
+        float tot = 0.0f;
+        for (i = 0; i < k; i++) tot += top[i].w;
+        if (tot <= 0.0f) tot = 1.0f;
+        for (i = 0; i < k; i++) top[i].w /= tot;
+    }
+    return k;
+}
+
+int qw4_prefill_batch(qw4_state *s, const int *ids, int n, int batch)
+{
+    const qw4_model *m = s->m;
+    const qw4_config *c = &m->cfg;
+    int hc = s->hc, ne = c->n_embd, ff = c->moe_ff, k = c->n_expert_used;
+    int off, l, i, j, done = 0;
+    if (hc <= 0 || c->n_expert <= 0 || c->n_expert > 256 || n <= 0 || batch <= 0) return -1;
+    if (batch > 256) batch = 256;
+    if (k > 32) k = 32;
+    return done;
+}

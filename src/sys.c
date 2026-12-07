@@ -240,10 +240,20 @@ static void pool_run(void *arg)
     }
 }
 
-#ifdef _WIN32
-static DWORD WINAPI pool_thread(LPVOID p) { pool_run(p); return 0; }
+/* FTZ/DAZ must be set per thread: Win32 starts new threads at the
+ * default MXCSR, so the kernels_init setting reaches only the caller. */
+#if (defined(__x86_64__) || defined(_M_X64)) && \
+    (defined(__GNUC__) || defined(__clang__))
+#include <xmmintrin.h>
+static void ftz_set(void) { _mm_setcsr(_mm_getcsr() | 0x8040); }
 #else
-static void *pool_thread(void *p) { pool_run(p); return NULL; }
+static void ftz_set(void) {}
+#endif
+
+#ifdef _WIN32
+static DWORD WINAPI pool_thread(LPVOID p) { ftz_set(); pool_run(p); return 0; }
+#else
+static void *pool_thread(void *p) { ftz_set(); pool_run(p); return NULL; }
 #endif
 
 int qw4_pool_init(int nthreads)

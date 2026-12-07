@@ -244,7 +244,7 @@ between the kernel and the memory.
 | 64-byte aligned tensors | done | container aligns data to 64 |
 | `vzeroupper` on every AVX exit | done | keep it, or the next SSE code eats a penalty |
 | no allocation in the token loop | done | `model.c` allocates at init only — preserve this |
-| **FTZ/DAZ (`MXCSR`)** | **absent** | f32 accumulation hits denormals; one `ldmxcsr` at startup |
+| **FTZ/DAZ (`MXCSR`)** | done (per-thread, no-op on this data) | `qw4_kernels_init` sets it on the calling thread; pool workers set it at `pool_thread` entry — Win32 starts threads at default MXCSR, so inheritance cannot be relied on. Denormal census on dumped activations×head (the longest accumulation): 0 denormal products in 134M sampled (min nonzero \|product\| 4e-9); residual adds are shorter and O(1), so the conclusion holds with even more margin there |
 | **huge pages for weights + expert arena** | **absent** | 2 MB pages cut TLB misses on a 20 GB working set |
 | **`MAP_POPULATE` / `MADV_HUGEPAGE`** | **partially** | `madvise` exists in `sys.c`; populate does not |
 | **`O_DIRECT` for expert-cache reads** | **measured, do not add** | it would stop the page cache double-buffering, but the cache it stops is 5.5x faster: 1.45–1.52 GB/s unbuffered against 7.5–9.0 GB/s buffered on the same 484 MiB in the same windows (`qw4-directread`, 2026-12-06). Only the cold regime could gain, and there `prefetch_experts` already overlaps the fill |
