@@ -430,6 +430,138 @@ double qw4_kv_bytes(const qw4_state *s)
     return per_tok * s->n_ctx;
 }
 
+#define SNAP_WR(p, n) do { if (fwrite((p), 1, (n), f) != (size_t)(n)) goto fail; } while (0)
+#define SNAP_RD(p, n) do { if (fread((p), 1, (n), f) != (size_t)(n)) goto fail; } while (0)
+
+int qw4_state_snapshot(const qw4_state *s, const char *path, char *err, size_t errlen)
+{
+    const qw4_config *c = &s->m->cfg;
+    FILE *f = fopen(path, "wb");
+    uint32_t hdr[10];
+    int l, convlen = c->gdn_conv > 0 ? c->gdn_conv : 1;
+    size_t sn = (size_t)c->n_gdn_v_heads * (size_t)c->gdn_head_dim * (size_t)c->gdn_head_dim;
+    size_t ch = (size_t)(2 * c->n_gdn_qk_heads * c->gdn_head_dim +
+                         c->n_gdn_v_heads * c->gdn_head_dim) * (size_t)convlen;
+    size_t kvd = (size_t)c->n_kv_heads * (size_t)c->head_dim;
+    if (!f) {
+        if (err && errlen) snprintf(err, errlen, "cannot open snapshot %s", path);
+        return -1;
+    }
+    hdr[0] = 0x32535751u; /* "QWS2" */
+    hdr[1] = (uint32_t)s->pos;
+    hdr[2] = (uint32_t)c->n_layer;
+    hdr[3] = (uint32_t)(s->hc > 0 ? s->hc_dim : 0);
+    hdr[4] = (uint32_t)(s->ple_hist ? (size_t)s->hc_dim * PLE_HIST : 0);
+    hdr[5] = (uint32_t)s->m->lm_head.rows;
+    hdr[6] = (uint32_t)(s->m->map_size & 0xffffffffu);
+    hdr[7] = (uint32_t)(s->m->map_size >> 32);
+    {
+        uint32_t mh = 2166136261u;
+        size_t mi;
+        for (mi = 0; mi < s->m->meta_len; mi++) {
+            mh ^= (uint8_t)s->m->meta[mi];
+            mh *= 16777619u;
+        }
+        hdr[8] = mh;
+    }
+    hdr[9] = 0;
+    SNAP_WR(hdr, sizeof(hdr));
+    SNAP_WR(s->hist, (size_t)s->pos * sizeof(int));
+    if (s->hc > 0 && s->res) SNAP_WR(s->res, (size_t)s->hc_dim * sizeof(float));
+    SNAP_WR(s->logits, (size_t)s->m->lm_head.rows * sizeof(float));
+    if (s->ple_hist) SNAP_WR(s->ple_hist, (size_t)s->hc_dim * PLE_HIST * sizeof(float));
+    SNAP_WR(s->idx_pool, (size_t)c->idx_head_dim * sizeof(float));
+    for (l = 0; l < c->n_layer; l++) {
+        if (s->m->layers[l].is_linear) {
+            SNAP_WR(s->gdn[l].S, sn * sizeof(float));
+            SNAP_WR(s->gdn[l].conv, ch * sizeof(float));
+        } else {
+            SNAP_WR(s->sa[l].k, (size_t)s->pos * kvd * sizeof(float));
+            SNAP_WR(s->sa[l].v, (size_t)s->pos * kvd * sizeof(float));
+            SNAP_WR(s->sa[l].idxk, (size_t)s->pos * (size_t)c->idx_head_dim * sizeof(float));
+        }
+    }
+    if (fclose(f) != 0) {
+        if (err && errlen) snprintf(err, errlen, "snapshot close failed");
+        return -1;
+    }
+    return 0;
+fail:
+    if (err && errlen) snprintf(err, errlen, "snapshot write failed");
+    fclose(f);
+    return -1;
+}
+
+int qw4_state_restore(qw4_state *s, const char *path, const int *ids, int nids, char *err, size_t errlen)
+{
+    const qw4_config *c = &s->m->cfg;
+    FILE *f = fopen(path, "rb");
+    uint32_t hdr[10];
+    int l, pos, convlen = c->gdn_conv > 0 ? c->gdn_conv : 1;
+    size_t sn = (size_t)c->n_gdn_v_heads * (size_t)c->gdn_head_dim * (size_t)c->gdn_head_dim;
+    size_t ch = (size_t)(2 * c->n_gdn_qk_heads * c->gdn_head_dim +
+                         c->n_gdn_v_heads * c->gdn_head_dim) * (size_t)convlen;
+    size_t kvd = (size_t)c->n_kv_heads * (size_t)c->head_dim;
+    if (!f) {
+        if (err && errlen) snprintf(err, errlen, "cannot open snapshot %s", path);
+        return -1;
+    }
+    SNAP_RD(hdr, sizeof(hdr));
+    pos = (int)hdr[1];
+    {
+        uint32_t mh = 2166136261u;
+        size_t mi;
+        for (mi = 0; mi < s->m->meta_len; mi++) {
+            mh ^= (uint8_t)s->m->meta[mi];
+            mh *= 16777619u;
+        }
+        if (hdr[8] != mh) {
+            if (err && errlen) snprintf(err, errlen, "snapshot meta hash mismatch");
+            fclose(f);
+            return -1;
+        }
+    }
+    if (hdr[0] != 0x32535751u || (int)hdr[2] != c->n_layer ||
+        (int)hdr[3] != (s->hc > 0 ? s->hc_dim : 0) ||
+        (int)hdr[5] != s->m->lm_head.rows || pos < 0 || pos > s->n_ctx || pos > nids ||
+        (int)hdr[4] != (s->ple_hist ? s->hc_dim * PLE_HIST : 0) ||
+        (uint64_t)hdr[6] | ((uint64_t)hdr[7] << 32) != (uint64_t)s->m->map_size) {
+        if (err && errlen) snprintf(err, errlen, "snapshot header mismatch");
+        fclose(f);
+        return -1;
+    }
+    SNAP_RD(s->hist, (size_t)pos * sizeof(int));
+    if (memcmp(s->hist, ids, (size_t)pos * sizeof(int)) != 0) {
+        if (err && errlen) snprintf(err, errlen, "snapshot prefix does not match prompt");
+        fclose(f);
+        return -2;
+    }
+    if (s->hc > 0 && s->res) SNAP_RD(s->res, (size_t)s->hc_dim * sizeof(float));
+    SNAP_RD(s->logits, (size_t)s->m->lm_head.rows * sizeof(float));
+    if (s->ple_hist) SNAP_RD(s->ple_hist, (size_t)s->hc_dim * PLE_HIST * sizeof(float));
+    SNAP_RD(s->idx_pool, (size_t)c->idx_head_dim * sizeof(float));
+    for (l = 0; l < c->n_layer; l++) {
+        if (s->m->layers[l].is_linear) {
+            SNAP_RD(s->gdn[l].S, sn * sizeof(float));
+            SNAP_RD(s->gdn[l].conv, ch * sizeof(float));
+        } else {
+            SNAP_RD(s->sa[l].k, (size_t)pos * kvd * sizeof(float));
+            SNAP_RD(s->sa[l].v, (size_t)pos * kvd * sizeof(float));
+            SNAP_RD(s->sa[l].idxk, (size_t)pos * (size_t)c->idx_head_dim * sizeof(float));
+        }
+    }
+    fclose(f);
+    s->pos = pos;
+    return pos;
+fail:
+    if (err && errlen) snprintf(err, errlen, "snapshot read failed");
+    fclose(f);
+    return -1;
+}
+
+#undef SNAP_WR
+#undef SNAP_RD
+
 int qw4_reset(qw4_state *s)
 {
     const qw4_config *c = &s->m->cfg;
