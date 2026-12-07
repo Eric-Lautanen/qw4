@@ -315,6 +315,59 @@ int qw4_selftest_tiers(void)
         fails += cmp_rel("scalar", "dot_q8hX", qw4_dot_q8h_scalar(a1, blk8, 32), want8);
         fails += cmp_rel("scalar", "dot_q4hX", qw4_dot_q4h_scalar(a1, blk4, 32), -4.0f);
     }
+    {   /* Decoded-value tolerance vs the f32-scale reference (auditor
+         * #1992/#1995): with a scale that is NOT exact in f16 (0.1f ->
+         * bits 0x2E66), every dequantised value must sit within the
+         * RN-even half-ULP bound 2^-11 relative of the f32-scale value.
+         * Plus the exact subset: scale 0.375f is normal in f16 with a
+         * short mantissa, so the f32 and f16 scalar dots on identical
+         * payloads must be bit-identical. */
+        float dst[32], a1[32];
+        qw4_mat mm;
+        uint8_t b8[QT_Q8H_BYTES], b4[QT_Q4H_BYTES], b8f[QT_Q8_BYTES], b4f[QT_Q4_BYTES];
+        uint16_t sh01 = 0x2E66; /* RN(fp16(0.1f)) = 0.0999755859375 */
+        float sc375 = 0.375f;
+        uint16_t sh375 = 0x3600;
+        int j;
+        memset(&mm, 0, sizeof(mm));
+        mm.cols = 32; mm.rows = 1;
+        memcpy(b8, &sh01, 2);
+        memcpy(b4, &sh01, 2);
+        for (j = 0; j < 32; j++) ((int8_t *)(b8 + 2))[j] = (int8_t)(j - 16);
+        for (j = 0; j < 16; j++) b4[2 + j] = (uint8_t)(((j - 8) + 8) | ((7 - j + 8) << 4));
+        mm.dtype = QT_Q8H; mm.p = b8;
+        qw4_dequant_row(dst, &mm, 0);
+        for (j = 0; j < 32; j++) {
+            float want = 0.1f * (float)(j - 16);
+            float tol = (want < 0 ? -want : want) * (1.0f / 2048.0f) + 1e-9f;
+            float d = dst[j] - want; if (d < 0) d = -d;
+            if (d > tol) { printf("  FAIL scalar deq_q8h at %d diff %.3e > %.3e\n", j, d, tol); fails++; }
+        }
+        mm.dtype = QT_Q4H; mm.p = b4;
+        qw4_dequant_row(dst, &mm, 0);
+        for (j = 0; j < 32; j++) {
+            int q = j < 16 ? j - 8 : 7 - (j - 16);
+            float want = 0.1f * (float)q;
+            float tol = (want < 0 ? -want : want) * (1.0f / 2048.0f) + 1e-9f;
+            float d = dst[j] - want; if (d < 0) d = -d;
+            if (d > tol) { printf("  FAIL scalar deq_q4h at %d diff %.3e > %.3e\n", j, d, tol); fails++; }
+        }
+        /* exact subset: identical payloads, exactly-representable scale */
+        memcpy(b8f, &sc375, 4); memcpy(b4f, &sc375, 4);
+        memcpy(b8f + 4, b8 + 2, 32);
+        memcpy(b4f + 4, b4 + 2, 16);
+        memcpy(b8, &sh375, 2);
+        memcpy(b4, &sh375, 2);
+        for (j = 0; j < 32; j++) a1[j] = (float)(j % 7) - 3.0f;
+        if (qw4_dot_q8_scalar(a1, b8f, 32) != qw4_dot_q8h_scalar(a1, b8, 32)) {
+            printf("  FAIL scalar dot_q8h exact-subset not bit-identical\n");
+            fails++;
+        }
+        if (qw4_dot_q4_scalar(a1, b4f, 32) != qw4_dot_q4h_scalar(a1, b4, 32)) {
+            printf("  FAIL scalar dot_q4h exact-subset not bit-identical\n");
+            fails++;
+        }
+    }
     for (i = 0; i < (int)(sizeof(tiers) / sizeof(tiers[0])); i++) {
         int f;
         if (qw4_kernels_select(tiers[i]) != 0) {

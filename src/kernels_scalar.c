@@ -51,28 +51,6 @@ float qw4_dot_q4_scalar(const float *a, const void *blk, int n)
     return sum;
 }
 
-/* fp16 -> fp32, the same bit widening container.c uses for QT_F16 values.
- * Scales in f16 blocks are always finite normals produced by the converter,
- * but subnormal/zero decode is kept identical to the QT_F16 path. */
-static float half_to_f32(uint16_t h)
-{
-    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
-    int32_t e2 = (h >> 10) & 0x1F;
-    uint32_t mant = h & 0x3FFu, bits;
-    float f;
-    if (e2 == 0) {
-        if (mant == 0) bits = sign;
-        else {
-            e2 = 1;
-            while (!(mant & 0x400u)) { mant <<= 1; e2--; }
-            mant &= 0x3FFu;
-            bits = sign | ((uint32_t)(e2 + 112) << 23) | (mant << 13);
-        }
-    } else if (e2 == 31) bits = sign | 0x7F800000u | (mant << 13);
-    else bits = sign | ((uint32_t)(e2 + 112) << 23) | (mant << 13);
-    memcpy(&f, &bits, 4);
-    return f;
-}
 
 float qw4_dot_q8h_scalar(const float *a, const void *blk, int n)
 {
@@ -84,7 +62,7 @@ float qw4_dot_q8h_scalar(const float *a, const void *blk, int n)
         const int8_t *q = (const int8_t *)(p + b * QT_Q8H_BYTES + 2);
         float d;
         memcpy(&sh, p + b * QT_Q8H_BYTES, 2);
-        d = half_to_f32(sh);
+        d = qw4_half_to_f32(sh);
         for (j = 0; j < QT_Q8_BLOCK; j++)
             sum += a[b * QT_Q8_BLOCK + j] * d * (float)q[j];
     }
@@ -101,7 +79,7 @@ float qw4_dot_q4h_scalar(const float *a, const void *blk, int n)
         uint16_t sh;
         float d;
         memcpy(&sh, q, 2);
-        d = half_to_f32(sh);
+        d = qw4_half_to_f32(sh);
         for (j = 0; j < 16; j++) {
             int lo = (int)(q[2 + j] & 0x0F) - 8;
             int hi = (int)(q[2 + j] >> 4) - 8;

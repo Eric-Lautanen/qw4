@@ -17,18 +17,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-static size_t row_bytes(const qw4_mat *m)
-{
-    switch (m->dtype) {
-    case QT_F32: return (size_t)m->cols * 4u;
-    case QT_F16: return (size_t)m->cols * 2u;
-    case QT_Q8:  return (size_t)(m->cols / QT_Q8_BLOCK) * QT_Q8_BYTES;
-    case QT_Q4:  return (size_t)(m->cols / QT_Q4_BLOCK) * QT_Q4_BYTES;
-    case QT_Q8H: return (size_t)(m->cols / QT_Q8_BLOCK) * QT_Q8H_BYTES;
-    case QT_Q4H: return (size_t)(m->cols / QT_Q4_BLOCK) * QT_Q4H_BYTES;
-    default:     return 0;
-    }
-}
 
 static size_t align64(size_t n) { return (n + 63u) & ~(size_t)63u; }
 
@@ -63,9 +51,9 @@ int qw4_ecache_slots_for_mb(const qw4_mat *gate, const qw4_mat *up,
     ne = n_expert;
     ff = gate->rows / ne;
     if (ff <= 0) return 0;
-    rb_g = row_bytes(gate);
-    rb_u = row_bytes(up);
-    rb_d = row_bytes(down);
+    rb_g = qw4_row_bytes(gate);
+    rb_u = qw4_row_bytes(up);
+    rb_d = qw4_row_bytes(down);
     if (!rb_g || !rb_u || !rb_d) return 0;
     slab = align64((size_t)ff * rb_g) + align64((size_t)ff * rb_u) +
            align64((size_t)(down->rows / ne) * rb_d);
@@ -107,9 +95,9 @@ qw4_ecache *qw4_ecache_new(const char *path, const qw4_mat *gate, const qw4_mat 
         return NULL;
     }
 
-    c->g_bytes = (size_t)c->ff * row_bytes(gate);
-    c->u_bytes = (size_t)c->ff * row_bytes(up);
-    c->d_bytes = (size_t)c->n_embd * row_bytes(down);
+    c->g_bytes = (size_t)c->ff * qw4_row_bytes(gate);
+    c->u_bytes = (size_t)c->ff * qw4_row_bytes(up);
+    c->d_bytes = (size_t)c->n_embd * qw4_row_bytes(down);
 
     c->off_g = 0;
     c->off_u = align64(c->g_bytes);
@@ -191,7 +179,7 @@ static void slot_mats(const qw4_ecache *c, int slot, qw4_mat *g, qw4_mat *u, qw4
 static int load_expert(qw4_ecache *c, int expert, int slot)
 {
     uint8_t *base = c->arena + (size_t)slot * c->slab;
-    size_t rb_g = row_bytes(&c->g), rb_u = row_bytes(&c->u), rb_d = row_bytes(&c->d);
+    size_t rb_g = qw4_row_bytes(&c->g), rb_u = qw4_row_bytes(&c->u), rb_d = qw4_row_bytes(&c->d);
     uint64_t off;
 
     /* Reads stay serial here; qw4_ecache_prefetch issues a token's whole routing

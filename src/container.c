@@ -151,25 +151,6 @@ static void meta_get_u64_list(const char *meta, size_t len, const char *key,
 /* ------------------------------------------------------------------ */
 /* dequantisation                                                      */
 /* ------------------------------------------------------------------ */
-static float half_to_f32_c(uint16_t h)
-{
-    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
-    int32_t e2 = (h >> 10) & 0x1F;
-    uint32_t mant = h & 0x3FFu, bits;
-    float f;
-    if (e2 == 0) {
-        if (mant == 0) bits = sign;
-        else {
-            e2 = 1;
-            while (!(mant & 0x400u)) { mant <<= 1; e2--; }
-            mant &= 0x3FFu;
-            bits = sign | ((uint32_t)(e2 + 112) << 23) | (mant << 13);
-        }
-    } else if (e2 == 31) bits = sign | 0x7F800000u | (mant << 13);
-    else bits = sign | ((uint32_t)(e2 + 112) << 23) | (mant << 13);
-    memcpy(&f, &bits, 4);
-    return f;
-}
 
 void qw4_dequant_row(float *dst, const qw4_mat *m, int row)
 {
@@ -213,7 +194,7 @@ void qw4_dequant_row(float *dst, const qw4_mat *m, int row)
             uint16_t sh;
             float d;
             memcpy(&sh, src + (size_t)b * QT_Q8H_BYTES, 2);
-            d = half_to_f32_c(sh);
+            d = qw4_half_to_f32(sh);
             for (j = 0; j < QT_Q8_BLOCK; j++)
                 dst[b * QT_Q8_BLOCK + j] =
                     d * (float)((const int8_t *)(src + (size_t)b * QT_Q8H_BYTES + 2))[j];
@@ -228,7 +209,7 @@ void qw4_dequant_row(float *dst, const qw4_mat *m, int row)
             uint16_t sh;
             float d;
             memcpy(&sh, q, 2);
-            d = half_to_f32_c(sh);
+            d = qw4_half_to_f32(sh);
             for (j = 0; j < 16; j++) {
                 dst[b * QT_Q4_BLOCK + j] = d * (float)((int)(q[2 + j] & 0x0F) - 8);
                 dst[b * QT_Q4_BLOCK + j + 16] = d * (float)((int)(q[2 + j] >> 4) - 8);
@@ -668,6 +649,7 @@ int qw4_model_load(const char *path, qw4_model *m, char *err, size_t errlen)
     /* meta_off/meta_len come off disk. Every tensor is range-checked below;
      * the metadata blob was not, and every meta_get_* scans it, so a truncated
      * or hand-edited file read past the mapping before the first sanity check. */
+    fprintf(stderr, "qw4: container version %u\n", h->version);
     if (h->meta_off > m->map_size || h->meta_len > m->map_size - h->meta_off) {
         set_err(err, errlen, "metadata out of range"); goto fail;
     }

@@ -44,6 +44,32 @@ uint64_t qw4out_tensor_bytes(int dtype, uint32_t cols, uint64_t rows)
     return rows * qw4out_row_bytes(dtype, cols);
 }
 
+/* f16 scale accounting (see qw4out.h). Updated per block by
+ * f16_scale_for; reported by the converter at the end of a pass. */
+static uint64_t qs_blocks, qs_zero_block, qs_round0_nonzero, qs_subnormal, qs_exact;
+static float qs_min, qs_max;
+
+void qw4out_scale_stats_reset(void)
+{
+    qs_blocks = qs_zero_block = qs_round0_nonzero = qs_subnormal = qs_exact = 0;
+    qs_min = 1e30f;
+    qs_max = 0.0f;
+}
+
+uint64_t qw4out_scale_round0_nonzero(void) { return qs_round0_nonzero; }
+
+void qw4out_print_scale_stats(void)
+{
+    if (!qs_blocks) return;
+    printf("f16 scales: blocks=%llu zero_block=%llu round0_nonzero=%llu "
+           "subnormal=%llu exact=%llu (%.4f) min=%.3g max=%.3g\n",
+           (unsigned long long)qs_blocks, (unsigned long long)qs_zero_block,
+           (unsigned long long)qs_round0_nonzero, (unsigned long long)qs_subnormal,
+           (unsigned long long)qs_exact,
+           qs_blocks ? (double)qs_exact / (double)qs_blocks : 0.0,
+           qs_blocks > qs_zero_block ? (double)qs_min : 0.0, (double)qs_max);
+}
+
 /* fp32 -> fp16, round-to-nearest-even. Scales are finite (amax-derived,
  * floored by the caller), but the conversion is complete: subnormals,
  * overflow to inf and NaN payloads follow IEEE. */
@@ -79,24 +105,36 @@ static uint16_t f32_to_half_rn(float f)
     return (uint16_t)(sign | ((uint32_t)exp << 10) | (hm & 0x3FFu));
 }
 
-static float half_to_f32_w(uint16_t h)
+
+/* Stored scale for one f16 block, with accounting. A zero block
+ * (amax == 0) stores scale 0 and returns 0: callers must not divide by
+ * the result (payload is all zero). A nonzero ideal that rounds to
+ * zero is counted in qs_round0_nonzero (the converter aborts on any)
+ * and floored to the minimum subnormal so the row stays finite until
+ * the abort. Returns the effective (decoded) scale to quantise against. */
+static float f16_scale_for(float d_ideal, int amax_zero, uint16_t *out)
 {
-    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
-    int32_t e2 = (h >> 10) & 0x1F;
-    uint32_t mant = h & 0x3FFu, bits;
-    float f;
-    if (e2 == 0) {
-        if (mant == 0) bits = sign;
-        else {
-            e2 = 1;
-            while (!(mant & 0x400u)) { mant <<= 1; e2--; }
-            mant &= 0x3FFu;
-            bits = sign | ((uint32_t)(e2 + 112) << 23) | (mant << 13);
-        }
-    } else if (e2 == 31) bits = sign | 0x7F800000u | (mant << 13);
-    else bits = sign | ((uint32_t)(e2 + 112) << 23) | (mant << 13);
-    memcpy(&f, &bits, 4);
-    return f;
+    uint16_t sh;
+    float d;
+    qs_blocks++;
+    if (amax_zero) {
+        qs_zero_block++;
+        *out = 0;
+        return 0.0f;
+    }
+    sh = f32_to_half_rn(d_ideal);
+    d = qw4_half_to_f32(sh);
+    if (d == d_ideal) qs_exact++;
+    if ((sh & 0x7C00u) == 0 && (sh & 0x03FFu) != 0) qs_subnormal++;
+    if (d == 0.0f) {
+        qs_round0_nonzero++;
+        sh = 1;
+        d = qw4_half_to_f32(sh);
+    }
+    if (d < qs_min) qs_min = d;
+    if (d > qs_max) qs_max = d;
+    *out = sh;
+    return d;
 }
 
 /* the requantisation rules, copied from gguf2qw4.c's requant_row so both
@@ -137,12 +175,9 @@ int qw4out_requant_row_checked(uint8_t *dst, const float *src, int cols, int dty
              * scale error does not also shift every value. */
             uint8_t *o = dst + (size_t)b * QT_Q8H_BYTES;
             uint16_t sh;
-            d = amax / 127.0f;
-            if (d == 0.0f) d = 1e-8f;
-            sh = f32_to_half_rn(d);
-            d = half_to_f32_w(sh);
-            if (d == 0.0f) { sh = 1; d = half_to_f32_w(sh); }
+            d = f16_scale_for(amax / 127.0f, amax == 0.0f, &sh);
             memcpy(o, &sh, 2);
+            if (d == 0.0f) { memset(o + 2, 0, 32); continue; }
             for (j = 0; j < 32; j++) {
                 float v = row[j] / d;
                 int q = (int)(v + (v >= 0 ? 0.5f : -0.5f));
@@ -153,12 +188,9 @@ int qw4out_requant_row_checked(uint8_t *dst, const float *src, int cols, int dty
         } else if (dtype == QT_Q4H) {
             uint8_t *o = dst + (size_t)b * QT_Q4H_BYTES;
             uint16_t sh;
-            d = amax / 7.0f;
-            if (d == 0.0f) d = 1e-8f;
-            sh = f32_to_half_rn(d);
-            d = half_to_f32_w(sh);
-            if (d == 0.0f) { sh = 1; d = half_to_f32_w(sh); }
+            d = f16_scale_for(amax / 7.0f, amax == 0.0f, &sh);
             memcpy(o, &sh, 2);
+            if (d == 0.0f) { memset(o + 2, 0, 16); continue; }
             for (j = 0; j < 16; j++) {
                 float v0 = row[j] / d, v1 = row[j + 16] / d;
                 int lo = (int)(v0 + (v0 >= 0 ? 0.5f : -0.5f));

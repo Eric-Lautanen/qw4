@@ -44,6 +44,15 @@ void qw4out_requant_row(uint8_t *dst, const float *src, int cols, int dtype);
  * requantiser. Converters should use this and abort naming the tensor. */
 int qw4out_requant_row_checked(uint8_t *dst, const float *src, int cols, int dtype);
 
+/* f16-scale accounting for QT_Q8H/QT_Q4H blocks (converter evidence):
+ * zero blocks (amax==0, stored scale 0), scales that rounded to zero from
+ * a nonzero ideal (must be 0; the converter aborts on any), subnormal
+ * stored scales, exactly-representable scales, and min/max stored scale
+ * over nonzero blocks. Reset at conversion start; print at the end. */
+void     qw4out_scale_stats_reset(void);
+uint64_t qw4out_scale_round0_nonzero(void);
+void     qw4out_print_scale_stats(void);
+
 /* create/truncate the file, write header + metadata + directory.
  * vocab_bytes/merges_bytes are the exact blob sizes (0 allowed only if the
  * caller writes empty blobs). Returns NULL on any error (bad plan, bad

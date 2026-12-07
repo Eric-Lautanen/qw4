@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <string.h> /* qw4_half_to_f32 below */
 
 #define QW4_MAGIC0 'Q'
 #define QW4_VERSION 1      /* default emit version (f32 scales) */
@@ -37,6 +38,28 @@ enum { QT_F32 = 0, QT_Q8 = 1, QT_Q4 = 2, QT_F16 = 3, QT_RAW = 4, QT_Q8H = 5, QT_
  * 34 bytes = 8.5 bpw, 18 bytes = 4.5 bpw. */
 #define QT_Q8H_BYTES 34
 #define QT_Q4H_BYTES 18
+
+/* fp16 -> fp32 widening: the single definition of the f16 bit format for
+ * QT_F16 values and f16 block scales (kernels, container, converters). */
+static inline float qw4_half_to_f32(uint16_t h)
+{
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    int32_t e2 = (h >> 10) & 0x1F;
+    uint32_t mant = h & 0x3FFu, bits;
+    float f;
+    if (e2 == 0) {
+        if (mant == 0) bits = sign;
+        else {
+            e2 = 1;
+            while (!(mant & 0x400u)) { mant <<= 1; e2--; }
+            mant &= 0x3FFu;
+            bits = sign | ((uint32_t)(e2 + 112) << 23) | (mant << 13);
+        }
+    } else if (e2 == 31) bits = sign | 0x7F800000u | (mant << 13);
+    else bits = sign | ((uint32_t)(e2 + 112) << 23) | (mant << 13);
+    memcpy(&f, &bits, 4);
+    return f;
+}
 
 typedef struct {
     char     name[QW4_NAME_MAX];

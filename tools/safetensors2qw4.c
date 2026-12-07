@@ -1454,19 +1454,6 @@ static int build_meta(const hf_cfg *cfg, char *buf, size_t cap, size_t *out_len)
 typedef int (*row_reader)(void *ctx, int src, uint64_t row0, uint64_t nrows,
                           float *dst, uint32_t cols);
 
-static float half_to_f32(uint16_t h)
-{
-    uint32_t sign = (uint32_t)(h >> 15) << 31;
-    uint32_t exp = (h >> 10) & 0x1f;
-    uint32_t mant = h & 0x3ff;
-    uint32_t bits;
-    float f;
-    if (exp == 31) bits = sign | (0xffu << 23) | (mant << 13);
-    else if (exp == 0) bits = sign | (mant << 13);
-    else               bits = sign | (exp << 23) | (mant << 13);
-    memcpy(&f, &bits, 4);
-    return f;
-}
 
 typedef struct {
     FILE   *sh[MAX_SHARD];
@@ -1559,7 +1546,7 @@ static int read_rows_file(void *ctx, int src, uint64_t row0, uint64_t nrows,
     } else if (t->dtype == STD_F16) {
         for (i = 0; i < n; i++) {
             uint16_t h = (uint16_t)(fr->scratch[2 * i] | (fr->scratch[2 * i + 1] << 8));
-            dst[i] = half_to_f32(h);
+            dst[i] = qw4_half_to_f32(h);
         }
     }
     return 0;
@@ -1596,25 +1583,6 @@ static int copy_stream(qw4out *w, FILE *in, uint64_t expect)
     return done == expect ? 0 : -1;
 }
 
-static float half_to_f32_local(uint16_t h)
-{
-    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
-    int32_t e2 = (h >> 10) & 0x1F;
-    uint32_t mant = h & 0x3FFu, bits;
-    float f;
-    if (e2 == 0) {
-        if (mant == 0) bits = sign;
-        else {
-            e2 = 1;
-            while (!(mant & 0x400u)) { mant <<= 1; e2--; }
-            mant &= 0x3FFu;
-            bits = sign | ((uint32_t)(e2 + 112) << 23) | (mant << 13);
-        }
-    } else if (e2 == 31) bits = sign | 0x7F800000u | (mant << 13);
-    else bits = sign | ((uint32_t)(e2 + 112) << 23) | (mant << 13);
-    memcpy(&f, &bits, 4);
-    return f;
-}
 
 /* inverse of qw4out_requant_row, for the per-tensor error report */
 static void dequant_row_local(float *dst, const uint8_t *src, int cols, int dtype)
@@ -1635,7 +1603,7 @@ static void dequant_row_local(float *dst, const uint8_t *src, int cols, int dtyp
             uint16_t sh;
             float d;
             memcpy(&sh, blk, 2);
-            d = half_to_f32_local(sh);
+            d = qw4_half_to_f32(sh);
             for (j = 0; j < 32; j++)
                 dst[b * 32 + j] = d * (float)((const int8_t *)(blk + 2))[j];
         }
@@ -1645,7 +1613,7 @@ static void dequant_row_local(float *dst, const uint8_t *src, int cols, int dtyp
             uint16_t sh;
             float d;
             memcpy(&sh, blk, 2);
-            d = half_to_f32_local(sh);
+            d = qw4_half_to_f32(sh);
             for (j = 0; j < 16; j++) {
                 uint8_t byte = blk[2 + j];
                 dst[b * 32 + j] = d * (float)((int)(byte & 15) - 8);
@@ -1697,6 +1665,7 @@ static int convert_plan(otensor2 *plan, int nplan, row_reader rd, void *rctx,
                        conv_f16scales ? QW4_VERSION_F16 : QW4_VERSION);
     free(qt);
     if (!w) { printf("cannot create %s\n", outpath); return -1; }
+    qw4out_scale_stats_reset();
 
     fbuf = (float *)malloc((size_t)maxcols * 4 * CHUNK_ROWS);
     obuf = (uint8_t *)malloc((size_t)maxcols * 4 + 64);
@@ -1775,6 +1744,11 @@ static int convert_plan(otensor2 *plan, int nplan, row_reader rd, void *rctx,
         }
         if (o->dtype != QT_F32)
             printf("    relRMSE %.6f\n", ref2 > 0 ? sqrt(err2 / ref2) : 0.0);
+        if (qw4out_scale_round0_nonzero() > 0) {
+            printf("FAIL: %llu f16 scale(s) rounded to zero from nonzero ideals (first in %s)\n",
+                   (unsigned long long)qw4out_scale_round0_nonzero(), o->name);
+            goto done;
+        }
         fflush(stdout);
     }
 
@@ -1783,6 +1757,7 @@ static int convert_plan(otensor2 *plan, int nplan, row_reader rd, void *rctx,
     if (qw4out_next(w) != 0) { printf("write failed (merges align)\n"); goto done; }
     if (blobm && copy_stream(w, blobm, mbytes) != 0) { printf("merges blob copy failed\n"); goto done; }
 
+    qw4out_print_scale_stats();
     printf("wrote %s (%.2f GB)\n", outpath, (double)qw4out_file_size(w) / 1e9);
     rc = 0;
 done:
