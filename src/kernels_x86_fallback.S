@@ -835,10 +835,8 @@ FUNC(qw4_dot_q8h_avx2_nofma, .-qw4_dot_q8h_avx2_nofma)
     imul    r10, rax, 34
     mov     r9, rax
     shl     r9, 7                   /* x byte offset = block * 128 */
-    movzx  r8d, word ptr [rsi + r10]
-    vmovd   xmm5, r8d
-    vcvtph2ps xmm5, xmm5
-    vbroadcastss ymm5, xmm5         /* d */
+    vcvtph2ps xmm5, qword ptr [rsi + r10]
+    vbroadcastss ymm5, xmm5         /* d (m64 load: scale is the low half) */
     vpmovsxbd ymm1, qword ptr [rsi + r10 + 2]
     vpmovsxbd ymm2, qword ptr [rsi + r10 + 10]
     vpmovsxbd ymm3, qword ptr [rsi + r10 + 18]
@@ -926,9 +924,7 @@ FUNC(qw4_dot_q4h_avx2_nofma, .-qw4_dot_q4h_avx2_nofma)
     vmulps  ymm4, ymm4, [rdi + r9 + 96]
     vaddps  ymm5, ymm5, ymm4
     vaddps  ymm5, ymm5, ymm1        /* both halves, still unscaled */
-    movzx  r8d, word ptr [rsi + r10]
-    vmovd   xmm1, r8d
-    vcvtph2ps xmm1, xmm1
+    vcvtph2ps xmm1, qword ptr [rsi + r10]
     vbroadcastss ymm1, xmm1         /* d, converted last (as in q4) */
     vmulps  ymm5, ymm5, ymm1
     vaddps  ymm0, ymm0, ymm5

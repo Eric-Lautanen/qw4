@@ -256,10 +256,8 @@ FUNC(qw4_dot_q8h_avx2, .-qw4_dot_q8h_avx2)
     prefetcht0 [rsi + r10 + 512]
     mov     r9, rax
     shl     r9, 7                   /* x byte offset = block * 128 */
-    movzx  r8d, word ptr [rsi + r10]
-    vmovd   xmm5, r8d
-    vcvtph2ps xmm5, xmm5
-    vbroadcastss ymm5, xmm5         /* d */
+    vcvtph2ps xmm5, qword ptr [rsi + r10]
+    vbroadcastss ymm5, xmm5         /* d (m64 load: scale is the low half) */
     vpmovsxbd ymm1, qword ptr [rsi + r10 + 2]
     vpmovsxbd ymm2, qword ptr [rsi + r10 + 10]
     vpmovsxbd ymm3, qword ptr [rsi + r10 + 18]
@@ -348,9 +346,7 @@ FUNC(qw4_dot_q4h_avx2, .-qw4_dot_q4h_avx2)
     vmulps  ymm4, ymm4, [rdi + r9 + 96]
     vaddps  ymm5, ymm5, ymm4
     vaddps  ymm5, ymm5, ymm1        /* both halves, still unscaled */
-    movzx  r8d, word ptr [rsi + r10]
-    vmovd   xmm4, r8d
-    vcvtph2ps xmm4, xmm4
+    vcvtph2ps xmm4, qword ptr [rsi + r10]
     vbroadcastss ymm4, xmm4         /* d, converted last (as in q4) */
     vfmadd231ps ymm0, ymm5, ymm4    /* ONE FMA on the loop-carried chain */
     inc     eax
@@ -943,9 +939,7 @@ FUNC(qw4_dot_q8h_avx512, .-qw4_dot_q8h_avx512)
     prefetcht0 [rsi + r10 + 512]
     mov     r9, rax
     shl     r9, 7
-    movzx  r8d, word ptr [rsi + r10]
-    vmovd   xmm5, r8d
-    vcvtph2ps xmm5, xmm5
+    vcvtph2ps xmm5, qword ptr [rsi + r10]
     vbroadcastss zmm5, xmm5
     vpmovsxbd zmm1, xmmword ptr [rsi + r10 + 2]
     vpmovsxbd zmm2, xmmword ptr [rsi + r10 + 18]
@@ -1002,9 +996,7 @@ FUNC(qw4_dot_q4h_avx512, .-qw4_dot_q4h_avx512)
     prefetcht0 [rsi + r10 + 384]
     mov     r9, rax
     shl     r9, 7
-    movzx  r8d, word ptr [rsi + r10]
-    vmovd   xmm5, r8d
-    vcvtph2ps xmm5, xmm5
+    vcvtph2ps xmm5, qword ptr [rsi + r10]
     vbroadcastss zmm5, xmm5
     vpmovzxbd zmm2, xmmword ptr [rsi + r10 + 2]
     vpandd  zmm3, zmm2, zmm16
