@@ -351,6 +351,20 @@ static int cmd_run(int argc, char **argv)
     rng = sp.seed;
     recent = (uint8_t *)calloc((size_t)m.cfg.vocab, 1);
     if (!recent) { fprintf(stderr, "qw4: oom\n"); return 1; }
+    FILE *dumpf = NULL;
+    {   /* QW4_DUMP_TOKENS=<path>: exact id sequence (prompt count first,
+         * then prompt ids, then generated ids) for offline draft
+         * acceptance simulation. Measurement only. */
+        const char *dp = getenv("QW4_DUMP_TOKENS");
+        if (dp) {
+            dumpf = fopen(dp, "w");
+            if (dumpf) {
+                int di;
+                fprintf(dumpf, "%d\n", nids);
+                for (di = 0; di < nids; di++) fprintf(dumpf, "%d\n", ids[di]);
+            }
+        }
+    }
 
     for (i = 0; i < ngen; i++) {
         float *lg = NULL;
@@ -367,6 +381,7 @@ static int cmd_run(int argc, char **argv)
             fflush(stdout);
         }
         produced++;
+        if (dumpf) fprintf(dumpf, "%d\n", next);
         if (next == (int)m.token_eos) break;
         if (qw4_forward(st, next, &lg) != 0) break;
     }
@@ -390,6 +405,7 @@ static int cmd_run(int argc, char **argv)
                    100.0 * (double)h / (double)(h + mi ? h + mi : 1),
                    (unsigned long long)(h + mi), br / 1073741824.0, sl);
     }
+    if (dumpf) fclose(dumpf);
     qw4_state_free(st);
     qw4_model_free(&m);
     qw4_pool_shutdown();
