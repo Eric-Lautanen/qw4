@@ -25,46 +25,75 @@ static void fill_lcg(float *x, int n, uint32_t *s)
     }
 }
 
-/* variant B2: dequantise each row once, dot all tokens */
-static void run_deq_once(float *out, size_t ostride, const qw4_mat *m,
-                         const float *x, size_t xstride, int n,
-                         float *rowbuf)
+/* variants B2/B run on the same thread pool as matvec_multi so the
+ * comparison isolates loop order + dequant sharing, not threading. */
+typedef struct {
+    const qw4_mat *m;
+    const float *x;
+    size_t xs;
+    float *out;
+    size_t os;
+    int n;
+} btask;
+
+static void deq1_worker(void *ctx, int t)
 {
-    int r, i, j;
-    for (r = 0; r < m->rows; r++) {
-        qw4_dequant_row(rowbuf, m, r);
-        for (i = 0; i < n; i++) {
-            const float *xv = x + (size_t)i * xstride;
+    btask *b = (btask *)ctx;
+    int nt = qw4_pool_threads(), r, i, j;
+    float *rowbuf = (float *)malloc((size_t)b->m->cols * sizeof(float));
+    if (!rowbuf) return;
+    for (r = t; r < b->m->rows; r += nt) {
+        qw4_dequant_row(rowbuf, b->m, r);
+        for (i = 0; i < b->n; i++) {
+            const float *xv = b->x + (size_t)i * b->xs;
             float acc = 0.0f;
-            for (j = 0; j < m->cols; j++) acc += rowbuf[j] * xv[j];
-            out[(size_t)i * ostride + (size_t)r] = acc;
+            for (j = 0; j < b->m->cols; j++) acc += rowbuf[j] * xv[j];
+            b->out[(size_t)i * b->os + (size_t)r] = acc;
         }
     }
+    free(rowbuf);
 }
 
-/* variant B: tiled 8 rows x 8 tokens over the dequantised block */
-static void run_tiled(float *out, size_t ostride, const qw4_mat *m,
-                      const float *x, size_t xstride, int n, float *blk)
+static void run_deq_once(float *out, size_t ostride, const qw4_mat *m,
+                         const float *x, size_t xstride, int n)
 {
-    int r0, i, rr, j;
-    const int RB = 8, TB = 8;
-    for (r0 = 0; r0 + RB <= m->rows; r0 += RB) {
-        int tb;
-        for (rr = 0; rr < RB; rr++)
-            qw4_dequant_row(blk + (size_t)rr * (size_t)m->cols, m, r0 + rr);
-        for (tb = 0; tb < n; tb += TB) {
-            int t2 = tb + TB < n ? tb + TB : n;
-            for (rr = 0; rr < RB; rr++) {
-                const float *wv = blk + (size_t)rr * (size_t)m->cols;
+    btask b;
+    b.m = m; b.x = x; b.xs = xstride; b.out = out; b.os = ostride; b.n = n;
+    qw4_parallel_for(qw4_pool_threads(), deq1_worker, &b);
+}
+
+static void tiled_worker(void *ctx, int t)
+{
+    btask *b = (btask *)ctx;
+    int nt = qw4_pool_threads(), nb = b->m->rows / 8, blk, i, rr, j;
+    float *blkbuf = (float *)malloc((size_t)8 * (size_t)b->m->cols * sizeof(float));
+    if (!blkbuf) return;
+    for (blk = t; blk < nb; blk += nt) {
+        int r0 = blk * 8, tb;
+        for (rr = 0; rr < 8; rr++)
+            qw4_dequant_row(blkbuf + (size_t)rr * (size_t)b->m->cols, b->m, r0 + rr);
+        for (tb = 0; tb < b->n; tb += 8) {
+            int t2 = tb + 8 < b->n ? tb + 8 : b->n;
+            for (rr = 0; rr < 8; rr++) {
+                const float *wv = blkbuf + (size_t)rr * (size_t)b->m->cols;
                 for (i = tb; i < t2; i++) {
-                    const float *xv = x + (size_t)i * xstride;
+                    const float *xv = b->x + (size_t)i * b->xs;
                     float acc = 0.0f;
-                    for (j = 0; j < m->cols; j++) acc += wv[j] * xv[j];
-                    out[(size_t)i * ostride + (size_t)(r0 + rr)] = acc;
+                    for (j = 0; j < b->m->cols; j++) acc += wv[j] * xv[j];
+                    b->out[(size_t)i * b->os + (size_t)(r0 + rr)] = acc;
                 }
             }
         }
     }
+    free(blkbuf);
+}
+
+static void run_tiled(float *out, size_t ostride, const qw4_mat *m,
+                      const float *x, size_t xstride, int n)
+{
+    btask b;
+    b.m = m; b.x = x; b.xs = xstride; b.out = out; b.os = ostride; b.n = n;
+    qw4_parallel_for(qw4_pool_threads(), tiled_worker, &b);
 }
 
 static double bench_one(const char *name, const qw4_mat *m, int nthreads, int reps)
@@ -74,12 +103,10 @@ static double bench_one(const char *name, const qw4_mat *m, int nthreads, int re
     float *oa = (float *)malloc((size_t)n * (size_t)m->rows * sizeof(float));
     float *ob = (float *)malloc((size_t)n * (size_t)m->rows * sizeof(float));
     float *oc = (float *)malloc((size_t)n * (size_t)m->rows * sizeof(float));
-    float *rowbuf = (float *)malloc((size_t)m->cols * sizeof(float));
-    float *blk = (float *)malloc((size_t)8 * (size_t)m->cols * sizeof(float));
     uint32_t seed = 12345;
     double ta = 0, tb = 0, tc = 0, md = 0, scale = 0;
     int i;
-    if (!x || !oa || !ob || !oc || !rowbuf || !blk) return -1;
+    if (!x || !oa || !ob || !oc) return -1;
     fill_lcg(x, n * m->cols, &seed);
     /* rows must be a multiple of 8 for the tiled variant; all proj
      * shapes in this model are (checked by the caller printout) */
@@ -89,10 +116,10 @@ static double bench_one(const char *name, const qw4_mat *m, int nthreads, int re
         qw4_matvec_multi(oa, (size_t)m->rows, m, x, (size_t)m->cols, n, 0, m->rows);
         t1 = qw4_time_ms(); ta += t1 - t0;
         t0 = qw4_time_ms();
-        run_deq_once(ob, (size_t)m->rows, m, x, (size_t)m->cols, n, rowbuf);
+        run_deq_once(ob, (size_t)m->rows, m, x, (size_t)m->cols, n);
         t1 = qw4_time_ms(); tb += t1 - t0;
         t0 = qw4_time_ms();
-        run_tiled(oc, (size_t)m->rows, m, x, (size_t)m->cols, n, blk);
+        run_tiled(oc, (size_t)m->rows, m, x, (size_t)m->cols, n);
         t1 = qw4_time_ms(); tc += t1 - t0;
     }
     for (i = 0; i < n * m->rows; i++) {
@@ -105,7 +132,7 @@ static double bench_one(const char *name, const qw4_mat *m, int nthreads, int re
     printf("%-28s rows=%5d cols=%5d dt=%d  multi %.3f ms  deq1 %.3f ms (x%.2f)  tiled %.3f ms (x%.2f)  maxdiff %.2e (scales %.1f)\n",
            name, m->rows, m->cols, m->dtype,
            ta / reps, tb / reps, ta / tb, tc / reps, ta / tc, md, scale);
-    free(x); free(oa); free(ob); free(oc); free(rowbuf); free(blk);
+    free(x); free(oa); free(ob); free(oc);
     return ta / tc;
 }
 
