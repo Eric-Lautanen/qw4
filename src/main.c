@@ -229,7 +229,7 @@ static int cmd_run(int argc, char **argv)
         static const char *const known[] = {
             "--prompt", "--prompt-file", "--tokens", "--ctx", "--threads", "-t",
             "--temp", "--top-k", "--top-p", "--seed", "--expert-cache",
-            "--expert-slots", "--prefill-batch", NULL
+            "--expert-slots", "--prefill-batch", "--experts-used", NULL
         };
         int k;
         for (k = 3; k < argc; k++) {
@@ -247,6 +247,20 @@ static int cmd_run(int argc, char **argv)
      * Same rule the plan prints below, from the same probe, so a run and its
      * plan cannot disagree about the GPU. */
     qw4_gpu_accel_auto(qw4_hw_gpu_useful(&hw));
+    {   /* --experts-used N: load-time override, see container.c. Set it
+         * before the load so buffers sized from cfg see the value. */
+        int eu = arg_int(argc, argv, "--experts-used", 0);
+        if (eu > 0) {
+            char val[16], eq[40];
+            snprintf(val, sizeof(val), "%d", eu);
+            snprintf(eq, sizeof(eq), "QW4_EXPERTS_USED=%s", val);
+#ifdef _WIN32
+            _putenv(eq);
+#else
+            setenv("QW4_EXPERTS_USED", val, 1);
+#endif
+        }
+    }
     if (qw4_model_load(path, &m, err, sizeof(err)) != 0) {
         fprintf(stderr, "qw4: %s\n", err);
         return 1;

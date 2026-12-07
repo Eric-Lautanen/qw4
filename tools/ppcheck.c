@@ -29,6 +29,7 @@ int main(int argc, char **argv)
     int *ids, nids, max_tok = 512, nthreads = 8, i, scored = 0;
     int vocab;
     double nll = 0.0, t0, t1;
+    FILE *pf = NULL; /* QW4_PPCHECK_PERTOKEN=<path>: per-token NLL dump */
 
     if (argc < 3) {
         printf("usage: qw4-ppcheck <model.qw4> <text.txt> [max_tokens] [threads]\n");
@@ -81,6 +82,7 @@ int main(int argc, char **argv)
     st = qw4_state_new(&m, nthreads, nids + 16, err, sizeof(err));
     if (!st) { fprintf(stderr, "qw4-ppcheck: %s\n", err); return 1; }
 
+    { const char *pp = getenv("QW4_PPCHECK_PERTOKEN"); if (pp) pf = fopen(pp, "w"); }
     t0 = qw4_time_ms();
     for (i = 0; i + 1 < nids; i++) {
         float *lg = NULL;
@@ -92,10 +94,15 @@ int main(int argc, char **argv)
         for (j = 0; j < vocab; j++) if ((double)lg[j] > mx) mx = lg[j];
         sum = 0.0;
         for (j = 0; j < vocab; j++) sum += exp((double)lg[j] - mx);
-        nll += (mx + log(sum)) - (double)lg[target];
+        {
+            double tok_nll = (mx + log(sum)) - (double)lg[target];
+            nll += tok_nll;
+            if (pf) fprintf(pf, "%.6f\n", tok_nll);
+        }
         scored++;
     }
     t1 = qw4_time_ms();
+    if (pf) fclose(pf);
 
     printf("%s\n  text=%s tokens=%d scored=%d threads=%d\n", path, textpath,
            nids, scored, nthreads);

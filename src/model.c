@@ -923,6 +923,28 @@ static void sa_forward(qw4_state *s, int l)
 /* ---------------- mixture of experts ---------------- */
 typedef struct { float w; int e; } route;
 
+/* DROPMASS probe (env QW4_DROPMASS=1): per-layer mean dropped routing
+ * mass at k=6 (1 - sum of the six largest pre-renorm probabilities over
+ * all experts), accumulated over every routed token and printed at
+ * exit. Screens which layers could take k=6 at ~zero routing weight.
+ * Measurement only; the branch is one predictable check when unset. */
+static double dm_sum[128];
+static double dm_sum8[128];
+static long dm_n[128];
+static int dm_on = -1;
+static void dm_print(void)
+{
+    int l;
+    for (l = 0; l < 128; l++)
+        if (dm_n[l]) {
+            double top6 = 1.0 - dm_sum[l] / (double)dm_n[l];
+            double top8 = dm_sum8[l] / (double)dm_n[l];
+            fprintf(stderr, "DROPMASS layer=%d mean=%.5f top8=%.5f rel78=%.5f n=%ld\n",
+                    l, dm_sum[l] / (double)dm_n[l], top8,
+                    top8 > 0 ? (top8 - top6) / top8 : 0.0, dm_n[l]);
+        }
+}
+
 static int moe_route(qw4_state *s, int l, const float *xn, route *top)
 {
     const qw4_model *m = s->m;
@@ -948,6 +970,32 @@ static int moe_route(qw4_state *s, int l, const float *xn, route *top)
         int worst = 0;
         for (i = 1; i < k; i++) if (top[i].w < top[worst].w) worst = i;
         if (p > top[worst].w) { top[worst].w = p; top[worst].e = e; }
+    }
+    if (dm_on < 0) {
+        dm_on = getenv("QW4_DROPMASS") ? 1 : 0;
+        if (dm_on) atexit(dm_print);
+    }
+    if (dm_on && l >= 0 && l < 128) {
+        float top6 = 0.0f;
+        int t, e2;
+        for (t = 0; t < 6; t++) {
+            float best = -1.0f;
+            for (e2 = 0; e2 < ne; e2++) {
+                float p = s->router[e2] / sum;
+                if (p > best) best = p;
+            }
+            top6 += best;
+            for (e2 = 0; e2 < ne; e2++)
+                if (s->router[e2] / sum == best) { s->router[e2] = 0.0f; break; }
+        }
+        dm_sum[l] += 1.0 - (double)top6;
+        {
+            double t8 = 0.0;
+            int i2;
+            for (i2 = 0; i2 < k; i2++) t8 += (double)top[i2].w;
+            dm_sum8[l] += t8;
+        }
+        dm_n[l]++;
     }
     {   /* renormalise the selected routing weights */
         float tot = 0.0f;

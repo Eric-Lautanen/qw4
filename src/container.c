@@ -637,6 +637,16 @@ int qw4_model_load(const char *path, qw4_model *m, char *err, size_t errlen)
         c->sparse_budget  = meta_get_int(m->meta, m->meta_len, "sparse_budget", 2048);
         c->n_expert       = meta_get_int(m->meta, m->meta_len, "n_expert", 256);
         c->n_expert_used  = meta_get_int(m->meta, m->meta_len, "n_expert_used", 8);
+        {   /* QW4_EXPERTS_USED: sweep knob for expert-count A/Bs (CI flag
+             * --experts-used sets it pre-load in main.c). Capped at 32
+             * because every route buffer is sized 32 wide, and at
+             * n_expert; out-of-range values are ignored. */
+            const char *eu = getenv("QW4_EXPERTS_USED");
+            if (eu) {
+                int v = atoi(eu);
+                if (v >= 1 && v <= 32 && v <= c->n_expert) c->n_expert_used = v;
+            }
+        }
         c->n_shared_expert= meta_get_int(m->meta, m->meta_len, "n_shared_expert", 1);
         c->moe_ff         = meta_get_int(m->meta, m->meta_len, "moe_ff", 512);
         c->ngram_layer    = meta_get_int(m->meta, m->meta_len, "ngram_layer", 2);
