@@ -431,23 +431,51 @@ double qw4_kv_bytes(const qw4_state *s)
     return per_tok * s->n_ctx;
 }
 
-#define SNAP_WR(p, n) do { if (fwrite((p), 1, (n), f) != (size_t)(n)) goto fail; } while (0)
-#define SNAP_RD(p, n) do { if (fread((p), 1, (n), f) != (size_t)(n)) goto fail; } while (0)
+typedef struct {
+    FILE *f;          /* file-backed when non-NULL */
+    uint8_t *buf;     /* memory-backed otherwise (growable on write) */
+    size_t len, cap, pos;
+} snapio;
 
-int qw4_state_snapshot(const qw4_state *s, const char *path, char *err, size_t errlen)
+static int snap_put(snapio *io, const void *p, size_t n)
+{
+    if (io->f) return fwrite(p, 1, n, io->f) == n ? 0 : -1;
+    if (io->pos + n > io->cap) {
+        size_t nc = io->cap ? io->cap : (1u << 20);
+        uint8_t *nb;
+        while (nc < io->pos + n) nc *= 2;
+        nb = (uint8_t *)realloc(io->buf, nc);
+        if (!nb) return -1;
+        io->buf = nb;
+        io->cap = nc;
+    }
+    memcpy(io->buf + io->pos, p, n);
+    io->pos += n;
+    if (io->pos > io->len) io->len = io->pos;
+    return 0;
+}
+
+static int snap_get(snapio *io, void *p, size_t n)
+{
+    if (io->f) return fread(p, 1, n, io->f) == n ? 0 : -1;
+    if (io->pos + n > io->len) return -1;
+    memcpy(p, io->buf + io->pos, n);
+    io->pos += n;
+    return 0;
+}
+
+#define SNAP_WR(p, n) do { if (snap_put(io, (p), (n)) != 0) goto fail; } while (0)
+#define SNAP_RD(p, n) do { if (snap_get(io, (p), (n)) != 0) goto fail; } while (0)
+
+static int snapshot_core(const qw4_state *s, snapio *io, char *err, size_t errlen)
 {
     const qw4_config *c = &s->m->cfg;
-    FILE *f = fopen(path, "wb");
     uint32_t hdr[10];
     int l, convlen = c->gdn_conv > 0 ? c->gdn_conv : 1;
     size_t sn = (size_t)c->n_gdn_v_heads * (size_t)c->gdn_head_dim * (size_t)c->gdn_head_dim;
     size_t ch = (size_t)(2 * c->n_gdn_qk_heads * c->gdn_head_dim +
                          c->n_gdn_v_heads * c->gdn_head_dim) * (size_t)convlen;
     size_t kvd = (size_t)c->n_kv_heads * (size_t)c->head_dim;
-    if (!f) {
-        if (err && errlen) snprintf(err, errlen, "cannot open snapshot %s", path);
-        return -1;
-    }
     hdr[0] = 0x32535751u; /* "QWS2" */
     hdr[1] = (uint32_t)s->pos;
     hdr[2] = (uint32_t)c->n_layer;
@@ -482,31 +510,54 @@ int qw4_state_snapshot(const qw4_state *s, const char *path, char *err, size_t e
             SNAP_WR(s->sa[l].idxk, (size_t)s->pos * (size_t)c->idx_head_dim * sizeof(float));
         }
     }
-    if (fclose(f) != 0) {
-        if (err && errlen) snprintf(err, errlen, "snapshot close failed");
-        return -1;
-    }
     return 0;
 fail:
     if (err && errlen) snprintf(err, errlen, "snapshot write failed");
-    fclose(f);
     return -1;
 }
 
-int qw4_state_restore(qw4_state *s, const char *path, const int *ids, int nids, char *err, size_t errlen)
+int qw4_state_snapshot(const qw4_state *s, const char *path, char *err, size_t errlen)
+{
+    FILE *f = fopen(path, "wb");
+    int rc;
+    if (!f) {
+        if (err && errlen) snprintf(err, errlen, "cannot open snapshot %s", path);
+        return -1;
+    }
+    {
+        snapio io;
+        memset(&io, 0, sizeof(io));
+        io.f = f;
+        rc = snapshot_core(s, &io, err, errlen);
+    }
+    if (fclose(f) != 0 && rc == 0) {
+        if (err && errlen) snprintf(err, errlen, "snapshot close failed");
+        rc = -1;
+    }
+    return rc;
+}
+
+int qw4_state_snapshot_mem(const qw4_state *s, uint8_t **out, size_t *outlen)
+{
+    snapio io;
+    int rc;
+    memset(&io, 0, sizeof(io));
+    rc = snapshot_core(s, &io, NULL, 0);
+    if (rc != 0) { free(io.buf); return -1; }
+    *out = io.buf;
+    *outlen = io.len;
+    return 0;
+}
+
+static int restore_core(qw4_state *s, snapio *io, const int *ids, int nids, char *err, size_t errlen)
 {
     const qw4_config *c = &s->m->cfg;
-    FILE *f = fopen(path, "rb");
     uint32_t hdr[10];
     int l, pos, convlen = c->gdn_conv > 0 ? c->gdn_conv : 1;
     size_t sn = (size_t)c->n_gdn_v_heads * (size_t)c->gdn_head_dim * (size_t)c->gdn_head_dim;
     size_t ch = (size_t)(2 * c->n_gdn_qk_heads * c->gdn_head_dim +
                          c->n_gdn_v_heads * c->gdn_head_dim) * (size_t)convlen;
     size_t kvd = (size_t)c->n_kv_heads * (size_t)c->head_dim;
-    if (!f) {
-        if (err && errlen) snprintf(err, errlen, "cannot open snapshot %s", path);
-        return -1;
-    }
     SNAP_RD(hdr, sizeof(hdr));
     pos = (int)hdr[1];
     {
@@ -518,7 +569,6 @@ int qw4_state_restore(qw4_state *s, const char *path, const int *ids, int nids, 
         }
         if (hdr[8] != mh) {
             if (err && errlen) snprintf(err, errlen, "snapshot meta hash mismatch");
-            fclose(f);
             return -1;
         }
     }
@@ -526,15 +576,13 @@ int qw4_state_restore(qw4_state *s, const char *path, const int *ids, int nids, 
         (int)hdr[3] != (s->hc > 0 ? s->hc_dim : 0) ||
         (int)hdr[5] != s->m->lm_head.rows || pos < 0 || pos > s->n_ctx || pos > nids ||
         (int)hdr[4] != (s->ple_hist ? s->hc_dim * PLE_HIST : 0) ||
-        (uint64_t)hdr[6] | ((uint64_t)hdr[7] << 32) != (uint64_t)s->m->map_size) {
+        (((uint64_t)hdr[6] | ((uint64_t)hdr[7] << 32)) != (uint64_t)s->m->map_size)) {
         if (err && errlen) snprintf(err, errlen, "snapshot header mismatch");
-        fclose(f);
         return -1;
     }
     SNAP_RD(s->hist, (size_t)pos * sizeof(int));
     if (memcmp(s->hist, ids, (size_t)pos * sizeof(int)) != 0) {
         if (err && errlen) snprintf(err, errlen, "snapshot prefix does not match prompt");
-        fclose(f);
         return -2;
     }
     if (s->hc > 0 && s->res) SNAP_RD(s->res, (size_t)s->hc_dim * sizeof(float));
@@ -551,13 +599,39 @@ int qw4_state_restore(qw4_state *s, const char *path, const int *ids, int nids, 
             SNAP_RD(s->sa[l].idxk, (size_t)pos * (size_t)c->idx_head_dim * sizeof(float));
         }
     }
-    fclose(f);
     s->pos = pos;
     return pos;
 fail:
     if (err && errlen) snprintf(err, errlen, "snapshot read failed");
-    fclose(f);
     return -1;
+}
+
+int qw4_state_restore(qw4_state *s, const char *path, const int *ids, int nids, char *err, size_t errlen)
+{
+    FILE *f = fopen(path, "rb");
+    int rc;
+    if (!f) {
+        if (err && errlen) snprintf(err, errlen, "cannot open snapshot %s", path);
+        return -1;
+    }
+    {
+        snapio io;
+        memset(&io, 0, sizeof(io));
+        io.f = f;
+        rc = restore_core(s, &io, ids, nids, err, errlen);
+    }
+    fclose(f);
+    return rc;
+}
+
+int qw4_state_restore_mem(qw4_state *s, const uint8_t *buf, size_t len, const int *ids, int nids, char *err, size_t errlen)
+{
+    snapio io;
+    memset(&io, 0, sizeof(io));
+    io.buf = (uint8_t *)buf;
+    io.len = len;
+    io.cap = len;
+    return restore_core(s, &io, ids, nids, err, errlen);
 }
 
 #undef SNAP_WR

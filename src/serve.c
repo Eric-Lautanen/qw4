@@ -138,6 +138,10 @@ typedef struct {
     int            n_threads, n_ctx;
     uint64_t       loaded_at;
     uint64_t       load_ms;
+    uint8_t       *snap;        /* prompt-end snapshot (mem format), or NULL */
+    size_t         snap_len;
+    int           *snap_ids;    /* prompt ids the snapshot was taken at */
+    int            snap_pos;
 } slot;
 
 typedef struct {
@@ -204,6 +208,8 @@ static void slot_clear(slot *S)
 {
     if (S->state) { qw4_state_free(S->state); S->state = NULL; }
     if (S->tok) { qw4_tok_free(S->tok); S->tok = NULL; }
+    free(S->snap); S->snap = NULL; S->snap_len = 0;
+    free(S->snap_ids); S->snap_ids = NULL; S->snap_pos = 0;
     if (S->state_kind != SLOT_EMPTY) qw4_model_free(&S->model);
     S->state_kind = SLOT_EMPTY;
     S->id[0] = '\0';
@@ -514,12 +520,20 @@ static int gen_run(slot *S, genjob *j, qw4_conn *c, sbuf *out_text)
     if (j->max_tokens > S->n_ctx - j->n_ids) j->max_tokens = S->n_ctx - j->n_ids;
     if (j->max_tokens < 1) j->max_tokens = 1;
 
-    /* Prefix reuse: if the live state already consumed exactly this
-     * prompt's first tokens (hist matches), skip re-forwarding them.
-     * Exact by construction - same state object, nothing restored from
-     * elsewhere. Any mismatch resets and runs the full prefill. */
+    /* Prefix reuse, in order: (1) prompt-end snapshot from the previous
+     * request (restore + forward only the suffix; the GDN recurrence
+     * cannot be truncated, so this fires only when the new prompt
+     * extends the snapshot exactly); (2) live-state hist match;
+     * (3) reset + full prefill. All paths are exact. */
     int start = 0;
-    {
+    if (S->snap && S->snap_ids && S->snap_pos > 0 && S->snap_pos < j->n_ids &&
+        memcmp(j->ids, S->snap_ids, (size_t)S->snap_pos * sizeof(int)) == 0) {
+        int rp = qw4_state_restore_mem(S->state, S->snap, S->snap_len,
+                                       S->snap_ids, S->snap_pos, NULL, 0);
+        if (rp == S->snap_pos) start = rp;
+        else qw4_reset(S->state);
+    }
+    if (start == 0) {
         const int *hist = qw4_state_hist(S->state);
         int spos = qw4_pos(S->state);
         if (hist && spos > 0 && spos < j->n_ids &&
@@ -558,6 +572,25 @@ static int gen_run(slot *S, genjob *j, qw4_conn *c, sbuf *out_text)
         if (recent) recent[tok] = 1;
     }
     t1 = qw4_time_ms();
+
+    {   /* prompt-end snapshot for the next request's prefix reuse */
+        uint8_t *nb = NULL;
+        size_t nl = 0;
+        int src = qw4_state_snapshot_mem(S->state, &nb, &nl);
+        if (src == 0) {
+            int *nids = (int *)malloc((size_t)j->n_ids * sizeof(int));
+            if (nids) {
+                memcpy(nids, j->ids, (size_t)j->n_ids * sizeof(int));
+                free(S->snap);
+                free(S->snap_ids);
+                S->snap = nb;
+                S->snap_len = nl;
+                S->snap_ids = nids;
+                S->snap_pos = j->n_ids;
+            } else
+                free(nb);
+        }
+    }
 
     for (i = 0; i < j->max_tokens; i++) {
         float *lg = qw4_logits(S->state);

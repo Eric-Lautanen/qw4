@@ -204,6 +204,10 @@ const int *qw4_state_hist(const qw4_state *s);
  * restored pos, or -1 (state then needs qw4_reset before any reuse). */
 int qw4_state_snapshot(const qw4_state *s, const char *path, char *err, size_t errlen);
 int qw4_state_restore(qw4_state *s, const char *path, const int *ids, int nids, char *err, size_t errlen);
+/* In-memory variants (tmpfile-backed): serve keeps one prompt-end snapshot
+ * per slot so a following request sharing the prefix restores by memcpy. */
+int qw4_state_snapshot_mem(const qw4_state *s, uint8_t **out, size_t *outlen);
+int qw4_state_restore_mem(qw4_state *s, const uint8_t *buf, size_t len, const int *ids, int nids, char *err, size_t errlen);
 double     qw4_kv_bytes(const qw4_state *s);
 
 /* ---- sampler ----------------------------------------------------------- */
