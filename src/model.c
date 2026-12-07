@@ -450,6 +450,11 @@ int qw4_reset(qw4_state *s)
         }
     }
     memset(s->hist, 0, (size_t)s->n_ctx * sizeof(int));
+    /* ple_hist is a shift ring: without this, the first tokens of the next
+     * request in a long-lived process consume the previous request's PLE
+     * frames (calloc in state_new only cleans the first request). */
+    if (s->ple_hist)
+        memset(s->ple_hist, 0, (size_t)s->hc_dim * PLE_HIST * sizeof(float));
     return 0;
 }
 
