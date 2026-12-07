@@ -321,16 +321,31 @@ static int cmd_run(int argc, char **argv)
         else
             printf("prompt: %s\n---\n", prompt);
     }
+    int snap_pos = 0;
+    {   /* QW4_SNAP_LOAD=<path>: restore a verified prefix snapshot and
+         * prefill only the remaining tokens. On any mismatch, reset and
+         * fall back to the full prefill below. */
+        const char *lp = getenv("QW4_SNAP_LOAD");
+        if (lp) {
+            snap_pos = qw4_state_restore(st, lp, ids, nids, err, sizeof(err));
+            if (snap_pos < 0) {
+                fprintf(stderr, "qw4: snapshot restore failed (%s); full prefill\n", err);
+                qw4_reset(st);
+                snap_pos = 0;
+            } else
+                printf("snapshot restored: pos %d of %d prompt tokens\n", snap_pos, nids);
+        }
+    }
     t0 = qw4_time_ms();
     {
         /* The prompt is a batch: route it once and let each expert slab serve
          * every token that chose it. The last token runs the ordinary path so
          * the sampler has logits. */
         int pb = arg_int(argc, argv, "--prefill-batch", 64);
-        int got = 0;
-        if (pb > 0 && nids > 1) {
-            got = qw4_prefill_batch(st, ids, nids - 1, pb);
-            if (got < 0) got = 0;
+        int got = snap_pos;
+        if (pb > 0 && nids - 1 > snap_pos) {
+            int r = qw4_prefill_batch(st, ids + snap_pos, nids - 1 - snap_pos, pb);
+            if (r > 0) got = snap_pos + r;
         }
         for (i = got; i < nids; i++) {
             float *lg = NULL;
@@ -342,6 +357,16 @@ static int cmd_run(int argc, char **argv)
         }
     }
     t1 = qw4_time_ms();
+    {   /* QW4_SNAP_SAVE=<path>: snapshot after prefill, before generation */
+        const char *sp2 = getenv("QW4_SNAP_SAVE");
+        if (sp2) {
+            if (qw4_state_snapshot(st, sp2, err, sizeof(err)) != 0) {
+                fprintf(stderr, "qw4: snapshot save failed (%s)\n", err);
+                return 1;
+            }
+            printf("snapshot saved: pos %d -> %s\n", qw4_pos(st), sp2);
+        }
+    }
 
     qw4_sampler_default(&sp, 1);
     sp.temp = arg_float(argc, argv, "--temp", 0.7f);
