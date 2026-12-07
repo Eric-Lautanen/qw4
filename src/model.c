@@ -437,7 +437,7 @@ int qw4_state_snapshot(const qw4_state *s, const char *path, char *err, size_t e
 {
     const qw4_config *c = &s->m->cfg;
     FILE *f = fopen(path, "wb");
-    uint32_t hdr[6];
+    uint32_t hdr[10];
     int l, convlen = c->gdn_conv > 0 ? c->gdn_conv : 1;
     size_t sn = (size_t)c->n_gdn_v_heads * (size_t)c->gdn_head_dim * (size_t)c->gdn_head_dim;
     size_t ch = (size_t)(2 * c->n_gdn_qk_heads * c->gdn_head_dim +
@@ -447,12 +447,24 @@ int qw4_state_snapshot(const qw4_state *s, const char *path, char *err, size_t e
         if (err && errlen) snprintf(err, errlen, "cannot open snapshot %s", path);
         return -1;
     }
-    hdr[0] = 0x31535751u; /* "QWS1" */
+    hdr[0] = 0x32535751u; /* "QWS2" */
     hdr[1] = (uint32_t)s->pos;
     hdr[2] = (uint32_t)c->n_layer;
     hdr[3] = (uint32_t)(s->hc > 0 ? s->hc_dim : 0);
     hdr[4] = (uint32_t)(s->ple_hist ? (size_t)s->hc_dim * PLE_HIST : 0);
     hdr[5] = (uint32_t)s->m->lm_head.rows;
+    hdr[6] = (uint32_t)(s->m->map_size & 0xffffffffu);
+    hdr[7] = (uint32_t)(s->m->map_size >> 32);
+    {
+        uint32_t mh = 2166136261u;
+        size_t mi;
+        for (mi = 0; mi < s->m->meta_len; mi++) {
+            mh ^= (uint8_t)s->m->meta[mi];
+            mh *= 16777619u;
+        }
+        hdr[8] = mh;
+    }
+    hdr[9] = 0;
     SNAP_WR(hdr, sizeof(hdr));
     SNAP_WR(s->hist, (size_t)s->pos * sizeof(int));
     if (s->hc > 0 && s->res) SNAP_WR(s->res, (size_t)s->hc_dim * sizeof(float));
@@ -484,7 +496,7 @@ int qw4_state_restore(qw4_state *s, const char *path, const int *ids, int nids, 
 {
     const qw4_config *c = &s->m->cfg;
     FILE *f = fopen(path, "rb");
-    uint32_t hdr[6];
+    uint32_t hdr[10];
     int l, pos, convlen = c->gdn_conv > 0 ? c->gdn_conv : 1;
     size_t sn = (size_t)c->n_gdn_v_heads * (size_t)c->gdn_head_dim * (size_t)c->gdn_head_dim;
     size_t ch = (size_t)(2 * c->n_gdn_qk_heads * c->gdn_head_dim +
@@ -496,10 +508,24 @@ int qw4_state_restore(qw4_state *s, const char *path, const int *ids, int nids, 
     }
     SNAP_RD(hdr, sizeof(hdr));
     pos = (int)hdr[1];
-    if (hdr[0] != 0x31535751u || (int)hdr[2] != c->n_layer ||
+    {
+        uint32_t mh = 2166136261u;
+        size_t mi;
+        for (mi = 0; mi < s->m->meta_len; mi++) {
+            mh ^= (uint8_t)s->m->meta[mi];
+            mh *= 16777619u;
+        }
+        if (hdr[8] != mh) {
+            if (err && errlen) snprintf(err, errlen, "snapshot meta hash mismatch");
+            fclose(f);
+            return -1;
+        }
+    }
+    if (hdr[0] != 0x32535751u || (int)hdr[2] != c->n_layer ||
         (int)hdr[3] != (s->hc > 0 ? s->hc_dim : 0) ||
         (int)hdr[5] != s->m->lm_head.rows || pos < 0 || pos > s->n_ctx || pos > nids ||
-        (int)hdr[4] != (s->ple_hist ? s->hc_dim * PLE_HIST : 0)) {
+        (int)hdr[4] != (s->ple_hist ? s->hc_dim * PLE_HIST : 0) ||
+        (uint64_t)hdr[6] | ((uint64_t)hdr[7] << 32) != (uint64_t)s->m->map_size) {
         if (err && errlen) snprintf(err, errlen, "snapshot header mismatch");
         fclose(f);
         return -1;
