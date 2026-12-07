@@ -91,7 +91,7 @@ int main(int argc, char **argv)
         p->cols = (uint32_t)t->shape[0];
         p->rows = t->ndim >= 2 ? t->shape[1] : 1;
         p->dtype = group_q4(t->name, t->dtype) ? QT_Q4 : t->dtype;
-        if (p->dtype != t->dtype) changed++;
+        if (p->dtype != (int)t->dtype) changed++;
         if (p->cols > maxcols) maxcols = p->cols;
     }
     w = qw4out_open(outpath, m.meta, m.meta_len, plan, nt,
@@ -119,7 +119,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "[%d/%d] %s dt%d->dt%d\n", pi, nt, t->name,
                     t->dtype, p->dtype);
             fflush(stderr);
-            if (p->dtype == t->dtype) {
+            if (p->dtype == (int)t->dtype) {
                 if (write_span(w, m.map + t->offset, t->nbytes) < 0) goto fail;
             } else {
                 qw4_mat src;
