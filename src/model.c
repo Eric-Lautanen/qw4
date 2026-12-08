@@ -95,6 +95,9 @@ struct qw4_state {
     int n_ec;
 
     int    idxcache_on;           /* QW4_IDXCACHE: closed-block pooled-key cache (default on) */
+    int    idxstats_on;           /* QW4_IDXSTATS: indexer counters + scoring-loop timer below */
+    long   ix_blocks, ix_hits, ix_miss, ix_heap, ix_nsel, ix_idxk_bytes, ix_kv_bytes, ix_calls;
+    double ix_score_ms;
     int    idxdbg_on;             /* QW4_IDXDBG=1: dump selected blocks per SA layer/token to stderr (test oracle) */
     int    phase_on;              /* QW4_PHASE=1: fill the arrays below */
     long   ph_tokens;
@@ -150,6 +153,20 @@ int qw4_moe_units_ok(double mib_per_token, double ms_per_token, double gib_per_s
     return fabs(implied - gib_per_s) <= 0.005 * gib_per_s + 0.005;
 }
 
+/* Indexer counters (QW4_IDXSTATS): exact counts for the long-context cost
+ * model - blocks scanned, cache hits/misses, heap pushes, selected tokens,
+ * idxk bytes read in scoring, KV bytes read in attention, and wall time of
+ * the scoring loop alone. Printed cumulative at prefill end and at free. */
+static void idxstats_report(const qw4_state *s, const char *tag)
+{
+    if (!s->idxstats_on) return;
+    fprintf(stderr,
+            "idxstats %s: calls=%ld blocks=%ld hits=%ld miss=%ld heap=%ld nsel=%ld "
+            "idxk_bytes=%ld kv_bytes=%ld score_ms=%.2f\n",
+            tag, s->ix_calls, s->ix_blocks, s->ix_hits, s->ix_miss, s->ix_heap,
+            s->ix_nsel, s->ix_idxk_bytes, s->ix_kv_bytes, s->ix_score_ms);
+}
+
 /* ms per prefill token per stage, so it adds up against the wall clock the same
  * way ph_report does: the stages are the whole of what the chunk path calls. */
 static void pf_report(const qw4_state *s)
@@ -181,6 +198,7 @@ static void pf_report(const qw4_state *s)
                     " %.2f ms/token is %.2f GiB/s\n",
                     mib_tok, ms_tok, mib_tok / ms_tok * 1000.0 / 1024.0);
     }
+    idxstats_report(s, "prefill");
 }
 
 /* ms/token per phase, its share of the summed phases, and the wall clock the
@@ -383,6 +401,10 @@ qw4_state *qw4_state_new(const qw4_model *m, int n_threads, int n_ctx, char *err
         /* read once here, never in the token loop (R5); 0 disables */
         s->idxcache_on = (!ce || !*ce || *ce != '0') ? 1 : 0;
         s->idxdbg_on = (de && *de && *de != '0') ? 1 : 0;
+        {
+            const char *se = getenv("QW4_IDXSTATS");
+            s->idxstats_on = (se && *se && *se != '0') ? 1 : 0;
+        }
     }
     return s;
 
@@ -400,6 +422,7 @@ void qw4_state_free(qw4_state *s)
     m = s->m;
     if (s->phase_on && s->ph_tokens > 0) ph_report(s);
     if (s->phase_on && s->pf_tokens > 0) pf_report(s);
+    idxstats_report(s, "total");
     if (m) {
         for (l = 0; l < m->cfg.n_layer; l++) {
             free(s->gdn[l].S);
@@ -990,6 +1013,7 @@ static void sa_recur(qw4_state *s, int l)
     int kvd = c->n_kv_heads * hd;
     int pos = s->pos;
     int n_tok = pos + 1;
+    if (s->idxstats_on) s->ix_calls++;
     /* the indexer pools raw keys over exactly the sparse token block */
     int kpool = c->idx_kpool > 0 ? c->idx_kpool : 0;
     int block = kpool > 0 ? kpool : (c->sparse_block > 0 ? c->sparse_block : 4);
@@ -1034,10 +1058,12 @@ static void sa_recur(qw4_state *s, int l)
      * q.k over all indexer heads with equal weight. A softmax over blocks is
      * implied but cannot change the ranking, so only the ranking is kept. */
     if (nb <= budget_blocks) {
+        if (s->idxstats_on) s->ix_blocks += nb;
         for (i = 0; i < nb; i++) s->selblk[nblk_sel++] = i;
     } else {
         int cap = budget_blocks;
         int *hn = &nblk_sel;
+        double ixt0 = s->idxstats_on ? qw4_time_ms() : 0.0;
         *hn = 0;
         for (i = 0; i < nb; i++) {
             float best = -1e30f;
@@ -1066,10 +1092,18 @@ static void sa_recur(qw4_state *s, int l)
                                     i < sc->idxpool_nblk;
                     if (use_cache && closed && sc->idxpool_ok[i]) {
                         key = sc->idxpool + (size_t)i * idim;
+                        if (s->idxstats_on) {
+                            s->ix_hits++;
+                            s->ix_idxk_bytes += (long)idim * 4;
+                        }
                     } else {
                         float *dst = (use_cache && closed)
                                    ? sc->idxpool + (size_t)i * idim : s->idx_pool;
                         float inv = 1.0f / (float)(t1 - t0);
+                        if (s->idxstats_on) {
+                            s->ix_miss++;
+                            s->ix_idxk_bytes += (long)(t1 - t0) * idim * 4;
+                        }
                         memset(dst, 0, (size_t)idim * 4);
                         for (t = t0; t < t1; t++) {
                             const float *ik = sc->idxk + (size_t)t * idim;
@@ -1087,6 +1121,7 @@ static void sa_recur(qw4_state *s, int l)
                 }
                 best /= qw4_sqrtf((float)idim);
             } else {
+                if (s->idxstats_on) s->ix_idxk_bytes += (long)(t1 - t0) * idim * 4;
                 for (t = t0; t < t1; t++) {
                     const float *ik = sc->idxk + (size_t)t * idim;
                     int qh;
@@ -1096,9 +1131,11 @@ static void sa_recur(qw4_state *s, int l)
                     }
                 }
             }
+            if (s->idxstats_on) { s->ix_blocks++; s->ix_heap++; }
             s->bscores[i] = best;
             heap_push(s->heap, hn, cap, best, i);
         }
+        if (s->idxstats_on) s->ix_score_ms += qw4_time_ms() - ixt0;
         for (i = 0; i < *hn; i++) s->selblk[i] = s->heap[i].idx;
         nblk_sel = *hn;
     }
@@ -1118,6 +1155,10 @@ static void sa_recur(qw4_state *s, int l)
             s->sel[nsel++] = t;
     }
     if (nsel > 1) qsort(s->sel, (size_t)nsel, sizeof(int), cmp_int);
+    if (s->idxstats_on) {
+        s->ix_nsel += nsel;
+        s->ix_kv_bytes += (long)nsel * kvd * 4 * 2; /* K rows + V rows */
+    }
     if (s->idxdbg_on) {
         int di;
         fprintf(stderr, "idxdbg l=%d pos=%d nb=%d nsel=%d blocks:", l, pos, nb, nblk_sel);
