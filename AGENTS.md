@@ -73,15 +73,16 @@ Current measured state, so nobody has to guess:
 
 | | lines | share |
 |---|---|---|
-| assembly (`kernels_x86_64.S` 776 + `kernels_x86_fallback.S` 954 + `kernels_aarch64.S` 617) | 2347 | 12.0% |
-| C in `src/` (`*.c` incl. the `kernels_scalar.c` twin + `qw4.h`) | 10701 | 54.6% |
-| C tooling (`tools/*.c`) | 6174 | 31.5% |
-| build scripts (`build.sh` + `Makefile`) | 363 | 1.9% |
+| assembly (`kernels_x86_64.S` 1241 + `kernels_x86_fallback.S` 1199 + `kernels_aarch64.S` 617) | 3057 | 13.0% |
+| C in `src/` (`*.c` incl. the `kernels_scalar.c` twin + `qw4.h`) | 11831 | 50.3% |
+| tooling (`tools/`, all files) | 8230 | 35.0% |
+| build scripts (`build.sh` + `Makefile`) | 397 | 1.7% |
 
-Measured with `wc -l` on the tree at 19,585 lines total (2026-12-06); within
-`src/` alone, assembly is 2347 of 13,048 lines, 18.0%. So: **the math is 100%
-assembly; the program is 12% assembly by line count** — the fallback rung alone
-is 954 lines, because four ISA tiers each have to be spelled out.
+Measured with `[IO.File]::ReadAllLines` over every file in `src/` + `tools/`
+plus `build.sh` + `Makefile`: 23,515 lines total (2026-12-08); within `src/`
+alone, assembly is 3057 of 14,888 lines, 20.5%. So: **the math is 100%
+assembly; the program is 13% assembly by line count** — the fallback rung alone
+is 1199 lines, because four ISA tiers each have to be spelled out.
 Do not describe it as "assembly-only" — that is false today. The README states
 the measured split in its summary table; keep it that way.
 
