@@ -83,6 +83,8 @@ struct qw4_state {
     float *sqg, *sgate;                 /* fused [q|gate] output when cfg.qq_gate */
     float *gate, *up, *moe_out, *logits, *router;
     float *scores, *bscores, *inv_freq;
+    float *scores_h, *hmx, *hsum;  /* token-outer attention: [n_q_heads][nsel_cap] */
+    int    nsel_cap;
     int   *sel, *selblk;
     cand  *heap;
     float *grtmp;
@@ -161,10 +163,12 @@ static void idxstats_report(const qw4_state *s, const char *tag)
 {
     if (!s->idxstats_on) return;
     fprintf(stderr,
-            "idxstats %s: calls=%lld blocks=%lld hits=%lld miss=%lld heap=%lld nsel=%lld "
-            "idxk_bytes=%lld kv_bytes=%lld score_ms=%.2f\n",
+            "idxstats %s: calls=%lld blocks=%lld hits=%lld miss=%lld heap_try=%lld nsel=%lld "
+            "idxk_bytes=%lld kv_bytes=%lld score_ms=%.2f kvd=%d group=%d\n",
             tag, s->ix_calls, s->ix_blocks, s->ix_hits, s->ix_miss, s->ix_heap,
-            s->ix_nsel, s->ix_idxk_bytes, s->ix_kv_bytes, s->ix_score_ms);
+            s->ix_nsel, s->ix_idxk_bytes, s->ix_kv_bytes, s->ix_score_ms,
+            s->m->cfg.n_kv_heads * s->m->cfg.head_dim,
+            s->m->cfg.n_kv_heads > 0 ? s->m->cfg.n_q_heads / s->m->cfg.n_kv_heads : 0);
 }
 
 /* ms per prefill token per stage, so it adds up against the wall clock the same
@@ -329,7 +333,12 @@ qw4_state *qw4_state_new(const qw4_model *m, int n_threads, int n_ctx, char *err
             int bs = sb < pl ? sb : pl;
             s->bscores = (float *)xalloc((size_t)(n_ctx / bs + 2), 4, err, errlen);
         }
-        if (!s->scores || !s->sel || !s->selblk || !s->heap || !s->bscores) goto oom;
+        s->nsel_cap = nsel;
+        s->scores_h = (float *)xalloc((size_t)nsel * (size_t)(c->n_q_heads > 0 ? c->n_q_heads : 1), 4, err, errlen);
+        s->hmx = (float *)xalloc((size_t)(c->n_q_heads > 0 ? c->n_q_heads : 1), 4, err, errlen);
+        s->hsum = (float *)xalloc((size_t)(c->n_q_heads > 0 ? c->n_q_heads : 1), 4, err, errlen);
+        if (!s->scores || !s->sel || !s->selblk || !s->heap || !s->bscores ||
+            !s->scores_h || !s->hmx || !s->hsum) goto oom;
     }
 
     s->inv_freq = (float *)xalloc((size_t)(c->rope_dim / 2 + 1), 4, err, errlen);
@@ -451,6 +460,7 @@ void qw4_state_free(qw4_state *s)
     free(s->ple_v); free(s->ple_g); free(s->ple_hist);
     free(s->sel); free(s->selblk); free(s->heap); free(s->bscores);
     free(s->inv_freq); free(s->ngbuf);
+    free(s->scores_h); free(s->hmx); free(s->hsum);
     free(s);
 }
 
@@ -1167,34 +1177,52 @@ static void sa_recur(qw4_state *s, int l)
     }
 
     scale = 1.0f / qw4_sqrtf((float)hd);
-    for (h = 0; h < c->n_q_heads; h++) {
-        const float *q = s->sq + (size_t)h * hd;
-        int kh = group > 0 ? h / group : 0;
-        const float *kbase = sc->k + (size_t)kh * hd;
-        const float *vbase = sc->v + (size_t)kh * hd;
-        float mx = -1e30f, sum = 0.0f;
-        float *out = s->so + (size_t)h * hd;
-
+    /* Token-outer attention: each selected K/V row is read once and serves
+     * every query head in its KV group. The head-outer form re-streamed
+     * every row `group` times (group = n_q_heads/n_kv_heads, 8 here), which
+     * is the long-context cost the counters exposed. Per-head accumulation
+     * order over i ascending is preserved in all three passes, so results
+     * are bit-identical to the head-outer form. */
+    {
+        int cap = s->nsel_cap;
+        for (h = 0; h < c->n_q_heads; h++) { s->hmx[h] = -1e30f; s->hsum[h] = 0.0f; }
         for (i = 0; i < nsel; i++) {
-            float sc_ = g_kern.dot_f32(q, kbase + (size_t)s->sel[i] * kvd, hd) * scale;
-            s->scores[i] = sc_;
-            if (sc_ > mx) mx = sc_;
+            int tok = s->sel[i];
+            for (h = 0; h < c->n_q_heads; h++) {
+                int kh = group > 0 ? h / group : 0;
+                float sc_ = g_kern.dot_f32(s->sq + (size_t)h * hd,
+                                           sc->k + (size_t)kh * hd + (size_t)tok * kvd, hd) * scale;
+                s->scores_h[(size_t)h * cap + i] = sc_;
+                if (sc_ > s->hmx[h]) s->hmx[h] = sc_;
+            }
         }
-        for (i = 0; i < nsel; i++) {
-            float e = qw4_expf(s->scores[i] - mx);
-            s->scores[i] = e;
-            sum += e;
+        for (h = 0; h < c->n_q_heads; h++) {
+            float *row = s->scores_h + (size_t)h * cap;
+            float sum = 0.0f;
+            for (i = 0; i < nsel; i++) {
+                float e = qw4_expf(row[i] - s->hmx[h]);
+                row[i] = e;
+                sum += e;
+            }
+            s->hsum[h] = sum > 0.0f ? sum : 1.0f;
         }
-        if (sum <= 0.0f) sum = 1.0f;
-        memset(out, 0, (size_t)hd * 4);
+        memset(s->so, 0, (size_t)c->n_q_heads * hd * 4);
         for (i = 0; i < nsel; i++) {
-            float w = s->scores[i] / sum;
-            const float *vv = vbase + (size_t)s->sel[i] * kvd;
-            int j;
-            for (j = 0; j < hd; j++) out[j] += w * vv[j];
+            int tok = s->sel[i];
+            for (h = 0; h < c->n_q_heads; h++) {
+                int kh = group > 0 ? h / group : 0;
+                float w = s->scores_h[(size_t)h * cap + i] / s->hsum[h];
+                const float *vv = sc->v + (size_t)kh * hd + (size_t)tok * kvd;
+                float *out = s->so + (size_t)h * hd;
+                int j;
+                for (j = 0; j < hd; j++) out[j] += w * vv[j];
+            }
         }
         if (s->sgate)
-            for (i = 0; i < hd; i++) out[i] *= sigmoid(s->sgate[(size_t)h * hd + i]);
+            for (h = 0; h < c->n_q_heads; h++) {
+                float *out = s->so + (size_t)h * hd;
+                for (i = 0; i < hd; i++) out[i] *= sigmoid(s->sgate[(size_t)h * hd + i]);
+            }
     }
 
 }
