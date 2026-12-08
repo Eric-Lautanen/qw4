@@ -29,6 +29,9 @@ typedef struct {
 typedef struct {
     float *k, *v;      /* [n_ctx][kv_heads*head_dim] */
     float *idxk;       /* [n_ctx][idx_head_dim] */
+    float *idxpool;    /* [nblk][idx_head_dim] cached pooled+normed+roped block keys */
+    uint8_t *idxpool_ok; /* per-block cache validity (0 after reset/restore) */
+    int idxpool_nblk;
 } sa_cache;
 
 typedef struct { float score; int idx; } cand;
@@ -91,6 +94,8 @@ struct qw4_state {
     qw4_ecache **ec;   /* one per layer, or NULL */
     int n_ec;
 
+    int    idxcache_on;           /* QW4_IDXCACHE: closed-block pooled-key cache (default on) */
+    int    idxdbg_on;             /* QW4_IDXDBG=1: dump selected blocks per SA layer/token to stderr (test oracle) */
     int    phase_on;              /* QW4_PHASE=1: fill the arrays below */
     long   ph_tokens;
     double ph_wall_ms;            /* whole forward, for the "other" line */
@@ -357,15 +362,27 @@ qw4_state *qw4_state_new(const qw4_model *m, int n_threads, int n_ctx, char *err
             if (!s->gdn[l].S || !s->gdn[l].conv) goto oom;
         } else {
             size_t kvd = (size_t)c->n_kv_heads * c->head_dim;
+            int blk = c->idx_kpool > 0 ? c->idx_kpool :
+                      (c->sparse_block > 0 ? c->sparse_block : 4);
+            int nblk = n_ctx / blk + 2;
             s->sa[l].k = (float *)xalloc((size_t)n_ctx * kvd, 4, err, errlen);
             s->sa[l].v = (float *)xalloc((size_t)n_ctx * kvd, 4, err, errlen);
             s->sa[l].idxk = (float *)xalloc((size_t)n_ctx * c->idx_head_dim, 4, err, errlen);
-            if (!s->sa[l].k || !s->sa[l].v || !s->sa[l].idxk) goto oom;
+            s->sa[l].idxpool = (float *)xalloc((size_t)nblk * (size_t)c->idx_head_dim, 4, err, errlen);
+            s->sa[l].idxpool_ok = (uint8_t *)xalloc((size_t)nblk, 1, err, errlen);
+            s->sa[l].idxpool_nblk = nblk;
+            if (!s->sa[l].k || !s->sa[l].v || !s->sa[l].idxk ||
+                !s->sa[l].idxpool || !s->sa[l].idxpool_ok) goto oom;
         }
     }
     {
         const char *pe = getenv("QW4_PHASE");
+        const char *ce = getenv("QW4_IDXCACHE");
+        const char *de = getenv("QW4_IDXDBG");
         s->phase_on = (pe && *pe && *pe != '0') ? 1 : 0;
+        /* read once here, never in the token loop (R5); 0 disables */
+        s->idxcache_on = (!ce || !*ce || *ce != '0') ? 1 : 0;
+        s->idxdbg_on = (de && *de && *de != '0') ? 1 : 0;
     }
     return s;
 
@@ -390,6 +407,8 @@ void qw4_state_free(qw4_state *s)
             free(s->sa[l].k);
             free(s->sa[l].v);
             free(s->sa[l].idxk);
+            free(s->sa[l].idxpool);
+            free(s->sa[l].idxpool_ok);
         }
     }
     if (s->ec) {
@@ -597,6 +616,9 @@ static int restore_core(qw4_state *s, snapio *io, const int *ids, int nids, char
             SNAP_RD(s->sa[l].k, (size_t)pos * kvd * sizeof(float));
             SNAP_RD(s->sa[l].v, (size_t)pos * kvd * sizeof(float));
             SNAP_RD(s->sa[l].idxk, (size_t)pos * (size_t)c->idx_head_dim * sizeof(float));
+            /* restored idxk bytes may differ from any cached pooled keys */
+            if (s->sa[l].idxpool_ok)
+                memset(s->sa[l].idxpool_ok, 0, (size_t)s->sa[l].idxpool_nblk);
         }
     }
     s->pos = pos;
@@ -654,6 +676,8 @@ int qw4_reset(qw4_state *s)
             memset(s->sa[l].k, 0, (size_t)s->n_ctx * kvd * 4);
             memset(s->sa[l].v, 0, (size_t)s->n_ctx * kvd * 4);
             memset(s->sa[l].idxk, 0, (size_t)s->n_ctx * c->idx_head_dim * 4);
+            if (s->sa[l].idxpool_ok)
+                memset(s->sa[l].idxpool_ok, 0, (size_t)s->sa[l].idxpool_nblk);
         }
     }
     memset(s->hist, 0, (size_t)s->n_ctx * sizeof(int));
@@ -1027,18 +1051,40 @@ static void sa_recur(qw4_state *s, int l)
                  * of content -- silent attention corruption above 2048 tokens,
                  * invisible below (the indexer is bypassed there). */
                 best = 0.0f;
-                float inv = 1.0f / (float)(t1 - t0);
-                memset(s->idx_pool, 0, (size_t)idim * 4);
-                for (t = t0; t < t1; t++) {
-                    const float *ik = sc->idxk + (size_t)t * idim;
-                    for (j = 0; j < idim; j++) s->idx_pool[j] += ik[j];
+                /* Closed-block pooled-key cache: idxk rows are immutable once
+                 * written, so a full block's pooled+normed+roped key never
+                 * changes until reset/restore (both invalidate). The open
+                 * (last, partial) block is recomputed every token. Exact:
+                 * the cached bytes are the same values this code computes,
+                 * produced directly in the cache slot (no copy either way);
+                 * QW4_IDXCACHE=0 disables (verification oracle). Memory:
+                 * idim/block x n_ctx floats per SA layer, a quarter of idxk. */
+                {
+                    const float *key;
+                    int closed = (t1 - t0) == block;
+                    int use_cache = s->idxcache_on && sc->idxpool_ok &&
+                                    i < sc->idxpool_nblk;
+                    if (use_cache && closed && sc->idxpool_ok[i]) {
+                        key = sc->idxpool + (size_t)i * idim;
+                    } else {
+                        float *dst = (use_cache && closed)
+                                   ? sc->idxpool + (size_t)i * idim : s->idx_pool;
+                        float inv = 1.0f / (float)(t1 - t0);
+                        memset(dst, 0, (size_t)idim * 4);
+                        for (t = t0; t < t1; t++) {
+                            const float *ik = sc->idxk + (size_t)t * idim;
+                            for (j = 0; j < idim; j++) dst[j] += ik[j];
+                        }
+                        for (j = 0; j < idim; j++) dst[j] *= inv;
+                        if (s->idx_knorm[l])
+                            g_kern.rmsnorm(dst, dst, s->idx_knorm[l], idim, c->rms_eps);
+                        if (c->rope_dim > 0) rope_apply(s, dst, 1, idim, t0);
+                        if (dst != s->idx_pool) sc->idxpool_ok[i] = 1;
+                        key = dst;
+                    }
+                    for (qh = 0; qh < c->idx_heads; qh++)
+                        best += g_kern.dot_f32(s->sidx_q + (size_t)qh * idim, key, idim);
                 }
-                for (j = 0; j < idim; j++) s->idx_pool[j] *= inv;
-                if (s->idx_knorm[l])
-                    g_kern.rmsnorm(s->idx_pool, s->idx_pool, s->idx_knorm[l], idim, c->rms_eps);
-                if (c->rope_dim > 0) rope_apply(s, s->idx_pool, 1, idim, t0);
-                for (qh = 0; qh < c->idx_heads; qh++)
-                    best += g_kern.dot_f32(s->sidx_q + (size_t)qh * idim, s->idx_pool, idim);
                 best /= qw4_sqrtf((float)idim);
             } else {
                 for (t = t0; t < t1; t++) {
@@ -1072,6 +1118,12 @@ static void sa_recur(qw4_state *s, int l)
             s->sel[nsel++] = t;
     }
     if (nsel > 1) qsort(s->sel, (size_t)nsel, sizeof(int), cmp_int);
+    if (s->idxdbg_on) {
+        int di;
+        fprintf(stderr, "idxdbg l=%d pos=%d nb=%d nsel=%d blocks:", l, pos, nb, nblk_sel);
+        for (di = 0; di < nblk_sel; di++) fprintf(stderr, " %d", s->selblk[di]);
+        fprintf(stderr, "\n");
+    }
 
     scale = 1.0f / qw4_sqrtf((float)hd);
     for (h = 0; h < c->n_q_heads; h++) {
