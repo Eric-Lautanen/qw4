@@ -104,11 +104,13 @@ container, ctx 4224, `--prefill-batch 64`, 12 threads, two runs per depth:
 Steady-state decode is measured by differencing two generation lengths at the
 same depth (e.g. `(T48−T16)/32` at ~1.8K context = 122 ms/token = **8.2 tok/s**),
 so prefill and page-cache recovery cancel; first-16-tokens-after-prefill readings
-measure the cache recovering, not decode. At 5757 tokens in a slow-SSD window,
-decode fell to ~0.82 tok/s with the LM head alone at 603–1240 ms/token
-(50–75% of the token): at depth the 545.6 MiB head is an evictable victim of
-the expert stream. `QW4_PIN=1` copies the head to RAM at load (measured no-net
-at short depth; the deep-depth arm is the open experiment — docs/experiments.md).
+measure the cache recovering, not decode. At 5757 tokens the first decode token pays a cold-cache head cost
+(637 ms unpinned in the pin-pair window; the 603–1240 ms/token figures
+quoted here earlier were that single first-token sample, not steady
+state). Per-token head dumps (`QW4_PHASE_TOK`) show steady-state head at
+~12.5 ms from token 2 onward in both arms, and `QW4_PIN=1` (RAM copy of
+the 545.6 MiB head) measured no benefit even on token 1 (1885 ms pinned
+in a slower box window) — docs/experiments.md head-pin row.
 
 Prefill costs 96–130 ms per prompt token and rises with depth as attention grows;
 the 4086 row's two runs differed by 30% (`moe` 1.13 against 1.56 GiB/s), so its
