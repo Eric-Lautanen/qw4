@@ -746,6 +746,51 @@ FUNC(qw4_dot_f16_avx2_nofma, .-qw4_dot_f16_avx2_nofma)
     vzeroupper
     EXIT_CALLEE
 
+/* ------------------------------------------------------------------ */
+/* void qw4_vaxpy_f16_avx2_nofma(float *out, float w, const uint16_t *v, int n) */
+/* out[j] += w * half(v[j]), no-FMA form. F16C required (dispatch).    */
+/* ------------------------------------------------------------------ */
+FUNC(qw4_vaxpy_f16_avx2_nofma, .-qw4_vaxpy_f16_avx2_nofma)
+    ENTER_CALLEE
+#ifdef _WIN32
+    mov     rdi, rcx
+    mov     rsi, r8
+    mov     edx, r9d
+    movss   xmm0, xmm1
+#endif
+    vbroadcastss ymm5, xmm0
+    xor     eax, eax
+    mov     r9d, edx
+    and     r9d, -8
+    jz      .Lvx163_tail
+
+.Lvx163_loop:
+    vcvtph2ps ymm4, xmmword ptr [rsi + rax*2]
+    vmulps  ymm4, ymm4, ymm5
+    vmovups ymm3, [rdi + rax*4]
+    vaddps  ymm3, ymm3, ymm4
+    vmovups [rdi + rax*4], ymm3
+    add     eax, 8
+    cmp     eax, r9d
+    jb      .Lvx163_loop
+
+.Lvx163_tail:
+    cmp     eax, edx
+    jge     .Lvx163_done
+.Lvx163_tail_loop:
+    movzx   r10d, word ptr [rsi + rax*2]
+    vmovd   xmm1, r10d
+    vcvtph2ps xmm1, xmm1
+    vmulss  xmm1, xmm1, xmm0
+    vaddss  xmm1, xmm1, dword ptr [rdi + rax*4]
+    vmovss  dword ptr [rdi + rax*4], xmm1
+    inc     eax
+    cmp     eax, edx
+    jl      .Lvx163_tail_loop
+.Lvx163_done:
+    vzeroupper
+    EXIT_CALLEE
+
 /* float qw4_dot_q8_avx2_nofma(const float *x, const void *blk, int n) */
 /* block = { f32 d; int8 qs[32]; }  (36 bytes)                        */
 /* PRECONDITION: n is a multiple of 32, same as the scalar reference. */

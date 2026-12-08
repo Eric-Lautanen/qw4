@@ -1305,7 +1305,7 @@ static void sa_recur(qw4_state *s, int l)
                     for (j = 0; j < hd; j++) out[j] += w * vv[j];
                 } else {
                     const uint16_t *vv = (const uint16_t *)sc->v + (size_t)kh * hd + (size_t)tok * kvd;
-                    for (j = 0; j < hd; j++) out[j] += w * qw4_half_to_f32(vv[j]);
+                    g_kern.vaxpy_f16(out, w, vv, hd);
                 }
             }
         }

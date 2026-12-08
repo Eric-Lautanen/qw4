@@ -106,6 +106,13 @@ float qw4_dot_f16_scalar(const float *a, const uint16_t *b, int n)
     return (s0 + s1) + (s2 + s3);
 }
 
+/* out[j] += w * half(v[j]) - the V-gather accumulation for f16 KV. */
+void qw4_vaxpy_f16_scalar(float *out, float w, const uint16_t *v, int n)
+{
+    int j;
+    for (j = 0; j < n; j++) out[j] += w * qw4_half_to_f32(v[j]);
+}
+
 void qw4_rmsnorm_scalar(float *out, const float *in, const float *w, int n, float eps)
 {
     float s = 0.0f, scale;
