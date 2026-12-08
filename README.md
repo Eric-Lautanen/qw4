@@ -8,10 +8,10 @@ needs, and degrades by measured ISA tier from AVX-512 down to scalar C.
 | | |
 |---|---|
 | Model | Qwen4-35B-A3B: 40 layers (30 Gated DeltaNet + 10 block-sparse attention), 256 experts top-8 |
-| Container | **33.0 GiB** `.qw4` (hc-q8) from a 33.5 GiB GGUF; 962 tensors |
+| Container | **35.78 GB (33.3 GiB)** `.qw4` (`safetensors2qw4` defaults from the official BF16 checkpoint); 964 tensors |
 | Decode | **8.2 tok/s** at 1.8K context (steady state, 12 threads); 1.0–2.0 on real tasks at ctx 512 with the mapping evicted |
 | Prefill | 512 tokens in **46.9 s** (10.9 tok/s) on the same container |
-| Source | 19,585 lines, 12.0% of them assembly (`wc -l`); every weight×activation operation is assembly |
+| Source | 22,542 lines, 13.6% of them assembly (`wc -l`, src/+tools/+build scripts); every weight×activation operation is assembly |
 | Verified | every ISA tier checked against a scalar oracle; output byte-identical at 1–8 threads |
 
 Every number below is from **Ryzen 7 8840HS** (Zen 4, 8C/16T, 16 MB L3),
@@ -101,6 +101,15 @@ container, ctx 4224, `--prefill-batch 64`, 12 threads, two runs per depth:
 | 2022 tokens | 4.3 min | **5.6 tok/s** |
 | 4086 tokens | 8.8–11.5 min | 2.9–3.5 tok/s (unsettled) |
 
+Steady-state decode is measured by differencing two generation lengths at the
+same depth (e.g. `(T48−T16)/32` at ~1.8K context = 122 ms/token = **8.2 tok/s**),
+so prefill and page-cache recovery cancel; first-16-tokens-after-prefill readings
+measure the cache recovering, not decode. At 5757 tokens in a slow-SSD window,
+decode fell to ~0.82 tok/s with the LM head alone at 603–1240 ms/token
+(50–75% of the token): at depth the 545.6 MiB head is an evictable victim of
+the expert stream. `QW4_PIN=1` copies the head to RAM at load (measured no-net
+at short depth; the deep-depth arm is the open experiment — docs/experiments.md).
+
 Prefill costs 96–130 ms per prompt token and rises with depth as attention grows;
 the 4086 row's two runs differed by 30% (`moe` 1.13 against 1.56 GiB/s), so its
 decode is a range rather than a number. **Decode at depth is the open question in
@@ -174,10 +183,37 @@ a token because hot experts repeat, at worse device efficiency.
 64 is the knee and the default. (2.12 above the device rate at chunk 32 is the
 page cache serving a union small enough to survive between chunks.)
 
+At depth, prefill is expert-stream-bound and its wall time is state-sensitive:
+a 5757-token prefill's best recorded run is 691.7 s (~8.3 tok/s), and 3-rep
+interleaved medians overlap across configurations (822.6 s vs 795.4 s), so no
+single prefill-wall percentage at depth is quotable — the paired
+attention-recur ratios (−29.9% @2474 tokens, −28.6% @5757) are the defensible
+numbers (docs/experiments.md). `moe` reads 113.7 MiB/token there (chunk-64,
+union-amortised) at 1.0–1.4 GiB/s. Per-token bytes differ by regime and must
+not be added: decode moves ~629 MB/token of routed experts plus ~2.27 GB of
+static weights; prefill amortises the experts across the chunk.
+
 **Time to first token** on the f32 slim container, ctx 4096, `--prompt-file`,
 12 threads: 1805 tokens in 197 s, 3610 in 418 s, 4096 in 477 s — 109–116 ms per
 token, linear. The hc-q8 container is ~25% cheaper on the same shape. Prefill,
 not context, is what a long prompt costs.
+
+### KV cache storage (opt-in)
+
+Long-context attention cost follows KV bytes, and both compressed forms are
+quality-gated by paired ppcheck (docs/experiments.md):
+
+- `QW4_KVF16=1` (fp16 KV): same-window @5757 tokens, prefill recur −39.5%
+  (29.02 → 17.55 ms/token) and wall −18% (897 → 732 s); paired ΔNLL at
+  960 tokens is prose −0.0030, code −0.0071, arith −0.0005, and +0.0012 at
+  2381 tokens — inside the ±0.03 ship band at both depths. Default off;
+  `qw4 plan` auto-enable is not wired.
+- `QW4_KV8=1` (QT_Q8H KV blocks, 8.5 bpw): @960 paired ΔNLL prose −0.0209,
+  code −0.0090, arith +0.0025 — all inside the band. The @2381-token deep
+  check is the remaining gate before stage 2 (asm V-gather).
+
+Snapshot files stay in f32 regardless of KV storage mode, so saved states are
+portable across both flags.
 
 ### Where a token goes
 
@@ -293,6 +329,13 @@ no JSON library, no TLS.
 Streaming is SSE with deltas cut on UTF-8 boundaries. One completion at a time,
 deliberately: a second request queues rather than thrashing the page cache.
 
+**Prefix reuse.** Each slot keeps a prompt-end snapshot; a follow-up request
+whose prompt exactly extends the previous one restores KV/recurrent state
+instead of re-prefilling (a changed prefix falls back to full prefill and
+matches fresh output). Measured two-turn seeded control: turn 2 in **12.1 s**
+against 100.5 s for a fresh server, outputs identical — the largest
+user-visible win in the engine at long prompts.
+
 ```sh
 curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"Hello"}],"max_tokens":32}'
@@ -308,8 +351,9 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 3. **Prefill runs at the drive.** Projections and MoE are batched, so the phase
    is at the device and the remaining lever is fewer bytes per expert — a new
    slab type, not a scheduling change.
-4. **Long context is RAM-bound** at 45 KB a token (22.5 MB at ctx 512, 180 MB at
-   4096); prefill at 4K costs eight minutes before the first token.
+4. **Long context is RAM-bound** at ~45 KB a token in f32 KV (22.5 MB at ctx 512,
+   180 MB at 4096; `QW4_KVF16`/`QW4_KV8` halve or quarter that, see Performance);
+   prefill at 4K costs eight minutes before the first token.
 5. **ARM path unproven**: assembles, ABI-reviewed, never executed.
 6. **The server is plaintext and serial.** Put a reverse proxy in front.
 
