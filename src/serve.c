@@ -151,6 +151,7 @@ typedef struct {
     int       port;
     char      host[64];
     int       preload;
+    int       load_threads, load_ctx; /* CLI --threads/--ctx for the initial load */
     uint64_t  started_at;
 
     /* counters, guarded by gen */
@@ -753,7 +754,9 @@ static void ep_health(qw4_conn *c, server *sv)
     json_key(&b, "isa");
     json_put_str(&b, g_kern.isa ? g_kern.isa : "scalar");
     json_obj_close(&b);
-    send_json(c, 200, b.p, b.len);
+    /* 503 unless a model is actually serving: a 200 here once let readiness
+     * probes pass against a model-less server (load had failed). */
+    send_json(c, sv->S.state_kind == SLOT_READY ? 200 : 503, b.p, b.len);
     json_buf_free(&b);
 }
 
@@ -1470,13 +1473,41 @@ int qw4_serve_main(int argc, char **argv)
      * id would serve a stale answer for a new request. */
     rng_state ^= (uint64_t)time(NULL) * 2654435761u ^ (uint64_t)clock();
 
-    for (i = 2; i < argc; i++) {
-        if (!strcmp(argv[i], "--port") && i + 1 < argc) g_sv.port = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--host") && i + 1 < argc) snprintf(g_sv.host, sizeof(g_sv.host), "%s", argv[++i]);
-        else if (!strcmp(argv[i], "--api-key") && i + 1 < argc) snprintf(g_sv.api_key, sizeof(g_sv.api_key), "%s", argv[++i]);
-        else if (!strcmp(argv[i], "--threads") && i + 1 < argc) { /* applied at load */ i++; }
-        else if (!strcmp(argv[i], "--no-preload")) g_sv.preload = 0;
-        else if (argv[i][0] != '-') model = argv[i];
+    {
+        int threads = 0, ctx = 0;
+        /* Strict parse: an unknown option is an error, never a value or a
+         * model path. (The old loop did not know --ctx, so its value was
+         * taken as the model path, overwriting the real one.) */
+        for (i = 2; i < argc; i++) {
+            const char *a = argv[i];
+            if (!strcmp(a, "--port") || !strcmp(a, "--host") || !strcmp(a, "--api-key") ||
+                !strcmp(a, "--threads") || !strcmp(a, "--ctx")) {
+                int *dst = !strcmp(a, "--port") ? &g_sv.port :
+                           !strcmp(a, "--threads") ? &threads :
+                           !strcmp(a, "--ctx") ? &ctx : NULL;
+                const char *v;
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "qw4 serve: %s needs a value\n", a);
+                    return 2;
+                }
+                v = argv[++i];
+                if (!strcmp(a, "--host")) snprintf(g_sv.host, sizeof(g_sv.host), "%s", v);
+                else if (!strcmp(a, "--api-key")) snprintf(g_sv.api_key, sizeof(g_sv.api_key), "%s", v);
+                else *dst = atoi(v);
+            } else if (!strcmp(a, "--no-preload")) {
+                g_sv.preload = 0;
+            } else if (a[0] == '-' && a[1] != '\0') {
+                fprintf(stderr, "qw4 serve: unknown option %s\n", a);
+                return 2;
+            } else if (model) {
+                fprintf(stderr, "qw4 serve: unexpected argument '%s' (model is already '%s')\n", a, model);
+                return 2;
+            } else {
+                model = a;
+            }
+        }
+        g_sv.load_threads = threads;
+        g_sv.load_ctx = ctx;
     }
 
     if (qw4_net_startup(err, sizeof(err)) != 0) {
@@ -1486,12 +1517,7 @@ int qw4_serve_main(int argc, char **argv)
     g_sv.started_at = now_sec();
 
     if (model) {
-        int threads = 0, ctx = 0;
-        for (i = 2; i < argc; i++) {
-            if (!strcmp(argv[i], "--threads") && i + 1 < argc) threads = atoi(argv[++i]);
-            else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) ctx = atoi(argv[++i]);
-        }
-        if (slot_load(&g_sv.S, model, NULL, threads, ctx, 0, err, sizeof(err)) != 0) {
+        if (slot_load(&g_sv.S, model, NULL, g_sv.load_threads, g_sv.load_ctx, 0, err, sizeof(err)) != 0) {
             fprintf(stderr, "qw4 serve: %s\n", err);
             /* keep serving: the client can POST /v1/models/load instead */
             snprintf(g_sv.S.last_error, sizeof(g_sv.S.last_error), "%s", err);
