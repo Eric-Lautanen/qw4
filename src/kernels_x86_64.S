@@ -428,6 +428,52 @@ FUNC(qw4_dot_f16_avx2, .-qw4_dot_f16_avx2)
     vzeroupper
     EXIT_CALLEE
 
+/* ------------------------------------------------------------------ */
+/* void qw4_vaxpy_f16_avx2(float *out, float w, const uint16_t *v, int n) */
+/* out[j] += w * half(v[j]) for f16 KV gathers. 8-wide main loop,      */
+/* scalar tail. F16C required (dispatch gates).                        */
+/* ------------------------------------------------------------------ */
+FUNC(qw4_vaxpy_f16_avx2, .-qw4_vaxpy_f16_avx2)
+    ENTER_CALLEE
+#ifdef _WIN32
+    mov     rdi, rcx
+    mov     rsi, r8
+    mov     edx, r9d
+    movss   xmm0, xmm1
+#endif
+    vbroadcastss ymm5, xmm0
+    xor     eax, eax
+    mov     r9d, edx
+    and     r9d, -8
+    jz      .Lvx16_tail
+
+.Lvx16_loop:
+    vcvtph2ps ymm4, xmmword ptr [rsi + rax*2]
+    vmulps  ymm4, ymm4, ymm5
+    vmovups ymm3, [rdi + rax*4]
+    vaddps  ymm3, ymm3, ymm4
+    vmovups [rdi + rax*4], ymm3
+    add     eax, 8
+    cmp     eax, r9d
+    jb      .Lvx16_loop
+
+.Lvx16_tail:
+    cmp     eax, edx
+    jge     .Lvx16_done
+.Lvx16_tail_loop:
+    movzx   r10d, word ptr [rsi + rax*2]
+    vmovd   xmm1, r10d
+    vcvtph2ps xmm1, xmm1
+    vmulss  xmm1, xmm1, xmm0
+    vaddss  xmm1, xmm1, dword ptr [rdi + rax*4]
+    vmovss  dword ptr [rdi + rax*4], xmm1
+    inc     eax
+    cmp     eax, edx
+    jl      .Lvx16_tail_loop
+.Lvx16_done:
+    vzeroupper
+    EXIT_CALLEE
+
 /* void qw4_rmsnorm_avx2(float*out, const float*in, const float*w,     */
 /*                       int n, float eps)                             */
 /* out = in * (1/sqrt(mean(in^2)+eps)) * w                             */
@@ -1147,5 +1193,49 @@ FUNC(qw4_dot_f16_avx512, .-qw4_dot_f16_avx512)
     cmp     eax, edx
     jl      .Ldf165_tail_loop
 .Ldf165_done:
+    vzeroupper
+    EXIT_CALLEE
+
+/* void qw4_vaxpy_f16_avx512(float *out, float w, const uint16_t *v, int n) */
+/* out[j] += w * half(v[j]) for f16 KV gathers. 16-wide main loop,     */
+/* scalar tail. F16C required (dispatch gates).                       */
+FUNC(qw4_vaxpy_f16_avx512, .-qw4_vaxpy_f16_avx512)
+    ENTER_CALLEE
+#ifdef _WIN32
+    mov     rdi, rcx
+    mov     rsi, r8
+    mov     edx, r9d
+    movss   xmm0, xmm1
+#endif
+    vbroadcastss zmm5, xmm0
+    xor     eax, eax
+    mov     r9d, edx
+    and     r9d, -16
+    jz      .Lvx165_tail
+
+.Lvx165_loop:
+    vcvtph2ps zmm4, ymmword ptr [rsi + rax*2]
+    vmulps  zmm4, zmm4, zmm5
+    vmovups zmm3, [rdi + rax*4]
+    vaddps  zmm3, zmm3, zmm4
+    vmovups [rdi + rax*4], zmm3
+    add     eax, 16
+    cmp     eax, r9d
+    jb      .Lvx165_loop
+
+.Lvx165_tail:
+    cmp     eax, edx
+    jge     .Lvx165_done
+.Lvx165_tail_loop:
+    movzx   r10d, word ptr [rsi + rax*2]
+    vmovd   xmm1, r10d
+    vcvtph2ps xmm1, xmm1
+    vmulss  xmm1, xmm1, xmm0
+    vaddss  xmm1, xmm1, dword ptr [rdi + rax*4]
+    vmovss  dword ptr [rdi + rax*4], xmm1
+    inc     eax
+    cmp     eax, edx
+    jl      .Lvx165_tail_loop
+.Lvx165_done:
     vzeroupper
     EXIT_CALLEE

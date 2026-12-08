@@ -177,6 +177,20 @@ static int check_tier(const char *isa)
                          qw4_dot_q4h_scalar(a, q4h, n));
         fails += cmp_rel(isa, "dot_f16", g_kern.dot_f16(a, f16b, n),
                          qw4_dot_f16_scalar(a, f16b, n));
+        memcpy(out, w, (size_t)n * sizeof(float));
+        memcpy(ref, w, (size_t)n * sizeof(float));
+        qw4_vaxpy_f16_scalar(ref, 0.75f, f16b, n);
+        g_kern.vaxpy_f16(out, 0.75f, f16b, n);
+        /* bitwise, not tolerance: f16->f32 conversion is exact and the asm
+         * uses mul+add (no FMA contraction), so every tier must match the
+         * scalar oracle bit for bit (savant #2277) */
+        if (memcmp(out, ref, (size_t)n * sizeof(float)) != 0) {
+            int fi;
+            for (fi = 0; fi < n; fi++) if (memcmp(out + fi, ref + fi, 4) != 0) break;
+            printf("  FAIL %-9s vaxpy_f16 not bitwise at %d (got %.9g want %.9g)\n",
+                   isa, fi, (double)out[fi], (double)ref[fi]);
+            fails++;
+        }
     }
     /* Exact subset, same tier (auditor #2025, savant #2039): where this
      * tier's f16 kernels are asm, they must be BIT-IDENTICAL to the
