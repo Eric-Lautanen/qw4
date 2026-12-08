@@ -98,6 +98,7 @@ struct qw4_state {
 
     int    idxcache_on;           /* QW4_IDXCACHE: closed-block pooled-key cache (default on) */
     int    kv_f16;                /* QW4_KVF16: KV cache stored fp16 (halves KV bytes; quality-gated) */
+    int    kv_q8;                 /* QW4_KV8: KV cache stored as QT_Q8H blocks (34B/32 elem) */
     int    idxstats_on;           /* QW4_IDXSTATS: indexer counters + scoring-loop timer below */
     long long ix_blocks, ix_hits, ix_miss, ix_heap, ix_nsel, ix_idxk_bytes, ix_kv_bytes, ix_calls; /* 64-bit: byte totals pass 2^32 on long runs (Windows long is 32-bit) */
     double ix_score_ms;
@@ -267,6 +268,37 @@ static uint16_t f32_to_half_rn_m(float f)
     return (uint16_t)(sign | ((uint32_t)exp << 10) | (hm & 0x3FFu));
 }
 
+/* Q8 KV row quantizer (QT_Q8H blocks): same rules as the converter's
+ * f16-scale requant (quantise against the rounded scale). n % 32 == 0. */
+static void kv_q8_store_row(uint8_t *dst, const float *src, int n)
+{
+    int b, j;
+    for (b = 0; b < n / 32; b++) {
+        const float *row = src + b * 32;
+        uint8_t *o = dst + (size_t)b * QT_Q8H_BYTES;
+        int8_t *q = (int8_t *)(o + 2);
+        float amax = 0.0f, d;
+        uint16_t sh;
+        for (j = 0; j < 32; j++) {
+            float v = row[j] < 0 ? -row[j] : row[j];
+            if (v > amax) amax = v;
+        }
+        if (amax == 0.0f) { memset(o, 0, QT_Q8H_BYTES); continue; }
+        d = amax / 127.0f;
+        sh = f32_to_half_rn_m(d);
+        d = qw4_half_to_f32(sh);
+        if (d == 0.0f) { sh = 1; d = qw4_half_to_f32(sh); }
+        memcpy(o, &sh, 2);
+        for (j = 0; j < 32; j++) {
+            float v = row[j] / d;
+            int qv = (int)(v + (v >= 0 ? 0.5f : -0.5f));
+            if (qv > 127) qv = 127;
+            if (qv < -127) qv = -127;
+            q[j] = (int8_t)qv;
+        }
+    }
+}
+
 qw4_state *qw4_state_new(const qw4_model *m, int n_threads, int n_ctx, char *err, size_t errlen)
 {
     const qw4_config *c = &m->cfg;
@@ -429,11 +461,19 @@ qw4_state *qw4_state_new(const qw4_model *m, int n_threads, int n_ctx, char *err
             int nblk = n_ctx / blk + 2;
             {
                 const char *ke = getenv("QW4_KVF16");
-                int kvf = (ke && *ke && *ke != '0') ? 1 : 0;
-                size_t kesz = kvf ? 2 : 4;
+                const char *qe = getenv("QW4_KV8");
+                int kvq = (qe && *qe && *qe != '0' && (kvd % 32) == 0) ? 1 : 0;
+                int kvf = (ke && *ke && *ke != '0' && !kvq) ? 1 : 0;
+                s->kv_q8 = kvq;
                 s->kv_f16 = kvf;
-                s->sa[l].k = (float *)xalloc((size_t)n_ctx * kvd, kesz, err, errlen);
-                s->sa[l].v = (float *)xalloc((size_t)n_ctx * kvd, kesz, err, errlen);
+                if (kvq) {
+                    s->sa[l].k = (float *)xalloc((size_t)n_ctx * (kvd / 32), QT_Q8H_BYTES, err, errlen);
+                    s->sa[l].v = (float *)xalloc((size_t)n_ctx * (kvd / 32), QT_Q8H_BYTES, err, errlen);
+                } else {
+                    size_t kesz = kvf ? 2 : 4;
+                    s->sa[l].k = (float *)xalloc((size_t)n_ctx * kvd, kesz, err, errlen);
+                    s->sa[l].v = (float *)xalloc((size_t)n_ctx * kvd, kesz, err, errlen);
+                }
             }
             s->sa[l].idxk = (float *)xalloc((size_t)n_ctx * c->idx_head_dim, 4, err, errlen);
             s->sa[l].idxpool = (float *)xalloc((size_t)nblk * (size_t)c->idx_head_dim, 4, err, errlen);
@@ -450,10 +490,7 @@ qw4_state *qw4_state_new(const qw4_model *m, int n_threads, int n_ctx, char *err
         s->phase_on = (pe && *pe && *pe != '0') ? 1 : 0;
         /* read once here, never in the token loop (R5); 0 disables */
         s->idxcache_on = (!ce || !*ce || *ce != '0') ? 1 : 0;
-        {
-            const char *ke = getenv("QW4_KVF16");
-            s->kv_f16 = (ke && *ke && *ke != '0') ? 1 : 0;
-        }
+        /* kv_f16/kv_q8 are set in the SA alloc branch (they size the KV buffers) */
         s->idxdbg_on = (de && *de && *de != '0') ? 1 : 0;
         {
             const char *se = getenv("QW4_IDXSTATS");
@@ -522,7 +559,7 @@ double qw4_kv_bytes(const qw4_state *s)
         if (s->m->layers[l].is_linear) continue;
         /* k *and* v, plus the indexer key: the state allocates all three, and
          * counting only one of them under-reported the cache by 1.8x. */
-        per_tok += 2.0 * c->n_kv_heads * c->head_dim * (s->kv_f16 ? 2.0 : 4.0);
+        per_tok += 2.0 * c->n_kv_heads * c->head_dim * (s->kv_q8 ? (34.0 / 32.0) : (s->kv_f16 ? 2.0 : 4.0));
         per_tok += 4.0 * c->idx_head_dim;
     }
     return per_tok * s->n_ctx;
@@ -602,7 +639,7 @@ static int snapshot_core(const qw4_state *s, snapio *io, char *err, size_t errle
             SNAP_WR(s->gdn[l].S, sn * sizeof(float));
             SNAP_WR(s->gdn[l].conv, ch * sizeof(float));
         } else {
-            if (!s->kv_f16) {
+            if (!s->kv_f16 && !s->kv_q8) {
                 SNAP_WR(s->sa[l].k, (size_t)s->pos * kvd * sizeof(float));
                 SNAP_WR(s->sa[l].v, (size_t)s->pos * kvd * sizeof(float));
             } else {
@@ -611,9 +648,25 @@ static int snapshot_core(const qw4_state *s, snapio *io, char *err, size_t errle
                 size_t nn, j;
                 if (!tmp) goto fail;
                 nn = (size_t)s->pos * kvd;
-                for (j = 0; j < nn; j++) tmp[j] = qw4_half_to_f32(((const uint16_t *)s->sa[l].k)[j]);
-                SNAP_WR(tmp, nn * sizeof(float));
-                for (j = 0; j < nn; j++) tmp[j] = qw4_half_to_f32(((const uint16_t *)s->sa[l].v)[j]);
+                if (s->kv_q8) {
+                    const uint8_t *kb = (const uint8_t *)s->sa[l].k;
+                    const uint8_t *vb = (const uint8_t *)s->sa[l].v;
+                    for (j = 0; j < nn; j++) {
+                        uint16_t sh;
+                        memcpy(&sh, kb + (j / 32) * QT_Q8H_BYTES, 2);
+                        tmp[j] = qw4_half_to_f32(sh) * (float)((const int8_t *)(kb + (j / 32) * QT_Q8H_BYTES + 2))[j % 32];
+                    }
+                    SNAP_WR(tmp, nn * sizeof(float));
+                    for (j = 0; j < nn; j++) {
+                        uint16_t sh;
+                        memcpy(&sh, vb + (j / 32) * QT_Q8H_BYTES, 2);
+                        tmp[j] = qw4_half_to_f32(sh) * (float)((const int8_t *)(vb + (j / 32) * QT_Q8H_BYTES + 2))[j % 32];
+                    }
+                } else {
+                    for (j = 0; j < nn; j++) tmp[j] = qw4_half_to_f32(((const uint16_t *)s->sa[l].k)[j]);
+                    SNAP_WR(tmp, nn * sizeof(float));
+                    for (j = 0; j < nn; j++) tmp[j] = qw4_half_to_f32(((const uint16_t *)s->sa[l].v)[j]);
+                }
                 SNAP_WR(tmp, nn * sizeof(float));
                 free(tmp);
             }
@@ -704,7 +757,7 @@ static int restore_core(qw4_state *s, snapio *io, const int *ids, int nids, char
             SNAP_RD(s->gdn[l].S, sn * sizeof(float));
             SNAP_RD(s->gdn[l].conv, ch * sizeof(float));
         } else {
-            if (!s->kv_f16) {
+            if (!s->kv_f16 && !s->kv_q8) {
                 SNAP_RD(s->sa[l].k, (size_t)pos * kvd * sizeof(float));
                 SNAP_RD(s->sa[l].v, (size_t)pos * kvd * sizeof(float));
             } else {
@@ -712,10 +765,22 @@ static int restore_core(qw4_state *s, snapio *io, const int *ids, int nids, char
                 size_t nn, j;
                 if (!tmp) goto fail;
                 nn = (size_t)pos * kvd;
-                SNAP_RD(tmp, nn * sizeof(float));
-                for (j = 0; j < nn; j++) ((uint16_t *)s->sa[l].k)[j] = f32_to_half_rn_m(tmp[j]);
-                SNAP_RD(tmp, nn * sizeof(float));
-                for (j = 0; j < nn; j++) ((uint16_t *)s->sa[l].v)[j] = f32_to_half_rn_m(tmp[j]);
+                if (s->kv_q8) {
+                    int r;
+                    SNAP_RD(tmp, nn * sizeof(float));
+                    for (r = 0; r < pos; r++)
+                        kv_q8_store_row((uint8_t *)s->sa[l].k + (size_t)r * (kvd / 32) * QT_Q8H_BYTES,
+                                        tmp + (size_t)r * kvd, kvd);
+                    SNAP_RD(tmp, nn * sizeof(float));
+                    for (r = 0; r < pos; r++)
+                        kv_q8_store_row((uint8_t *)s->sa[l].v + (size_t)r * (kvd / 32) * QT_Q8H_BYTES,
+                                        tmp + (size_t)r * kvd, kvd);
+                } else {
+                    SNAP_RD(tmp, nn * sizeof(float));
+                    for (j = 0; j < nn; j++) ((uint16_t *)s->sa[l].k)[j] = f32_to_half_rn_m(tmp[j]);
+                    SNAP_RD(tmp, nn * sizeof(float));
+                    for (j = 0; j < nn; j++) ((uint16_t *)s->sa[l].v)[j] = f32_to_half_rn_m(tmp[j]);
+                }
                 free(tmp);
             }
             SNAP_RD(s->sa[l].idxk, (size_t)pos * (size_t)c->idx_head_dim * sizeof(float));
@@ -776,8 +841,8 @@ int qw4_reset(qw4_state *s)
                     (size_t)c->n_gdn_v_heads * c->gdn_head_dim) * (size_t)c->gdn_conv * 4);
         } else {
             size_t kvd = (size_t)c->n_kv_heads * c->head_dim;
-            memset(s->sa[l].k, 0, (size_t)s->n_ctx * kvd * (s->kv_f16 ? 2 : 4));
-            memset(s->sa[l].v, 0, (size_t)s->n_ctx * kvd * (s->kv_f16 ? 2 : 4));
+            memset(s->sa[l].k, 0, s->kv_q8 ? (size_t)s->n_ctx * (kvd / 32) * QT_Q8H_BYTES : (size_t)s->n_ctx * kvd * (s->kv_f16 ? 2 : 4));
+            memset(s->sa[l].v, 0, s->kv_q8 ? (size_t)s->n_ctx * (kvd / 32) * QT_Q8H_BYTES : (size_t)s->n_ctx * kvd * (s->kv_f16 ? 2 : 4));
             memset(s->sa[l].idxk, 0, (size_t)s->n_ctx * c->idx_head_dim * 4);
             if (s->sa[l].idxpool_ok)
                 memset(s->sa[l].idxpool_ok, 0, (size_t)s->sa[l].idxpool_nblk);
@@ -1127,7 +1192,10 @@ static void sa_recur(qw4_state *s, int l)
         rope_apply(s, s->skv, c->n_kv_heads, hd, pos);
     }
 
-    if (!s->kv_f16) {
+    if (s->kv_q8) {
+        kv_q8_store_row((uint8_t *)sc->k + (size_t)pos * (kvd / 32) * QT_Q8H_BYTES, s->skv, kvd);
+        kv_q8_store_row((uint8_t *)sc->v + (size_t)pos * (kvd / 32) * QT_Q8H_BYTES, s->skv + kvd, kvd);
+    } else if (!s->kv_f16) {
         memcpy(sc->k + (size_t)pos * kvd, s->skv, (size_t)kvd * 4);
         memcpy(sc->v + (size_t)pos * kvd, s->skv + kvd, (size_t)kvd * 4);
     } else {
@@ -1247,7 +1315,7 @@ static void sa_recur(qw4_state *s, int l)
     if (nsel > 1) qsort(s->sel, (size_t)nsel, sizeof(int), cmp_int);
     if (s->idxstats_on) {
         s->ix_nsel += nsel;
-        s->ix_kv_bytes += (long long)nsel * kvd * (s->kv_f16 ? 2 : 4) * 2; /* K rows + V rows */
+        s->ix_kv_bytes += s->kv_q8 ? (long long)nsel * (kvd / 32) * QT_Q8H_BYTES * 2 : (long long)nsel * kvd * (s->kv_f16 ? 2 : 4) * 2; /* K rows + V rows */
     }
     if (s->idxdbg_on) {
         int di;
@@ -1271,7 +1339,10 @@ static void sa_recur(qw4_state *s, int l)
             for (h = 0; h < c->n_q_heads; h++) {
                 int kh = group > 0 ? h / group : 0;
                 float sc_;
-                if (!s->kv_f16) {
+                if (s->kv_q8) {
+                    sc_ = g_kern.dot_q8h(s->sq + (size_t)h * hd,
+                                         (const uint8_t *)sc->k + ((size_t)kh * hd + (size_t)tok * kvd) / 32 * QT_Q8H_BYTES, hd) * scale;
+                } else if (!s->kv_f16) {
                     sc_ = g_kern.dot_f32(s->sq + (size_t)h * hd,
                                          sc->k + (size_t)kh * hd + (size_t)tok * kvd, hd) * scale;
                 } else {
@@ -1300,7 +1371,15 @@ static void sa_recur(qw4_state *s, int l)
                 float w = s->scores_h[(size_t)h * cap + i] / s->hsum[h];
                 float *out = s->so + (size_t)h * hd;
                 int j;
-                if (!s->kv_f16) {
+                if (s->kv_q8) {
+                    const uint8_t *vb = (const uint8_t *)sc->v + ((size_t)kh * hd + (size_t)tok * kvd) / 32 * QT_Q8H_BYTES;
+                    for (j = 0; j < hd; j++) {
+                        uint16_t sh;
+                        memcpy(&sh, vb + (size_t)(j / 32) * QT_Q8H_BYTES, 2);
+                        out[j] += w * (qw4_half_to_f32(sh) *
+                                       (float)((const int8_t *)(vb + (size_t)(j / 32) * QT_Q8H_BYTES + 2))[j % 32]);
+                    }
+                } else if (!s->kv_f16) {
                     const float *vv = sc->v + (size_t)kh * hd + (size_t)tok * kvd;
                     for (j = 0; j < hd; j++) out[j] += w * vv[j];
                 } else {
