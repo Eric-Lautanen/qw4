@@ -121,9 +121,26 @@ static double ph_t0(const qw4_state *s) { return s->phase_on ? qw4_time_ms() : 0
 
 static void ph_close(qw4_state *s, int k, double t0)
 {
+    double dt;
     if (!s->phase_on) return;
-    s->ph_ms[k] += qw4_time_ms() - t0;
+    dt = qw4_time_ms() - t0;
+    s->ph_ms[k] += dt;
     s->ph_calls[k]++;
+    if (k == PH_HEAD) {
+        /* QW4_PHASE_TOK=<path>: per-token head ms dump ("pos ms" lines), so a
+         * phase mean over decode tokens can be split into min/median instead
+         * of trusting one possibly-cold first token (auditor #2320). Off
+         * unless the env names a path; one predictable branch when PHASE on. */
+        static FILE *ptf;
+        static int ptried;
+        if (!ptried) {
+            const char *pp;
+            ptried = 1;
+            pp = getenv("QW4_PHASE_TOK");
+            if (pp) ptf = fopen(pp, "w");
+        }
+        if (ptf) { fprintf(ptf, "%ld %.3f\n", s->pos, dt); fflush(ptf); }
+    }
 }
 
 static double pf_t0(const qw4_state *s) { return s->phase_on ? qw4_time_ms() : 0.0; }
