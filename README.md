@@ -11,7 +11,7 @@ needs, and degrades by measured ISA tier from AVX-512 down to scalar C.
 | Container | **35.78 GB (33.3 GiB)** `.qw4` (`safetensors2qw4` defaults from the official BF16 checkpoint); 964 tensors |
 | Decode | **8.2 tok/s** at 1.8K context (steady state, 12 threads); 1.0–2.0 on real tasks at ctx 512 with the mapping evicted |
 | Prefill | 512 tokens in **46.9 s** (10.9 tok/s) on the same container |
-| Source | 23,515 lines, 13.0% of them assembly (every file in src/ + tools/ + build.sh + Makefile, `[IO.File]::ReadAllLines`); every weight×activation operation is assembly |
+| Source | 23,596 lines, 13.0% of them assembly (every file under src/ and tools/, recursive, + build.sh + Makefile, `[IO.File]::ReadAllLines`); every weight×activation operation is assembly |
 | Verified | every ISA tier checked against a scalar oracle; output byte-identical at 1–8 threads |
 
 Every number below is from **Ryzen 7 8840HS** (Zen 4, 8C/16T, 16 MB L3),
