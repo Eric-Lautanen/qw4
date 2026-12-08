@@ -96,7 +96,7 @@ struct qw4_state {
 
     int    idxcache_on;           /* QW4_IDXCACHE: closed-block pooled-key cache (default on) */
     int    idxstats_on;           /* QW4_IDXSTATS: indexer counters + scoring-loop timer below */
-    long   ix_blocks, ix_hits, ix_miss, ix_heap, ix_nsel, ix_idxk_bytes, ix_kv_bytes, ix_calls;
+    long long ix_blocks, ix_hits, ix_miss, ix_heap, ix_nsel, ix_idxk_bytes, ix_kv_bytes, ix_calls; /* 64-bit: byte totals pass 2^32 on long runs (Windows long is 32-bit) */
     double ix_score_ms;
     int    idxdbg_on;             /* QW4_IDXDBG=1: dump selected blocks per SA layer/token to stderr (test oracle) */
     int    phase_on;              /* QW4_PHASE=1: fill the arrays below */
@@ -161,8 +161,8 @@ static void idxstats_report(const qw4_state *s, const char *tag)
 {
     if (!s->idxstats_on) return;
     fprintf(stderr,
-            "idxstats %s: calls=%ld blocks=%ld hits=%ld miss=%ld heap=%ld nsel=%ld "
-            "idxk_bytes=%ld kv_bytes=%ld score_ms=%.2f\n",
+            "idxstats %s: calls=%lld blocks=%lld hits=%lld miss=%lld heap=%lld nsel=%lld "
+            "idxk_bytes=%lld kv_bytes=%lld score_ms=%.2f\n",
             tag, s->ix_calls, s->ix_blocks, s->ix_hits, s->ix_miss, s->ix_heap,
             s->ix_nsel, s->ix_idxk_bytes, s->ix_kv_bytes, s->ix_score_ms);
 }
