@@ -367,6 +367,67 @@ FUNC(qw4_dot_q4h_avx2, .-qw4_dot_q4h_avx2)
     EXIT_CALLEE
 
 /* ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------ */
+/* float qw4_dot_f16_avx2(const float *a, const uint16_t *b, int n)    */
+/* fp16-row dot for QW4_KVF16 KV reads: 4 accumulators, 32-wide main  */
+/* loop (vcvtph2ps per 8 halves), scalar tail. Requires F16C.         */
+/* ------------------------------------------------------------------ */
+FUNC(qw4_dot_f16_avx2, .-qw4_dot_f16_avx2)
+    ENTER_CALLEE
+#ifdef _WIN32
+    mov     rdi, rcx
+    mov     r10, r8
+    mov     rsi, rdx
+    mov     edx, r10d
+#endif
+    vxorps  ymm0, ymm0, ymm0
+    vxorps  ymm1, ymm1, ymm1
+    vxorps  ymm2, ymm2, ymm2
+    vxorps  ymm3, ymm3, ymm3
+    xor     eax, eax
+    mov     r9d, edx
+    and     r9d, -32
+    jz      .Ldf16_tail
+
+.Ldf16_loop:
+    vcvtph2ps ymm4, xmmword ptr [rsi + rax*2]
+    vfmadd231ps ymm0, ymm4, [rdi + rax*4]
+    vcvtph2ps ymm5, xmmword ptr [rsi + rax*2 + 16]
+    vfmadd231ps ymm1, ymm5, [rdi + rax*4 + 32]
+    vcvtph2ps ymm4, xmmword ptr [rsi + rax*2 + 32]
+    vfmadd231ps ymm2, ymm4, [rdi + rax*4 + 64]
+    vcvtph2ps ymm5, xmmword ptr [rsi + rax*2 + 48]
+    vfmadd231ps ymm3, ymm5, [rdi + rax*4 + 96]
+    add     eax, 32
+    cmp     eax, r9d
+    jb      .Ldf16_loop
+
+    vaddps  ymm0, ymm0, ymm1
+    vaddps  ymm2, ymm2, ymm3
+    vaddps  ymm0, ymm0, ymm2
+    vextractf128 xmm1, ymm0, 1
+    vaddps  xmm0, xmm0, xmm1
+    vpermilps xmm1, xmm0, 0x4E
+    vaddps  xmm0, xmm0, xmm1
+    vpermilps xmm1, xmm0, 0xB1
+    vaddps  xmm0, xmm0, xmm1
+
+.Ldf16_tail:
+    cmp     eax, edx
+    jge     .Ldf16_done
+.Ldf16_tail_loop:
+    movzx  r10d, word ptr [rsi + rax*2]
+    vmovd   xmm1, r10d
+    vcvtph2ps xmm1, xmm1
+    vmulss  xmm1, xmm1, [rdi + rax*4]
+    vaddss  xmm0, xmm0, xmm1
+    inc     eax
+    cmp     eax, edx
+    jl      .Ldf16_tail_loop
+.Ldf16_done:
+    vzeroupper
+    EXIT_CALLEE
+
 /* void qw4_rmsnorm_avx2(float*out, const float*in, const float*w,     */
 /*                       int n, float eps)                             */
 /* out = in * (1/sqrt(mean(in^2)+eps)) * w                             */
@@ -1025,5 +1086,66 @@ FUNC(qw4_dot_q4h_avx512, .-qw4_dot_q4h_avx512)
     EXIT_CALLEE
 .Ldq4h5_done:
     vxorps  xmm0, xmm0, xmm0
+    vzeroupper
+    EXIT_CALLEE
+
+/* float qw4_dot_f16_avx512(const float *a, const uint16_t *b, int n) */
+/* fp16-row dot for QW4_KVF16 KV reads: 4 zmm accumulators, 64-wide   */
+/* main loop (vcvtph2ps zmm per 16 halves), scalar tail. F16C req.    */
+FUNC(qw4_dot_f16_avx512, .-qw4_dot_f16_avx512)
+    ENTER_CALLEE
+#ifdef _WIN32
+    mov     rdi, rcx
+    mov     r10, r8
+    mov     rsi, rdx
+    mov     edx, r10d
+#endif
+    vpxord  zmm0, zmm0, zmm0
+    vpxord  zmm1, zmm1, zmm1
+    vpxord  zmm2, zmm2, zmm2
+    vpxord  zmm3, zmm3, zmm3
+    xor     eax, eax
+    mov     r9d, edx
+    and     r9d, -64
+    jz      .Ldf165_tail
+
+.Ldf165_loop:
+    vcvtph2ps zmm4, ymmword ptr [rsi + rax*2]
+    vfmadd231ps zmm0, zmm4, [rdi + rax*4]
+    vcvtph2ps zmm5, ymmword ptr [rsi + rax*2 + 32]
+    vfmadd231ps zmm1, zmm5, [rdi + rax*4 + 64]
+    vcvtph2ps zmm4, ymmword ptr [rsi + rax*2 + 64]
+    vfmadd231ps zmm2, zmm4, [rdi + rax*4 + 128]
+    vcvtph2ps zmm5, ymmword ptr [rsi + rax*2 + 96]
+    vfmadd231ps zmm3, zmm5, [rdi + rax*4 + 192]
+    add     eax, 64
+    cmp     eax, r9d
+    jb      .Ldf165_loop
+
+    vaddps  zmm0, zmm0, zmm1
+    vaddps  zmm2, zmm2, zmm3
+    vaddps  zmm0, zmm0, zmm2
+    vextractf64x4 ymm1, zmm0, 1
+    vaddps  ymm0, ymm0, ymm1
+    vextractf128 xmm1, ymm0, 1
+    vaddps  xmm0, xmm0, xmm1
+    vpermilps xmm1, xmm0, 0x4E
+    vaddps  xmm0, xmm0, xmm1
+    vpermilps xmm1, xmm0, 0xB1
+    vaddps  xmm0, xmm0, xmm1
+
+.Ldf165_tail:
+    cmp     eax, edx
+    jge     .Ldf165_done
+.Ldf165_tail_loop:
+    movzx  r10d, word ptr [rsi + rax*2]
+    vmovd   xmm1, r10d
+    vcvtph2ps xmm1, xmm1
+    vmulss  xmm1, xmm1, [rdi + rax*4]
+    vaddss  xmm0, xmm0, xmm1
+    inc     eax
+    cmp     eax, edx
+    jl      .Ldf165_tail_loop
+.Ldf165_done:
     vzeroupper
     EXIT_CALLEE

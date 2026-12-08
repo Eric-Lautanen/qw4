@@ -90,6 +90,22 @@ float qw4_dot_q4h_scalar(const float *a, const void *blk, int n)
     return sum;
 }
 
+/* fp16 row dot (KV cache storage under QW4_KVF16): sum a[j] * half(b[j]).
+ * The scalar oracle for the asm tiers; handles any n. */
+float qw4_dot_f16_scalar(const float *a, const uint16_t *b, int n)
+{
+    float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        s0 += a[i] * qw4_half_to_f32(b[i]);
+        s1 += a[i + 1] * qw4_half_to_f32(b[i + 1]);
+        s2 += a[i + 2] * qw4_half_to_f32(b[i + 2]);
+        s3 += a[i + 3] * qw4_half_to_f32(b[i + 3]);
+    }
+    for (; i < n; i++) s0 += a[i] * qw4_half_to_f32(b[i]);
+    return (s0 + s1) + (s2 + s3);
+}
+
 void qw4_rmsnorm_scalar(float *out, const float *in, const float *w, int n, float eps)
 {
     float s = 0.0f, scale;

@@ -267,6 +267,7 @@ typedef struct {
     float (*dot_q4)(const float *, const void *, int);
     float (*dot_q8h)(const float *, const void *, int); /* f16-scale blocks */
     float (*dot_q4h)(const float *, const void *, int);
+    float (*dot_f16)(const float *, const uint16_t *, int); /* fp16 KV rows */
     void  (*rmsnorm)(float *, const float *, const float *, int, float);
     void  (*vec_add)(float *, const float *, int);
     void  (*vec_scale)(float *, float, int);
@@ -296,6 +297,7 @@ float qw4_dot_q8_scalar(const float *a, const void *blk, int n);
 float qw4_dot_q4_scalar(const float *a, const void *blk, int n);
 float qw4_dot_q8h_scalar(const float *a, const void *blk, int n);
 float qw4_dot_q4h_scalar(const float *a, const void *blk, int n);
+float qw4_dot_f16_scalar(const float *a, const uint16_t *b, int n);
 void  qw4_rmsnorm_scalar(float *out, const float *in, const float *w, int n, float eps);
 void  qw4_vec_add_scalar(float *dst, const float *src, int n);
 void  qw4_rmsnorm_avx2(float *out, const float *in, const float *w, int n, float eps);
@@ -310,6 +312,7 @@ float qw4_dot_q8_avx2(const float *a, const void *blk, int n);
 float qw4_dot_q4_avx2(const float *a, const void *blk, int n);
 float qw4_dot_q8h_avx2(const float *a, const void *blk, int n);
 float qw4_dot_q4h_avx2(const float *a, const void *blk, int n);
+float qw4_dot_f16_avx2(const float *a, const uint16_t *b, int n);
 void  qw4_vec_add_avx2(float *dst, const float *src, int n);
 void  qw4_vec_scale_avx2(float *x, float s, int n);
 void  qw4_vec_sigmoid_avx2(float *x, int n);
@@ -321,6 +324,7 @@ float qw4_dot_q8_avx512(const float *a, const void *blk, int n);
 float qw4_dot_q4_avx512(const float *a, const void *blk, int n);
 float qw4_dot_q8h_avx512(const float *a, const void *blk, int n);
 float qw4_dot_q4h_avx512(const float *a, const void *blk, int n);
+float qw4_dot_f16_avx512(const float *a, const uint16_t *b, int n);
 
 /* Fallback rungs of the x86 ladder. The SSE2 set is the x86-64 baseline, so
  * it is what a pre-2013 machine or a VM without AVX2 gets instead of scalar
@@ -341,6 +345,7 @@ float qw4_dot_q8_avx2_nofma(const float *a, const void *blk, int n);
 float qw4_dot_q4_avx2_nofma(const float *a, const void *blk, int n);
 float qw4_dot_q8h_avx2_nofma(const float *a, const void *blk, int n);
 float qw4_dot_q4h_avx2_nofma(const float *a, const void *blk, int n);
+float qw4_dot_f16_avx2_nofma(const float *a, const uint16_t *b, int n);
 void  qw4_rmsnorm_avx2_nofma(float *out, const float *in, const float *w, int n, float eps);
 
 float qw4_dot_f32_neon(const float *a, const float *b, int n);

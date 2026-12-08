@@ -1275,14 +1275,8 @@ static void sa_recur(qw4_state *s, int l)
                     sc_ = g_kern.dot_f32(s->sq + (size_t)h * hd,
                                          sc->k + (size_t)kh * hd + (size_t)tok * kvd, hd) * scale;
                 } else {
-                    /* stage-1 scalar f16 dot; asm f16-row dots are stage 2,
-                     * gated on this quality measurement */
-                    const float *qq = s->sq + (size_t)h * hd;
                     const uint16_t *kr = (const uint16_t *)sc->k + (size_t)kh * hd + (size_t)tok * kvd;
-                    float acc = 0.0f;
-                    int j;
-                    for (j = 0; j < hd; j++) acc += qq[j] * qw4_half_to_f32(kr[j]);
-                    sc_ = acc * scale;
+                    sc_ = g_kern.dot_f16(s->sq + (size_t)h * hd, kr, hd) * scale;
                 }
                 s->scores_h[(size_t)h * cap + i] = sc_;
                 if (sc_ > s->hmx[h]) s->hmx[h] = sc_;

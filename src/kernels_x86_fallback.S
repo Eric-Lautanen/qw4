@@ -681,6 +681,71 @@ FUNC(qw4_dot_f32_avx2_nofma, .-qw4_dot_f32_avx2_nofma)
     EXIT_CALLEE
 
 /* ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------ */
+/* float qw4_dot_f16_avx2_nofma(const float *a, const uint16_t *b, int n) */
+/* fp16-row dot, no-FMA form of qw4_dot_f16_avx2 (vmulps+vaddps).      */
+/* F16C required (dispatch gates).                                     */
+/* ------------------------------------------------------------------ */
+FUNC(qw4_dot_f16_avx2_nofma, .-qw4_dot_f16_avx2_nofma)
+    ENTER_CALLEE
+#ifdef _WIN32
+    mov     rdi, rcx
+    mov     r10, r8
+    mov     rsi, rdx
+    mov     edx, r10d
+#endif
+    vxorps  ymm0, ymm0, ymm0
+    vxorps  ymm1, ymm1, ymm1
+    vxorps  ymm2, ymm2, ymm2
+    vxorps  ymm3, ymm3, ymm3
+    xor     eax, eax
+    mov     r9d, edx
+    and     r9d, -32
+    jz      .Ldf163_tail
+
+.Ldf163_loop:
+    vcvtph2ps ymm4, xmmword ptr [rsi + rax*2]
+    vmulps  ymm4, ymm4, [rdi + rax*4]
+    vaddps  ymm0, ymm0, ymm4
+    vcvtph2ps ymm5, xmmword ptr [rsi + rax*2 + 16]
+    vmulps  ymm5, ymm5, [rdi + rax*4 + 32]
+    vaddps  ymm1, ymm1, ymm5
+    vcvtph2ps ymm4, xmmword ptr [rsi + rax*2 + 32]
+    vmulps  ymm4, ymm4, [rdi + rax*4 + 64]
+    vaddps  ymm2, ymm2, ymm4
+    vcvtph2ps ymm5, xmmword ptr [rsi + rax*2 + 48]
+    vmulps  ymm5, ymm5, [rdi + rax*4 + 96]
+    vaddps  ymm3, ymm3, ymm5
+    add     eax, 32
+    cmp     eax, r9d
+    jb      .Ldf163_loop
+
+    vaddps  ymm0, ymm0, ymm1
+    vaddps  ymm2, ymm2, ymm3
+    vaddps  ymm0, ymm0, ymm2
+    vextractf128 xmm1, ymm0, 1
+    vaddps  xmm0, xmm0, xmm1
+    vpermilps xmm1, xmm0, 0x4E
+    vaddps  xmm0, xmm0, xmm1
+    vpermilps xmm1, xmm0, 0xB1
+    vaddps  xmm0, xmm0, xmm1
+
+.Ldf163_tail:
+    cmp     eax, edx
+    jge     .Ldf163_done
+.Ldf163_tail_loop:
+    movzx  r10d, word ptr [rsi + rax*2]
+    vmovd   xmm1, r10d
+    vcvtph2ps xmm1, xmm1
+    vmulss  xmm1, xmm1, [rdi + rax*4]
+    vaddss  xmm0, xmm0, xmm1
+    inc     eax
+    cmp     eax, edx
+    jl      .Ldf163_tail_loop
+.Ldf163_done:
+    vzeroupper
+    EXIT_CALLEE
+
 /* float qw4_dot_q8_avx2_nofma(const float *x, const void *blk, int n) */
 /* block = { f32 d; int8 qs[32]; }  (36 bytes)                        */
 /* PRECONDITION: n is a multiple of 32, same as the scalar reference. */

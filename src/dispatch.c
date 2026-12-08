@@ -146,6 +146,7 @@ static void select_tier(int tier)
         g_kern.dot_q4  = qw4_dot_q4_avx512;
         g_kern.dot_q8h = cap_f16c ? qw4_dot_q8h_avx512 : qw4_dot_q8h_scalar;
         g_kern.dot_q4h = cap_f16c ? qw4_dot_q4h_avx512 : qw4_dot_q4h_scalar;
+        g_kern.dot_f16 = cap_f16c ? qw4_dot_f16_avx512 : qw4_dot_f16_scalar;
         /* No 512-bit twin for the elementwise kernels; the 256-bit ones are
          * already the wide path and the AVX-to-AVX transition is free. */
         g_kern.rmsnorm   = qw4_rmsnorm_avx2;
@@ -162,6 +163,7 @@ static void select_tier(int tier)
         g_kern.dot_q4    = qw4_dot_q4_avx2;
         g_kern.dot_q8h   = cap_f16c ? qw4_dot_q8h_avx2 : qw4_dot_q8h_scalar;
         g_kern.dot_q4h   = cap_f16c ? qw4_dot_q4h_avx2 : qw4_dot_q4h_scalar;
+        g_kern.dot_f16   = cap_f16c ? qw4_dot_f16_avx2 : qw4_dot_f16_scalar;
         g_kern.rmsnorm   = qw4_rmsnorm_avx2;
         g_kern.vec_add   = qw4_vec_add_avx2;
         g_kern.vec_scale = qw4_vec_scale_avx2;
@@ -178,6 +180,7 @@ static void select_tier(int tier)
         g_kern.dot_q4    = qw4_dot_q4_avx2_nofma;
         g_kern.dot_q8h   = cap_f16c ? qw4_dot_q8h_avx2_nofma : qw4_dot_q8h_scalar;
         g_kern.dot_q4h   = cap_f16c ? qw4_dot_q4h_avx2_nofma : qw4_dot_q4h_scalar;
+        g_kern.dot_f16   = cap_f16c ? qw4_dot_f16_avx2_nofma : qw4_dot_f16_scalar;
         g_kern.rmsnorm   = qw4_rmsnorm_avx2_nofma;
         /* These two never used a fused multiply-add, so the FMA build of
          * them is the same code. */
@@ -189,9 +192,10 @@ static void select_tier(int tier)
         g_kern.dot_f32   = qw4_dot_f32_sse2;
         g_kern.dot_q8    = qw4_dot_q8_sse2;
         g_kern.dot_q4    = qw4_dot_q4_sse2;
-        /* No SSE2 f16-scale asm: scalar twins (R3 degrade). */
+        /* No SSE2 f16 asm (vcvtph2ps needs AVX+F16C): scalar twins (R3 degrade). */
         g_kern.dot_q8h   = qw4_dot_q8h_scalar;
         g_kern.dot_q4h   = qw4_dot_q4h_scalar;
+        g_kern.dot_f16   = qw4_dot_f16_scalar;
         g_kern.rmsnorm   = qw4_rmsnorm_sse2;
         g_kern.vec_add   = qw4_vec_add_sse2;
         g_kern.vec_scale = qw4_vec_scale_sse2;
@@ -207,6 +211,7 @@ static void select_tier(int tier)
         g_kern.dot_q4    = qw4_dot_q4_scalar;
         g_kern.dot_q8h   = qw4_dot_q8h_scalar;
         g_kern.dot_q4h   = qw4_dot_q4h_scalar;
+        g_kern.dot_f16   = qw4_dot_f16_scalar;
         g_kern.rmsnorm   = qw4_rmsnorm_scalar;
         g_kern.vec_add   = qw4_vec_add_scalar;
         g_kern.vec_scale = qw4_vec_scale_scalar;
@@ -350,6 +355,7 @@ void qw4_kernels_init(void)
      * with the asm variants on F16C tiers (stage 2). */
     g_kern.dot_q8h   = qw4_dot_q8h_scalar;
     g_kern.dot_q4h   = qw4_dot_q4h_scalar;
+    g_kern.dot_f16   = qw4_dot_f16_scalar;
     g_kern.rmsnorm   = qw4_rmsnorm_scalar;
     g_kern.vec_add   = qw4_vec_add_scalar;
     g_kern.vec_scale = qw4_vec_scale_scalar;

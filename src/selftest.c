@@ -122,6 +122,7 @@ static int check_tier(const char *isa)
     const int nmax = 1024;
     float *a, *b, *w, *ref, *out;
     uint8_t *q8, *q4, *q8h, *q4h;
+    uint16_t *f16b;
     int li, fails = 0, i;
 
     /* +3 floats of pad so the misaligned pass below can offset every
@@ -135,11 +136,15 @@ static int check_tier(const char *isa)
     q4  = (uint8_t *)malloc((size_t)(nmax / 32) * QT_Q4_BYTES);
     q8h = (uint8_t *)malloc((size_t)(nmax / 32) * QT_Q8H_BYTES);
     q4h = (uint8_t *)malloc((size_t)(nmax / 32) * QT_Q4H_BYTES);
-    if (!a || !b || !w || !ref || !out || !q8 || !q4 || !q8h || !q4h) {
+    f16b = (uint16_t *)malloc((size_t)nmax * sizeof(uint16_t));
+    if (!a || !b || !w || !ref || !out || !q8 || !q4 || !q8h || !q4h || !f16b) {
         printf("  FAIL %-9s out of memory\n", isa);
-        free(a); free(b); free(w); free(ref); free(out); free(q8); free(q4); free(q8h); free(q4h);
+        free(a); free(b); free(w); free(ref); free(out); free(q8); free(q4); free(q8h); free(q4h); free(f16b);
         return 1;
     }
+    for (i = 0; i < nmax; i++)
+        f16b[i] = (uint16_t)(((8 + (int)(rnd() * 7.0f + 7.0f)) << 10) |
+                             ((int)(rnd() * 512.0f + 512.0f) & 0x3FF));
     for (i = 0; i < nmax; i++) {
         a[i] = rnd();
         b[i] = rnd();
@@ -170,6 +175,8 @@ static int check_tier(const char *isa)
                          qw4_dot_q8h_scalar(a, q8h, n));
         fails += cmp_rel(isa, "dot_q4h", g_kern.dot_q4h(a, q4h, n),
                          qw4_dot_q4h_scalar(a, q4h, n));
+        fails += cmp_rel(isa, "dot_f16", g_kern.dot_f16(a, f16b, n),
+                         qw4_dot_f16_scalar(a, f16b, n));
     }
     /* Exact subset, same tier (auditor #2025, savant #2039): where this
      * tier's f16 kernels are asm, they must be BIT-IDENTICAL to the
@@ -318,7 +325,7 @@ static int check_tier(const char *isa)
         }
     }
 
-    free(a); free(b); free(w); free(ref); free(out); free(q8); free(q4); free(q8h); free(q4h);
+    free(a); free(b); free(w); free(ref); free(out); free(q8); free(q4); free(q8h); free(q4h); free(f16b);
     return fails;
 }
 
